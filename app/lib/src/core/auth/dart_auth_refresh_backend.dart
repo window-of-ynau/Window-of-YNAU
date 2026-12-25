@@ -6,11 +6,11 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/services.dart';
-import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:http/http.dart' as http;
 
 import '../auth_service.dart';
 import '../secret_service.dart';
+import '../secrets/secure_secret_backend.dart';
 
 /// Storage key constants matching `AuthService`.
 const String kAuthAccessTokenKey = 'auth_access_token';
@@ -25,27 +25,26 @@ abstract class SecureKeyValueStore {
   Future<void> delete(String key);
 }
 
-/// Production [SecureKeyValueStore] backed by `flutter_secure_storage`.
+/// Production [SecureKeyValueStore] backed by native DPAPI / Android KeyStore
+/// via [FlutterSecureStorageClient].
 class FlutterSecureKeyValueStore implements SecureKeyValueStore {
   FlutterSecureKeyValueStore({
-    FlutterSecureStorage? storage,
+    SecureStorageClient? client,
     this.keyPrefix = 'yunong.auth.',
-  }) : _storage = storage ?? const FlutterSecureStorage();
+  }) : _client = client ?? FlutterSecureStorageClient(keyPrefix: keyPrefix);
 
-  final FlutterSecureStorage _storage;
+  final SecureStorageClient _client;
   final String keyPrefix;
 
-  String _scoped(String key) => '$keyPrefix$key';
-
   @override
-  Future<String?> read(String key) => _storage.read(key: _scoped(key));
+  Future<String?> read(String key) => _client.read(key: key);
 
   @override
   Future<void> write(String key, String value) =>
-      _storage.write(key: _scoped(key), value: value);
+      _client.write(key: key, value: value);
 
   @override
-  Future<void> delete(String key) => _storage.delete(key: _scoped(key));
+  Future<void> delete(String key) => _client.delete(key: key);
 }
 
 /// Persistent [TokenVault] that stores access/refresh tokens securely in

@@ -34,6 +34,10 @@ class FlutterWindow : public Win32Window {
   // MethodChannel for syncing native Windows DWM titlebar dark mode.
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
       titlebar_channel_;
+
+  // MethodChannel for native Windows DPAPI secret encryption (zero ATL).
+  std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
+      secure_storage_channel_;
 };
 
 #endif  // RUNNER_FLUTTER_WINDOW_H_

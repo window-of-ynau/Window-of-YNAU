@@ -273,6 +273,10 @@ class AppPaths {
   /// 设置文件（`settings.json`）与数据根同目录。
   static String get settingsPath =>
       <String>[dataDir, 'settings.json'].join(Platform.pathSeparator);
+
+  /// 本地 DPAPI 加密凭据目录（Windows 专用；遵循 `--data-dir` 隔离，绝不落明文）。
+  static String get secretsDir =>
+      <String>[dataDir, 'secrets'].join(Platform.pathSeparator);
 }
 /// 数据根来源：命令行 > 环境变量 > 默认位置。
 enum DataRootSource {

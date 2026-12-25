@@ -8,11 +8,13 @@
 //   确保离线单测 100% 确定性运行，不依赖平台通道插件。
 
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter/services.dart';
-import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
+import '../app_paths.dart';
 import '../secret_service.dart';
 
 /// 校验凭据 key 名是否合法（仅允许小写字母、数字、下划线、短横线，长度 1..64）。
@@ -90,41 +92,155 @@ abstract class SecureStorageClient {
   Future<Map<String, String>> readAll();
 }
 
-/// 生产实现：封装 `package:flutter_secure_storage`（Android Keystore + Windows DPAPI）。
+/// 生产实现：通过原生 MethodChannel `yunong/secure_storage` 接入
+/// Windows DPAPI（CryptProtectData，零 ATL 依赖，落 `<secretsDir>/<hash>.dpapi`）
+/// 与 Android KeyStore（AES-256-GCM + 私有 SharedPreferences）。
 class FlutterSecureStorageClient implements SecureStorageClient {
   FlutterSecureStorageClient({
-    FlutterSecureStorage? storage,
+    MethodChannel? channel,
     this.keyPrefix = 'yunong.secret.',
-  }) : _storage = storage ??
-            const FlutterSecureStorage(
-              aOptions: AndroidOptions(resetOnError: false),
-              wOptions: WindowsOptions.defaultOptions,
-            );
+    String Function()? secretsDirProvider,
+  })  : _channel = channel ?? const MethodChannel('yunong/secure_storage'),
+        _secretsDirProvider = secretsDirProvider;
 
-  final FlutterSecureStorage _storage;
+  final MethodChannel _channel;
   final String keyPrefix;
+  final String Function()? _secretsDirProvider;
 
   String _scopedKey(String key) => '$keyPrefix$key';
 
-  @override
-  Future<void> write({required String key, required String value}) =>
-      _storage.write(key: _scopedKey(key), value: value);
+  String _secretsDir() => _secretsDirProvider?.call() ?? AppPaths.secretsDir;
+
+  File _dpapiFileFor(String scopedKey) {
+    final String digest = sha256.convert(utf8.encode(scopedKey)).toString();
+    return File('${_secretsDir()}${Platform.pathSeparator}$digest.dpapi');
+  }
 
   @override
-  Future<String?> read({required String key}) =>
-      _storage.read(key: _scopedKey(key));
+  Future<void> write({required String key, required String value}) async {
+    final String scoped = _scopedKey(key);
+    if (Platform.isWindows) {
+      final Uint8List plain = Uint8List.fromList(
+        utf8.encode(jsonEncode(<String, String>{'k': scoped, 'v': value})),
+      );
+      final Uint8List? protected = await _channel.invokeMethod<Uint8List>(
+        'protect',
+        <String, Object>{'bytes': plain},
+      );
+      if (protected == null || protected.isEmpty) {
+        throw PlatformException(
+          code: 'DPAPI_PROTECT_FAILED',
+          message: 'Empty protected payload',
+        );
+      }
+      final Directory dir = Directory(_secretsDir());
+      if (!dir.existsSync()) {
+        await dir.create(recursive: true);
+      }
+      final File target = _dpapiFileFor(scoped);
+      final File tmp = File('${target.path}.tmp');
+      await tmp.writeAsBytes(protected, flush: true);
+      await tmp.rename(target.path);
+      return;
+    }
+    await _channel.invokeMethod<void>(
+      'write',
+      <String, Object>{'key': scoped, 'value': value},
+    );
+  }
 
   @override
-  Future<void> delete({required String key}) =>
-      _storage.delete(key: _scopedKey(key));
+  Future<String?> read({required String key}) async {
+    final String scoped = _scopedKey(key);
+    if (Platform.isWindows) {
+      final File file = _dpapiFileFor(scoped);
+      if (!file.existsSync()) {
+        return null;
+      }
+      final Uint8List cipher = await file.readAsBytes();
+      final Uint8List? plain = await _channel.invokeMethod<Uint8List>(
+        'unprotect',
+        <String, Object>{'bytes': cipher},
+      );
+      if (plain == null) {
+        return null;
+      }
+      final Object? decoded = jsonDecode(utf8.decode(plain));
+      if (decoded is Map<String, dynamic> && decoded['k'] == scoped) {
+        final Object? val = decoded['v'];
+        return val is String ? val : null;
+      }
+      return null;
+    }
+    return _channel.invokeMethod<String>(
+      'read',
+      <String, Object>{'key': scoped},
+    );
+  }
+
+  @override
+  Future<void> delete({required String key}) async {
+    final String scoped = _scopedKey(key);
+    if (Platform.isWindows) {
+      final File file = _dpapiFileFor(scoped);
+      if (file.existsSync()) {
+        await file.delete();
+      }
+      return;
+    }
+    await _channel.invokeMethod<void>(
+      'delete',
+      <String, Object>{'key': scoped},
+    );
+  }
 
   @override
   Future<Map<String, String>> readAll() async {
-    final Map<String, String> raw = await _storage.readAll();
+    if (Platform.isWindows) {
+      final Directory dir = Directory(_secretsDir());
+      if (!dir.existsSync()) {
+        return <String, String>{};
+      }
+      final Map<String, String> scoped = <String, String>{};
+      await for (final FileSystemEntity entity in dir.list()) {
+        if (entity is! File || !entity.path.endsWith('.dpapi')) {
+          continue;
+        }
+        try {
+          final Uint8List cipher = await entity.readAsBytes();
+          final Uint8List? plain = await _channel.invokeMethod<Uint8List>(
+            'unprotect',
+            <String, Object>{'bytes': cipher},
+          );
+          if (plain == null) {
+            continue;
+          }
+          final Object? decoded = jsonDecode(utf8.decode(plain));
+          if (decoded is Map<String, dynamic>) {
+            final Object? k = decoded['k'];
+            final Object? v = decoded['v'];
+            if (k is String && v is String && k.startsWith(keyPrefix)) {
+              scoped[k.substring(keyPrefix.length)] = v;
+            }
+          }
+        } on MissingPluginException {
+          rethrow;
+        } on Object {
+          // Ignore single corrupted entry without blocking other secrets.
+        }
+      }
+      return scoped;
+    }
+    final Map<Object?, Object?>? raw =
+        await _channel.invokeMapMethod<Object?, Object?>('readAll');
     final Map<String, String> scoped = <String, String>{};
-    for (final MapEntry<String, String> entry in raw.entries) {
-      if (entry.key.startsWith(keyPrefix)) {
-        scoped[entry.key.substring(keyPrefix.length)] = entry.value;
+    if (raw != null) {
+      for (final MapEntry<Object?, Object?> entry in raw.entries) {
+        final Object? k = entry.key;
+        final Object? v = entry.value;
+        if (k is String && v is String && k.startsWith(keyPrefix)) {
+          scoped[k.substring(keyPrefix.length)] = v;
+        }
       }
     }
     return scoped;

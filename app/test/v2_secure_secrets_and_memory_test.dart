@@ -1,5 +1,6 @@
 import 'dart:io';
 
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:yunong/src/core/db/personal_database.dart';
 import 'package:yunong/src/core/local_search_service.dart';
@@ -299,6 +300,74 @@ void main() {
         searchService.search(tooLong),
         throwsA(isA<SearchQueryTooLong>()),
       );
+    });
+  });
+
+  group('FlutterSecureStorageClient (native MethodChannel)', () {
+    test('roundtrips write / read / readAll / delete with isolated secretsDir and no plaintext on disk', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      const MethodChannel channel = MethodChannel('yunong/secure_storage_test');
+      final Map<String, String> mockAndroidPrefs = <String, String>{};
+      final Directory tempDir = Directory.systemTemp.createTempSync('yn_dpapi_');
+      addTearDown(() {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(channel, null);
+        if (tempDir.existsSync()) {
+          tempDir.deleteSync(recursive: true);
+        }
+      });
+
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, (MethodCall call) async {
+        final Map<Object?, Object?> args =
+            (call.arguments as Map<Object?, Object?>?) ?? <Object?, Object?>{};
+        switch (call.method) {
+          case 'protect':
+          case 'unprotect':
+            final Uint8List bytes = args['bytes']! as Uint8List;
+            return Uint8List.fromList(bytes.map((int b) => b ^ 0x5A).toList());
+          case 'write':
+            mockAndroidPrefs[args['key']! as String] = args['value']! as String;
+            return null;
+          case 'read':
+            return mockAndroidPrefs[args['key']! as String];
+          case 'delete':
+            mockAndroidPrefs.remove(args['key']! as String);
+            return null;
+          case 'readAll':
+            return Map<String, String>.from(mockAndroidPrefs);
+          default:
+            throw MissingPluginException();
+        }
+      });
+
+      final FlutterSecureStorageClient client = FlutterSecureStorageClient(
+        channel: channel,
+        keyPrefix: 'yunong.secret.',
+        secretsDirProvider: () => tempDir.path,
+      );
+
+      await client.write(key: 'provider_deepseek', value: _sampleSecret);
+      expect(await client.read(key: 'provider_deepseek'), _sampleSecret);
+
+      // Verify on Windows that disk files never contain raw plaintext secret.
+      if (Platform.isWindows) {
+        final List<File> dpapiFiles = tempDir
+            .listSync()
+            .whereType<File>()
+            .where((File f) => f.path.endsWith('.dpapi'))
+            .toList();
+        expect(dpapiFiles, hasLength(1));
+        final String rawDisk = String.fromCharCodes(dpapiFiles.single.readAsBytesSync());
+        expect(rawDisk.contains(_sampleSecret), isFalse);
+      }
+
+      final Map<String, String> all = await client.readAll();
+      expect(all, <String, String>{'provider_deepseek': _sampleSecret});
+
+      await client.delete(key: 'provider_deepseek');
+      expect(await client.read(key: 'provider_deepseek'), isNull);
+      expect(await client.readAll(), isEmpty);
     });
   });
 }
