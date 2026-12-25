@@ -1,23 +1,30 @@
-// 课表领域模型 + 服务层 + 校务取数接口。
+// 课表领域模型 + 服务层 + 校务取数接口（v2 纯 Dart）。
 //
 // 分层：
-//   SchoolFetcher（WebView/调试导入）→ 页面 HTML
+//   SchoolFetcher（WebView/调试导入）→ 页面 HTML / 门户周 JSON
 //        ↓
-//   TimetableService（这里）：调 Rust 核心（解析 + SQLite + 查询）
+//   TimetableService（这里）：纯 Dart DOM/JSON 解析（YnauCampusAdapter）
+//     + 统一 SQLite 个人库（PersonalDatabase：`personal.db`）
+//     + RFC 5545 ICS 导出（ics_exporter.dart）
 //
 // 隐私（ADR-02 / ADR-11）：这里**不碰 Cookie**，也不打印 HTML；
-// 只把 HTML 交给 Rust 侧解析，落库的是结构化课程。
+// 落库的只有结构化课程。
 
 import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/services.dart' show rootBundle;
 
+import '../adapters/campus_ynau/ynau_campus_adapter.dart';
 import '../campus/capture_cache.dart';
 import '../campus/portal_api.dart';
 import '../l10n/strings.dart';
 import 'app_paths.dart';
-import 'ffi_bindings.dart';
+import 'calendar/ics_exporter.dart';
+import 'calendar/timetable_parser.dart';
+import 'calendar/week_parser.dart';
+import 'core_status.dart';
+import 'db/personal_database.dart';
 
 /// 一门已入库的课。
 class StoredCourse {
@@ -123,10 +130,12 @@ String uniqueIcsPath({
   required bool Function(String path) exists,
   int maxAttempts = 99,
 }) {
-  final separator = directory.endsWith('/') || directory.endsWith(r'\') ? '' : Platform.pathSeparator;
-  final base = fileName.endsWith('.ics') ? fileName.substring(0, fileName.length - 4) : fileName;
-  var candidate = '$directory$separator$fileName';
-  var attempt = 2;
+  final String separator =
+      directory.endsWith('/') || directory.endsWith(r'\') ? '' : Platform.pathSeparator;
+  final String base =
+      fileName.endsWith('.ics') ? fileName.substring(0, fileName.length - 4) : fileName;
+  String candidate = '$directory$separator$fileName';
+  int attempt = 2;
   while (exists(candidate)) {
     if (attempt > maxAttempts) {
       throw const TimetableException(
@@ -140,6 +149,7 @@ String uniqueIcsPath({
   }
   return candidate;
 }
+
 /// 学期一条记录（`starts_on` 是用户确认过的开学日，空串=未确认）。
 class TermSummary {
   const TermSummary({required this.term, required this.startsOn});
@@ -176,7 +186,7 @@ class TimetableException implements Exception {
 ///
 /// 这条映射是全 app 唯一的：**解析失败绝不能显示成空课表**。
 TimetableException describeFailure(String? code, String? message) {
-  final detail = message?.trim().isNotEmpty == true ? message! : '未知原因';
+  final String detail = message?.trim().isNotEmpty == true ? message! : '未知原因';
   switch (code) {
     case 'PARSE_FAILED':
       return TimetableException(
@@ -211,7 +221,7 @@ TimetableException describeFailure(String? code, String? message) {
     case 'BAD_INPUT':
       return TimetableException(
         code: code!,
-        userHint: '内容为空，请重新抓取',
+        userHint: '内容为空或格式不合法，请重新确认',
         message: detail,
       );
     case 'STORAGE':
@@ -282,12 +292,6 @@ class FetchException implements Exception {
 }
 
 /// 【t146】抓取重试：HTML 太短 / 不含课表关键字时，**间隔 [delay] 自动重试一次**。
-///
-/// 背景：每次构建后第一次抓取必报 `PARSE_EMPTY`，重试就正常 —— 首次构建后 WebView 缓存为空、
-/// 页面渲染更慢，抓取窗口里拿到的是空壳 HTML。按内容判断 + 重试一次，比固定延时靠谱。
-///
-/// - [minLength]：低于它视为"空壳"（默认 2000 字符；真实课表页远大于此）；
-/// - 第二次仍不合格就**返回最后一次结果**，由上游照常报错（不掩盖问题）。
 Future<HtmlFetchAttempt> fetchHtmlWithRetry({
   required Future<String> Function() fetch,
   Duration delay = const Duration(milliseconds: 800),
@@ -332,11 +336,6 @@ class HtmlFetchAttempt {
 }
 
 /// 【t151】`PARSE_EMPTY`（解析出 0 门课）也要可重试：最多 3 次（首发 + 2 次重试），间隔 800ms。
-///
-/// 背景：页面可能处于"课表框架已渲染、课程行还没填"的中间态 —— HTML 够长、含课表字样，
-/// 但 Rust 解析出 0 门课。用户手动重试就好，说明只是**时机**问题。
-///
-/// 每次尝试都记录：`html 长度 / 课程行数 / 是否 PARSE_EMPTY`，失败消息一并带给用户。
 Future<ParseRetryResult> importHtmlWithParseRetry({
   required Future<String> Function() fetchHtml,
   required Future<ImportOutcome> Function(String html) importHtml,
@@ -405,50 +404,113 @@ class ParseRetryResult {
   }
 }
 
-/// 课表服务：HTML → Rust 核心（解析 + SQLite）→ 列表。
+/// 课表服务：纯 Dart 解析 + 统一 `personal.db` 落库与查询 + RFC 5545 ICS 导出。
 class TimetableService {
   TimetableService({
     CoreApi? core,
+    PersonalDatabase? database,
+    YnauCampusAdapter? adapter,
     String? dbPath,
     String? exportDir,
     bool Function(String path)? pathExists,
   })  : _core = core,
+        _injectedDb = database,
+        _adapter = adapter ?? const YnauCampusAdapter(),
         _dbPath = dbPath,
         _exportDir = exportDir,
         _pathExists = pathExists;
 
+  /// 可选测试注入（旧 widget 测试 fake）；生产恒为 `null`，走 100% 纯 Dart 路径。
   final CoreApi? _core;
+  final PersonalDatabase? _injectedDb;
+  final YnauCampusAdapter _adapter;
   final String? _dbPath;
   final String? _exportDir;
   final bool Function(String path)? _pathExists;
 
-  /// 数据库路径：与设置页 / 聊天 / 凭据**同一个数据根**（[AppPaths.dataDir]），
-  /// 文件名沿用 `timetable.db`（Windows 老库不迁移、不丢数据）。
-  ///
-  /// #91 根因：旧实现用 `LOCALAPPDATA/APPDATA/HOME` 自己拼
-  /// `<base>/yunong/timetable.db`。Android 上这些环境变量都不存在（`HOME=/`），
-  /// 于是拼出 `//yunong/timetable.db` 这种不可写路径 —— 与设置页显示的
-  /// `AppPaths.dataDir`（`/data/user/0/<pkg>/files/yunong`）**不同根**。
-  /// Rust 侧建库目录失败 → `STORAGE` / 「本地课表保存失败」，点「确认开学日」看似无反应。
-  /// 现在固定走 [AppPaths.dataDir]，和设置页同源，不再各拼各的。
+  /// 数据库路径：与聊天 / 记忆 / 搜索共用统一 `personal.db`（[AppPaths.databasePath]）。
   String get dbPath {
-    final override = _dbPath;
-    if (override != null) {
+    final String? override = _dbPath;
+    if (override != null && override.trim().isNotEmpty) {
       return override;
     }
-    return <String>[AppPaths.dataDir, 'timetable.db'].join(Platform.pathSeparator);
+    return AppPaths.databasePath;
   }
 
-  CoreApi get _library => _core ?? CoreLibrary.instance();
+  PersonalDatabase _openDb() {
+    final PersonalDatabase? injected = _injectedDb;
+    if (injected != null) {
+      return injected;
+    }
+    return PersonalDatabasePool.open(dbPath);
+  }
+
+  static List<CourseDraft> _toCourseDrafts(List<StoredCourse> courses) {
+    return courses.map((StoredCourse c) {
+      final List<int> parsedWeeks = parseWeeks(c.weeks);
+      return CourseDraft(
+        name: c.name,
+        teacher: c.teacher ?? '',
+        room: c.room ?? '',
+        weekday: c.weekday,
+        startSection: c.startPeriod,
+        endSection: c.endPeriod,
+        weeks: parsedWeeks,
+        rawWeeks: c.weeks,
+      );
+    }).toList(growable: false);
+  }
 
   /// 导入一份课表 HTML（WebView 抓取或调试粘贴都走这里）。
   Future<ImportOutcome> importHtml({
     required String html,
     required String term,
   }) async {
+    final CoreApi? legacyCore = _core;
+    if (legacyCore != null) {
+      return _importHtmlLegacy(legacyCore, html: html, term: term);
+    }
+
+    final String trimmedTerm = term.trim();
+    if (trimmedTerm.isEmpty) {
+      throw describeFailure('BAD_INPUT', '学期不能为空');
+    }
+
+    final TimetableParseResult parsed;
+    try {
+      parsed = _adapter.parseHtml(html, term: trimmedTerm);
+    } on TimetableParseException catch (err) {
+      throw err.toTimetableException();
+    } on Object catch (err) {
+      throw describeFailure('PARSE_FAILED', '课表解析失败：$err');
+    }
+
+    try {
+      final PersonalDatabase db = _openDb();
+      final int imported = db.replaceCoursesForTerm(
+        term: trimmedTerm,
+        courses: _toCourseDrafts(parsed.courses),
+      );
+      return ImportOutcome(
+        term: trimmedTerm,
+        imported: imported,
+        warnings: parsed.warnings,
+      );
+    } on TimetableException {
+      rethrow;
+    } on Object catch (err) {
+      throw describeFailure('STORAGE', '保存课表到本地数据库失败：$err（数据库：$dbPath）');
+    }
+  }
+
+  Future<ImportOutcome> _importHtmlLegacy(
+    CoreApi library, {
+    required String html,
+    required String term,
+  }) async {
     final CoreEnvelope envelope;
     try {
-      envelope = _library.importTimetable(
+      envelope = library.importTimetable(
         html: html,
         term: term,
         dbPath: dbPath,
@@ -461,27 +523,70 @@ class TimetableService {
     if (!envelope.ok) {
       throw describeFailure(envelope.code, envelope.message);
     }
-    final data = envelope.data ?? const <String, dynamic>{};
+    final Map<String, dynamic> data = envelope.data ?? const <String, dynamic>{};
     return ImportOutcome(
       term: data['term'] as String? ?? term,
       imported: data['imported'] as int? ?? 0,
       warnings: (data['warnings'] as List<dynamic>? ?? const <dynamic>[])
-          .map((item) => item.toString())
+          .map((dynamic item) => item.toString())
           .toList(growable: false),
     );
   }
 
   /// 门户周数据 JSON 入库（W6 新形态）。
-  ///
-  /// 合并规则（相邻节次、周集合压缩）在 Rust 侧；这里只负责把 JSON 送下去并把
-  /// `partial/missing_weeks` 如实带回 UI。
   Future<ScheduleImportOutcome> importScheduleJson({
+    required String scheduleJson,
+    required String term,
+  }) async {
+    final CoreApi? legacyCore = _core;
+    if (legacyCore != null) {
+      return _importScheduleJsonLegacy(legacyCore, scheduleJson: scheduleJson, term: term);
+    }
+
+    final String trimmedTerm = term.trim();
+    if (trimmedTerm.isEmpty) {
+      throw describeFailure('BAD_INPUT', '学期不能为空');
+    }
+
+    final ScheduleMergeResult merged;
+    try {
+      merged = _adapter.parseJson(scheduleJson, term: trimmedTerm);
+    } on TimetableParseException catch (err) {
+      throw err.toTimetableException();
+    } on Object catch (err) {
+      throw describeFailure('PARSE_FAILED', '课表 JSON 解析失败：$err');
+    }
+
+    try {
+      final PersonalDatabase db = _openDb();
+      final int imported = db.replaceCoursesForTerm(
+        term: trimmedTerm,
+        courses: _toCourseDrafts(merged.courses),
+      );
+      return ScheduleImportOutcome(
+        term: trimmedTerm,
+        imported: imported,
+        warnings: merged.warnings,
+        weeksSeen: merged.weeksSeen,
+        missingWeeks: merged.missingWeeks,
+        partial: merged.partial,
+        weekcount: merged.weekcount,
+      );
+    } on TimetableException {
+      rethrow;
+    } on Object catch (err) {
+      throw describeFailure('STORAGE', '保存课表到本地数据库失败：$err（数据库：$dbPath）');
+    }
+  }
+
+  Future<ScheduleImportOutcome> _importScheduleJsonLegacy(
+    CoreApi library, {
     required String scheduleJson,
     required String term,
   }) async {
     final CoreEnvelope envelope;
     try {
-      envelope = _library.importScheduleJson(
+      envelope = library.importScheduleJson(
         json: scheduleJson,
         term: term,
         dbPath: dbPath,
@@ -494,7 +599,7 @@ class TimetableService {
     if (!envelope.ok) {
       throw describeFailure(envelope.code, envelope.message);
     }
-    final data = envelope.data ?? const <String, dynamic>{};
+    final Map<String, dynamic> data = envelope.data ?? const <String, dynamic>{};
     return ScheduleImportOutcome(
       term: data['term'] as String? ?? term,
       imported: data['imported'] as int? ?? 0,
@@ -514,15 +619,35 @@ class TimetableService {
     );
   }
 
-  /// 设置/修正学期开始日（`YYYY-MM-DD`，空串=清空）。
-  ///
-  /// #91：失败时把**数据库绝对路径**和 **Rust 原始错误**一起带出去，
-  /// 不再只给一句「本地课表保存失败」而把细节吞掉。
+  /// 设置/修正学期开始日（严格校验 `YYYY-MM-DD`，空串=清空）。
   Future<void> setTermStart({required String term, required String startsOn}) async {
     final String path = dbPath;
+    final CoreApi? legacyCore = _core;
+    if (legacyCore != null) {
+      return _setTermStartLegacy(legacyCore, term: term, startsOn: startsOn, path: path);
+    }
+
+    try {
+      final PersonalDatabase db = _openDb();
+      db.setTermStart(term: term, startDate: startsOn);
+    } on FormatException catch (err) {
+      throw describeFailure('BAD_INPUT', '${err.message}（数据库：$path）');
+    } on ArgumentError catch (err) {
+      throw describeFailure('BAD_INPUT', '${err.message}（数据库：$path）');
+    } on Object catch (err) {
+      throw describeFailure('TERM_START_WRITE_FAILED', '保存学期开始日失败：$err（数据库：$path）');
+    }
+  }
+
+  Future<void> _setTermStartLegacy(
+    CoreApi library, {
+    required String term,
+    required String startsOn,
+    required String path,
+  }) async {
     final CoreEnvelope envelope;
     try {
-      envelope = _library.setTermStart(term: term, startsOn: startsOn, dbPath: path);
+      envelope = library.setTermStart(term: term, startsOn: startsOn, dbPath: path);
     } on CoreUnavailable catch (failure) {
       throw TimetableException(
         code: 'CORE_UNAVAILABLE',
@@ -530,16 +655,13 @@ class TimetableService {
         message: '${failure.detail}（数据库：$path）',
       );
     } on Object catch (err) {
-      // t12 F3：不要用宽泛的 INTERNAL（那会把原始异常串暴露给用户），
-      // 用专用错误码，诊断里仍保留原始错误与数据库绝对路径。
       throw describeFailure('TERM_START_WRITE_FAILED', '调用端侧核心失败：$err（数据库：$path）');
     }
     if (!envelope.ok) {
       final String detail = (envelope.message ?? '').trim();
       final String rawCode = envelope.code ?? '';
-      final String code = rawCode == 'INTERNAL' || rawCode.isEmpty
-          ? 'TERM_START_WRITE_FAILED'
-          : rawCode;
+      final String code =
+          rawCode == 'INTERNAL' || rawCode.isEmpty ? 'TERM_START_WRITE_FAILED' : rawCode;
       throw describeFailure(
         code,
         '${detail.isEmpty ? '未知原因' : detail}（数据库：$path）',
@@ -549,89 +671,169 @@ class TimetableService {
 
   /// 学期记录（含用户确认过的开学日）。
   Future<List<TermSummary>> listTermRecords() async {
-    final envelope = _library.listTerms(dbPath: dbPath);
-    if (!envelope.ok) {
-      throw describeFailure(envelope.code, envelope.message);
+    final CoreApi? legacyCore = _core;
+    if (legacyCore != null) {
+      final CoreEnvelope envelope = legacyCore.listTerms(dbPath: dbPath);
+      if (!envelope.ok) {
+        throw describeFailure(envelope.code, envelope.message);
+      }
+      final List<dynamic> terms =
+          (envelope.data?['terms'] as List<dynamic>? ?? const <dynamic>[]);
+      return terms
+          .whereType<Map<String, dynamic>>()
+          .map((Map<String, dynamic> item) => TermSummary(
+                term: item['term'] as String? ?? '',
+                startsOn: item['starts_on'] as String? ?? '',
+              ))
+          .where((TermSummary item) => item.term.isNotEmpty)
+          .toList(growable: false);
     }
-    final terms = (envelope.data?['terms'] as List<dynamic>? ?? const <dynamic>[]);
-    return terms.whereType<Map<String, dynamic>>().map((Map<String, dynamic> item) {
-      return TermSummary(
-        term: item['term'] as String? ?? '',
-        startsOn: item['starts_on'] as String? ?? '',
-      );
-    }).where((TermSummary item) => item.term.isNotEmpty).toList(growable: false);
+
+    try {
+      final PersonalDatabase db = _openDb();
+      return db
+          .listTerms()
+          .map((TermRecord record) => record.toTermSummary())
+          .toList(growable: false);
+    } on Object catch (err) {
+      throw describeFailure('STORAGE', '读取学期列表失败：$err');
+    }
   }
 
   /// ICS 导出目录（t12 F2）：**与 dbPath 同一个数据根** `<AppPaths.dataDir>/exports`。
-  ///
-  /// 旧实现自拼 `LOCALAPPDATA/APPDATA/HOME/cwd`，Android 上回落到 cwd（`/`）且未走
-  /// `AppPaths.normalizeBase`，产出 `//yunong/exports` → STORAGE 失败。现在统一走
-  /// [AppPaths.dataDir]，纯函数 [exportDirectoryUnder] 便于离线断言 Android 形状。
   static String exportDirectoryUnder(String dataDir) =>
       <String>[dataDir, 'exports'].join(Platform.pathSeparator);
 
   String get exportDirectory => _exportDir ?? exportDirectoryUnder(AppPaths.dataDir);
 
-  /// 导出某学期课表为 `.ics`（W7）。
-  ///
-  /// 学期开始日未确认时后端返回 `TERM_START_UNKNOWN`，这里原样抛给 UI（有专门文案）。
+  /// 导出某学期课表为 `.ics`（RFC 5545，UTF-8 无 BOM，CRLF，稳定 UID）。
   Future<IcsExportResult> exportIcs({required String term}) async {
-    final directory = exportDirectory;
-    final path = uniqueIcsPath(
-      directory: directory,
-      fileName: icsFileName(term),
-      exists: _pathExists ?? (String candidate) => File(candidate).existsSync(),
-    );
-    final CoreEnvelope envelope;
+    final CoreApi? legacyCore = _core;
+    if (legacyCore != null) {
+      final String path = uniqueIcsPath(
+        directory: exportDirectory,
+        fileName: icsFileName(term),
+        exists: _pathExists ?? (String candidate) => File(candidate).existsSync(),
+      );
+      final CoreEnvelope envelope;
+      try {
+        envelope = legacyCore.exportIcs(term: term, outPath: path, dbPath: dbPath);
+      } on CoreUnavailable {
+        rethrow;
+      } on Object catch (err) {
+        throw readableExportFailure(describeFailure('INTERNAL', '调用端侧核心失败：$err'));
+      }
+      if (!envelope.ok) {
+        throw readableExportFailure(describeFailure(envelope.code, envelope.message));
+      }
+      final Map<String, dynamic> data = envelope.data ?? const <String, dynamic>{};
+      return IcsExportResult(
+        path: data['path'] as String? ?? path,
+        events: data['events'] as int? ?? 0,
+      );
+    }
+
+    final PersonalDatabase db;
+    final String termStartIso;
+    final List<StoredCourse> courses;
     try {
-      envelope = _library.exportIcs(term: term, outPath: path, dbPath: dbPath);
-    } on CoreUnavailable {
-      rethrow;
+      db = _openDb();
+      termStartIso = db.getTermStart(term) ?? '';
+      courses = db
+          .queryCourses(term: term)
+          .map((CourseRecord c) => c.toStoredCourse())
+          .toList(growable: false);
     } on Object catch (err) {
-      throw readableExportFailure(describeFailure('INTERNAL', '调用端侧核心失败：$err'));
+      throw readableExportFailure(describeFailure('STORAGE', '读取课表数据失败：$err'));
     }
-    if (!envelope.ok) {
-      throw readableExportFailure(describeFailure(envelope.code, envelope.message));
-    }
-    final data = envelope.data ?? const <String, dynamic>{};
-    return IcsExportResult(
-      path: data['path'] as String? ?? path,
-      events: data['events'] as int? ?? 0,
+
+    return exportIcsToFile(
+      term: term,
+      termStartIso: termStartIso,
+      courses: courses,
+      directory: exportDirectory,
+      pathExists: _pathExists,
     );
   }
-  /// 查某学期的课程。
-  Future<List<StoredCourse>> listCourses({required String term}) async {
-    final envelope = _library.listCourses(term: term, dbPath: dbPath);
-    if (!envelope.ok) {
-      throw describeFailure(envelope.code, envelope.message);
+
+  /// 查某学期的课程，支持按 [week]（过滤 `weeks_json`）与 [weekday]（1..7）精准过滤。
+  ///
+  /// 省略 [term] 时自动取最近更新的学期。
+  Future<List<StoredCourse>> listCourses({
+    String? term,
+    int? week,
+    int? weekday,
+  }) async {
+    final CoreApi? legacyCore = _core;
+    if (legacyCore != null) {
+      final String effectiveTerm = (term != null && term.trim().isNotEmpty)
+          ? term.trim()
+          : ((await listTerms()).firstOrNull ?? '');
+      if (effectiveTerm.isEmpty) {
+        return const <StoredCourse>[];
+      }
+      final CoreEnvelope envelope =
+          legacyCore.listCourses(term: effectiveTerm, dbPath: dbPath);
+      if (!envelope.ok) {
+        throw describeFailure(envelope.code, envelope.message);
+      }
+      final List<dynamic> courses =
+          (envelope.data?['courses'] as List<dynamic>? ?? const <dynamic>[]);
+      Iterable<StoredCourse> items =
+          courses.whereType<Map<String, dynamic>>().map(StoredCourse.fromJson);
+      if (weekday != null) {
+        items = items.where((StoredCourse c) => c.weekday == weekday);
+      }
+      if (week != null) {
+        items = items.where((StoredCourse c) => parseWeeks(c.weeks).contains(week));
+      }
+      return items.toList(growable: false);
     }
-    final courses =
-        (envelope.data?['courses'] as List<dynamic>? ?? const <dynamic>[]);
-    return courses
-        .whereType<Map<String, dynamic>>()
-        .map(StoredCourse.fromJson)
-        .toList(growable: false);
+
+    try {
+      final PersonalDatabase db = _openDb();
+      String effectiveTerm = (term ?? '').trim();
+      if (effectiveTerm.isEmpty) {
+        final List<TermRecord> terms = db.listTerms();
+        if (terms.isEmpty) {
+          return const <StoredCourse>[];
+        }
+        effectiveTerm = terms.first.term;
+      }
+      return db
+          .queryCourses(term: effectiveTerm, week: week, weekday: weekday)
+          .map((CourseRecord c) => c.toStoredCourse())
+          .toList(growable: false);
+    } on RangeError catch (err) {
+      throw describeFailure('BAD_INPUT', err.toString());
+    } on Object catch (err) {
+      throw describeFailure('STORAGE', '查询课程失败：$err');
+    }
   }
 
   /// 所有学期（最近的在前）。
   Future<List<String>> listTerms() async {
-    final envelope = _library.listTerms(dbPath: dbPath);
-    if (!envelope.ok) {
-      throw describeFailure(envelope.code, envelope.message);
+    final CoreApi? legacyCore = _core;
+    if (legacyCore != null) {
+      final CoreEnvelope envelope = legacyCore.listTerms(dbPath: dbPath);
+      if (!envelope.ok) {
+        throw describeFailure(envelope.code, envelope.message);
+      }
+      final List<dynamic> terms =
+          (envelope.data?['terms'] as List<dynamic>? ?? const <dynamic>[]);
+      return terms
+          .map((dynamic item) => item is Map<String, dynamic> ? item['term'] : item)
+          .map((dynamic item) => item?.toString() ?? '')
+          .where((String item) => item.isNotEmpty)
+          .toList(growable: false);
     }
-    final terms = (envelope.data?['terms'] as List<dynamic>? ?? const <dynamic>[]);
-    return terms
-        .map((item) => item is Map<String, dynamic> ? item['term'] : item)
-        .map((item) => item?.toString() ?? '')
-        .where((item) => item.isNotEmpty)
-        .toList(growable: false);
+
+    final List<TermSummary> records = await listTermRecords();
+    return records.map((TermSummary item) => item.term).toList(growable: false);
   }
 }
 
 /// 内置调试样本：正常课表页 / 改版后的页面。
-///
-/// 定位是**确定性回归入口**（不需要 WebView 也能验通 解析→落库→查询），
-/// 也是"解析失败不能静默"这条规则的现场演示。
 class DebugFixtures {
   static const String samplePage = 'assets/fixtures/timetable_sample.html';
   static const String revampedPage = 'assets/fixtures/timetable_revamp.html';
@@ -639,10 +841,7 @@ class DebugFixtures {
   static Future<String> load(String asset) => rootBundle.loadString(asset);
 
   /// 课表页的抓取脚本说明（WebView 注入用，见 `webview_fetcher.dart`）。
-  ///
-  /// 这里保留一份纯文本契约，方便没有 WebView 的平台也能对脚本做静态检查。
-  static String get extractionScriptDescription =>
-      jsonEncode(<String, String>{
+  static String get extractionScriptDescription => jsonEncode(<String, String>{
         'detect': '页面出现课表 table 或已登录特征 → 回传 login_done',
         'extract': '取 table#timetable 的 outerHTML，postMessage 回传 timetable',
         'fallback': '找不到表 → 回传 error(HTML_CHANGED)，',

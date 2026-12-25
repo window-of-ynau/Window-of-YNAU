@@ -1,6 +1,10 @@
 #include "flutter_window.h"
 
+#include <dwmapi.h>
+#include <flutter/standard_method_codec.h>
+
 #include <optional>
+#include <string>
 
 #include "flutter/generated_plugin_registrant.h"
 
@@ -27,6 +31,44 @@ bool FlutterWindow::OnCreate() {
   RegisterPlugins(flutter_controller_->engine());
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
+  titlebar_channel_ =
+      std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+          flutter_controller_->engine()->messenger(), "yunong/titlebar",
+          &flutter::StandardMethodCodec::GetInstance());
+  titlebar_channel_->SetMethodCallHandler(
+      [this](const flutter::MethodCall<flutter::EncodableValue>& call,
+             std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>
+                 result) {
+        if (call.method_name() != "setDark") {
+          result->NotImplemented();
+          return;
+        }
+        bool dark = false;
+        if (const auto* args =
+                std::get_if<flutter::EncodableMap>(call.arguments())) {
+          const auto it = args->find(flutter::EncodableValue("dark"));
+          if (it != args->end()) {
+            if (const auto* flag = std::get_if<bool>(&it->second)) {
+              dark = *flag;
+            }
+          }
+        }
+        HWND hwnd = GetHandle();
+        if (!hwnd) {
+          result->Success(flutter::EncodableValue(std::string("NOT_FOUND")));
+          return;
+        }
+        BOOL value = dark ? TRUE : FALSE;
+        // 20 = DWMWA_USE_IMMERSIVE_DARK_MODE (Win10 20H1+/Win11);
+        // 19 = legacy attribute on Win10 1809/1903.
+        HRESULT hr = DwmSetWindowAttribute(hwnd, 20, &value, sizeof(value));
+        if (FAILED(hr)) {
+          hr = DwmSetWindowAttribute(hwnd, 19, &value, sizeof(value));
+        }
+        result->Success(flutter::EncodableValue(
+            SUCCEEDED(hr) ? std::string("") : std::string("UNSUPPORTED")));
+      });
+
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
     this->Show();
   });
@@ -40,6 +82,10 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  if (titlebar_channel_) {
+    titlebar_channel_->SetMethodCallHandler(nullptr);
+    titlebar_channel_ = nullptr;
+  }
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
   }

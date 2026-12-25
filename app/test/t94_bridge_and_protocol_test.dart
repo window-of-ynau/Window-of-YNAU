@@ -79,8 +79,9 @@ void main() {
   });
 
   group('P1-3 Anthropic + 只支持 OpenAI 的上游', () {
-    test('isOpenAiOnlyUpstream 识别 DeepSeek/OpenAI', () {
+    test('isOpenAiOnlyUpstream 识别 DeepSeek/OpenAI 并放行 DeepSeek Anthropic 端点', () {
       expect(isOpenAiOnlyUpstream('https://api.deepseek.com'), isTrue);
+      expect(isOpenAiOnlyUpstream('https://api.deepseek.com/anthropic'), isFalse);
       expect(isOpenAiOnlyUpstream('https://api.openai.com/v1'), isTrue);
       expect(isOpenAiOnlyUpstream('https://api.anthropic.com'), isFalse);
     });

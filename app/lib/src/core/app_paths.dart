@@ -262,22 +262,13 @@ class AppPaths {
     return index <= 0 ? dbPath : dbPath.substring(0, index);
   }
 
-  /// 会话/课表共用的 SQLite 库；凭据密文放在同目录的 `secrets/`。
-  static String get databasePath => <String>[dataDir, 'yunong.db'].join(Platform.pathSeparator);
+  /// 统一端侧 SQLite 数据库 `personal.db`（会话/Turn/课表/日程/三层记忆/FTS5）。
+  static String get databasePath =>
+      <String>[dataDir, 'personal.db'].join(Platform.pathSeparator);
 
-  /// WebView2 用户数据目录（**显式指定**，绝不用 exe 同级的默认值）。
-  ///
-  /// t156：覆盖数据根时跟随覆盖值（`<覆盖目录>/webview2`），而不是 `%LOCALAPPDATA%`。
-  static String get webViewDataDir {
-    if (_overridePath != null) {
-      return <String>[_overridePath!, 'webview2'].join(Platform.pathSeparator);
-    }
-    final String base = baseDirFrom(Platform.environment);
-    if (base.isNotEmpty) {
-      return webViewDataDirUnder(base, debug: kDebugMode);
-    }
-    return <String>[Directory.current.path, '.$dirName', 'webview2'].join(Platform.pathSeparator);
-  }
+  /// WebView 用户数据目录（统一派生自 [dataDir]，Windows 与 Android 行为一致，绝不落回 exe 同级或 `/.yunong`）。
+  static String get webViewDataDir =>
+      <String>[dataDir, 'webview2'].join(Platform.pathSeparator);
 
   /// 设置文件（`settings.json`）与数据根同目录。
   static String get settingsPath =>

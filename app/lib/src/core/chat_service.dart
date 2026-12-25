@@ -1,30 +1,21 @@
-// 流式对话的 Dart 侧：FFI 回调桥接 + 事件模型 + 错误文案。
+// 流式对话与工具调用服务（v2 纯 Dart：零 FFI、零原生 DLL）。
 //
-// # 形状（前端先定形状，Rust 侧配合）
-//
-// ```dart
-// final chat = ChatService();          // 内部复用端侧核心 DLL
-// final stream = chat.send(ChatRequestDto(
-//   channel: ChatChannel.byok,          // ★ 通道可选
-//   model: 'deepseek-flash',
-//   apiKey: key,                        // ★ 只进 DLL，不进日志
-//   messages: <ChatTurn>[ChatTurn.user('你好')],
-// ));
-// stream.events.listen((ChatEvent event) { ... });  // 逐字 delta / 用量 / 结束 / 错误
-// stream.cancel();                       // 停止生成（不再消费上游）
-// ```
-//
-// 回调用 `NativeCallable.listener`：Rust 在后台线程回调，Dart 侧通过端口收，
-// 不阻塞 UI isolate。字符串由 Rust 在回调期间持有、回调返回即释放，Dart 不 free。
+// 默认后端为纯 Dart [DartChatBackend]，统一对接：
+// - `PersonalDatabasePool`（统一 `personal.db`）：`timetable_query`（真正按 week/weekday 过滤）、
+//   `memory_search`（FTS5 + CJK 回退）、`memory_save`（写入并同步 FTS5）；
+// - `DartSearchBackend`：`web_search`（诚实报告未配置或走 BYOK/云端代理）；
+// - `PersonalDbTurnPersistenceHook`：把 Turn 与单调递增 `seq` 事件落 `personal.db`；
+// - `SecretService`：按 `secretKey` 在端侧安全存储中解析凭据明文（绝不进日志/UI）。
 
 import 'dart:async';
 import 'dart:convert';
-import 'dart:ffi';
 
-
-import 'package:ffi/ffi.dart';
-
-import 'ffi_bindings.dart';
+import 'app_paths.dart';
+import 'db/personal_database.dart';
+import 'search/dart_search_backend.dart';
+import 'secret_service.dart';
+import 'turn/tool_registry.dart';
+import 'turn/turn_engine.dart';
 
 /// 通道：BYOK 直连厂商 / 套餐代理。
 enum ChatChannel {
@@ -33,7 +24,7 @@ enum ChatChannel {
 
   const ChatChannel(this.wire, this.label);
 
-  /// 传给 Rust 的字符串（**不要改**：Rust 侧按这两个值分支）
+  /// 协议线名（不要改）
   final String wire;
   final String label;
 }
@@ -89,22 +80,19 @@ class ChatRequestDto {
   final List<ChatTurn> messages;
   final ChatProtocol protocol;
 
-  /// BYOK 的 Key（**仅命令行/测试**用；App 走 [secretKey]，明文不经过 Dart）
+  /// BYOK 的 Key（**仅测试/命令行**用；App 走 [secretKey] 由安全存储读取）
   final String? apiKey;
 
-  /// 安全存储里的 key 名（如 `byok_api_key`）：由 Rust 自己取明文
+  /// 安全存储里的 key 名（如 `byok_api_key` / `provider_<id>`）
   final String? secretKey;
 
-  /// 应用数据目录（Rust 用它定位 secret store）
+  /// 应用数据目录
   final String? dataDir;
 
-  /// 内置工具开关：给了它 Rust 才启用 `memory_search` / `timetable_query`；不给则行为与旧版一致。
-  ///
-  /// **实测（t106）：这是数据库文件路径，不是目录。**传目录会得到
-  /// `SQLITE_CANTOPEN: unable to open database file`（曾按“目录”理解踩过一次）。
+  /// 统一个人数据库 `personal.db` 的**文件路径**（给出后自动启用本地工具）。
   final String? dbPath;
 
-  /// t122：调试开关 —— `required` 时模型被迫调用至少一个工具（DeepSeek 支持）。
+  /// 调试开关 —— `required` 时强制模型调用至少一个工具。
   final String? toolChoice;
 
   /// 套餐通道的访问令牌
@@ -122,10 +110,8 @@ class ChatRequestDto {
         'messages': messages.map((ChatTurn turn) => turn.toJson()).toList(),
         if (secretKey != null && secretKey!.isNotEmpty) 'secret_key': secretKey,
         if (dataDir != null && dataDir!.isNotEmpty) 'data_dir': dataDir,
-    // 注意：必须是目录（传 .db 文件路径会让 Rust 把它当目录用）
-    if (dbPath != null && dbPath!.isNotEmpty) 'db_path': dbPath,
-    if (toolChoice != null && toolChoice!.isNotEmpty) 'tool_choice': toolChoice,
-        // 仅测试/命令行用；App 正常路径不会带明文
+        if (dbPath != null && dbPath!.isNotEmpty) 'db_path': dbPath,
+        if (toolChoice != null && toolChoice!.isNotEmpty) 'tool_choice': toolChoice,
         if (apiKey != null && apiKey!.isNotEmpty) 'api_key': apiKey,
         if (cloudToken != null && cloudToken!.isNotEmpty) 'cloud_token': cloudToken,
         if (baseUrl != null && baseUrl!.isNotEmpty) 'base_url': baseUrl,
@@ -175,13 +161,17 @@ class ChatEvent {
   // ---- 工具调用（t102）----
   /// 同一次调用的 started/completed 用同一个 id 配对。
   final String? toolCallId;
+
   /// 工具名（如 `timetable_query`）。
   final String? toolName;
+
   /// 参数 JSON 原文（UI 折叠展示，不做结构假设）。
   final String? toolArgs;
+
   /// 结果是否成功；失败时 [errorCode]/[errorMessage] 会带上原因。
   final bool? toolOk;
-  /// 结果的一句话摘要（如「5 条结果」），不含大段 JSON。
+
+  /// 结果的一句话摘要（如「找到 2 门课」），不含大段 JSON。
   final String? toolSummary;
 
   /// meta 帧里的工具状态（t122：判断“没挂工具”还是“模型不调用”）。
@@ -201,8 +191,8 @@ class ChatEvent {
     if (decoded is! Map<String, dynamic>) {
       return const ChatEvent(kind: ChatEventKind.unknown);
     }
-    final type = decoded['type'] as String?;
-    final usage = decoded['usage'];
+    final String? type = decoded['type'] as String?;
+    final Object? usage = decoded['usage'];
     return ChatEvent(
       kind: _kindOf(type),
       text: decoded['text'] as String?,
@@ -212,9 +202,12 @@ class ChatEvent {
           ((decoded['channel'] as Map<dynamic, dynamic>?)?['channel'] as String?),
       errorCode: (decoded['code'] as String?) ?? _codeOf(decoded['code']),
       errorMessage: decoded['message'] as String?,
-      promptTokens: _intOf(decoded['prompt_tokens'] ?? (usage is Map ? usage['prompt_tokens'] : null)),
-      completionTokens:
-          _intOf(decoded['completion_tokens'] ?? (usage is Map ? usage['completion_tokens'] : null)),
+      promptTokens: _intOf(
+        decoded['prompt_tokens'] ?? (usage is Map ? usage['prompt_tokens'] : null),
+      ),
+      completionTokens: _intOf(
+        decoded['completion_tokens'] ?? (usage is Map ? usage['completion_tokens'] : null),
+      ),
       finishReason: decoded['finish'] as String? ?? decoded['reason'] as String?,
       toolCallId: (decoded['call_id'] as String?) ?? (decoded['id'] as String?),
       toolName: decoded['name'] as String?,
@@ -222,7 +215,6 @@ class ChatEvent {
       toolOk: decoded['ok'] is bool ? decoded['ok'] as bool : null,
       toolSummary: decoded['summary'] as String?,
       toolsEnabled: decoded['tools_enabled'] is bool ? decoded['tools_enabled'] as bool : null,
-      // 元素可能是字符串，也可能是 {"name": "..."} 对象 —— 两种都归一成工具名。
       tools: decoded['tools'] is List
           ? (decoded['tools'] as List<dynamic>)
               .map((dynamic item) => item is Map ? '${item['name'] ?? ''}' : '$item')
@@ -279,10 +271,7 @@ String describeChatError(String? code) => switch (code) {
       _ => '出错了，请稍后重试',
     };
 
-/// 一次对话的运行时诊断（**内存对象**，供界面读取；不打印日志）。
-///
-/// 记录六个关键节点：send 调用 / handle 返回值 / 回调注册 / 回调触发 / 事件累计 / 流结束。
-/// 任何异常都写进 [lastError]，**不静默吞掉**。**绝不包含 Key 明文**。
+/// 一次对话的运行时诊断（**内存对象**，供界面读取；不打印日志、绝不含 Key 明文）。
 class ChatDiagnostics {
   bool sendCalled = false;
   String channel = '';
@@ -294,14 +283,13 @@ class ChatDiagnostics {
   String? callbackError;
   int eventsReceived = 0;
   String? lastEventKind;
-  /// P0-1 观测：收到多少条 delta、最后一条 delta 的文本长度（判断"只出几个字就停"）
   int deltaCount = 0;
   int lastDeltaLength = 0;
   String mergedText = '';
   String? lastError;
-  /// 终态时间（done/error/cancel）；为空说明流从未进入终态
   DateTime? finishedAt;
   DateTime? startedAt;
+
   /// 界面横幅（3 秒无事件时显示）。
   String get banner =>
       '对话没有启动 · 通道=$channel · handle=${handle ?? "-"} · '
@@ -325,13 +313,18 @@ class ChatDiagnostics {
         'finished_at=${finishedAt?.toIso8601String() ?? "-"}',
       ].join(' | ');
 }
+
 /// 一次对话的句柄（事件流 + 取消）。
 class ChatStream {
-  ChatStream._(this._events, this._handle, this._backend, this._onClose, this.diagnostics);
+  ChatStream._(
+    this._events,
+    this._handle,
+    this._backend,
+    this._onClose,
+    this.diagnostics,
+  );
 
-  /// 本轮对话的诊断（界面失败横幅/复制按钮用）。
   final ChatDiagnostics diagnostics;
-
   final Stream<ChatEvent> _events;
   final int _handle;
   final ChatBackend _backend;
@@ -348,7 +341,7 @@ class ChatStream {
   }
 }
 
-/// FFI 后端（可替换：测试用 fake，不需要真 DLL）。
+/// 对话引擎后端抽象（生产默认纯 Dart [DartChatBackend]，测试可注入 fake）。
 abstract class ChatBackend {
   /// 发起流；`onChunk` 由后端在收到每个 Chunk 时调用（返回 true 表示继续）。
   int start(String requestJson, bool Function(String chunkJson) onChunk);
@@ -356,124 +349,374 @@ abstract class ChatBackend {
   void cancel(int handle);
 }
 
-/// 真 FFI 后端：`NativeCallable.listener` + `yunong_chat_stream/cancel`。
+/// 基于 `personal.db` 的纯 Dart 内置工具执行器。
 ///
-/// **投递顺序（t79 根因）**：Rust 在 `yunong_chat_stream` 里 spawn 线程后可能**立刻** emit，
-/// 若等函数返回后再登记 sink，首批帧会找不到接收者而丢失（表现为 events=0、无错误）。
-/// 因此这里改成：先自己分配 `streamId` → **先登记** sink → 把 `streamId` 当 `user` 指针传给 Rust
-/// → Rust 原样回传（`ffi.rs` 的 `ChatCallback::emit`）→ 回调按 `user` 找 sink。
-class FfiChatBackend implements ChatBackend {
-  FfiChatBackend() : _lib = CoreLibrary.openCoreLibrary() {
-    _stream = _lib.lookupFunction<_StreamNative, _StreamDart>('yunong_chat_stream');
-    _cancelFn = _lib.lookupFunction<_CancelNative, _CancelDart>('yunong_chat_cancel');
-    // 回调字符串由 Rust CString::into_raw 移交所有权，必须由 Dart 释放
-    try {
-      _freeString = _lib.lookupFunction<Void Function(Pointer<Utf8>), void Function(Pointer<Utf8>)>('yunong_free_string');
-    } on ArgumentError {
-      // 旧包没有该符号：退化为不释放（宁可泄漏也不 double free）
-      _freeString = (Pointer<Utf8> _) {};
+/// 统一读取 `PersonalDatabasePool.open(dbPath)`：
+/// - `timetable_query(term?, week?, weekday?)`：真实过滤 `weeks_json` 与 `weekday`；
+/// - `memory_search(query, limit?)`：FTS5 + CJK 子串/缩写检索；
+/// - `memory_save(kind?, title, content, source?)`：写入 `memory_items` 并同步 `personal_fts`；
+/// - `web_search(query, max_results?)`：委托 [DartSearchBackend]。
+ToolExecutor createPersonalDbToolExecutor({
+  DartSearchBackend? searchBackend,
+  String? defaultDbPath,
+}) {
+  final DartSearchBackend effectiveSearch =
+      searchBackend ?? DartSearchBackend.fixed(const SearchConfig());
+
+  return (
+    String toolName,
+    Map<String, dynamic> args,
+    ToolExecutionContext context,
+  ) async {
+    final String effectiveDbPath =
+        (context.dbPath != null && context.dbPath!.trim().isNotEmpty)
+            ? context.dbPath!.trim()
+            : (defaultDbPath ?? AppPaths.databasePath);
+
+    switch (toolName) {
+      case 'timetable_query':
+        return _executeTimetableQuery(effectiveDbPath, args);
+      case 'memory_search':
+        return _executeMemorySearch(effectiveDbPath, args);
+      case 'memory_save':
+        return _executeMemorySave(effectiveDbPath, args);
+      case 'web_search':
+        return _executeWebSearch(effectiveSearch, args);
+      default:
+        return ToolExecutionResult.failure(
+          errorCode: 'NOT_ALLOWED',
+          summary: '不支持的工具：$toolName',
+        );
     }
+  };
+}
+
+ToolExecutionResult _executeTimetableQuery(
+  String dbPath,
+  Map<String, dynamic> args,
+) {
+  final PersonalDatabase db = PersonalDatabasePool.open(dbPath);
+  String term = ((args['term'] as String?) ?? '').trim();
+  final int? week = (args['week'] as num?)?.toInt();
+  final int? weekday = (args['weekday'] as num?)?.toInt();
+
+  if (term.isEmpty) {
+    final List<TermRecord> terms = db.listTerms();
+    if (terms.isEmpty) {
+      return const ToolExecutionResult.success(
+        summary: '没搜到相关课程（尚未导入课表）',
+        data: <String, dynamic>{'courses': <dynamic>[]},
+      );
+    }
+    term = terms.first.term;
   }
 
-  final DynamicLibrary _lib;
-  late final _StreamDart _stream;
-  late final _CancelDart _cancelFn;
-  late final void Function(Pointer<Utf8>) _freeString;
-
-  int _nextStreamId = 1;
-  final Map<int, _ChatSink> _sinks = <int, _ChatSink>{};
-  final Map<int, int> _handleToStreamId = <int, int>{};
-
-  /// 回调**实际触发**次数（诊断用：区分“回调没来”与“回调来了但被丢”）。
-  int framesFired = 0;
-
-  @override
-  int start(String requestJson, bool Function(String chunkJson) onChunk) {
-    final streamId = _nextStreamId++;
-    final callable = NativeCallable<_ChunkCbNative>.listener(
-      (Pointer<Utf8> chunkJson, Pointer<Void> user) {
-        framesFired += 1;
-        // 回调返回的指针由 Rust `CString::into_raw` 移交所有权：
-        // **必须先拷出内容，再 `yunong_free_string`**——直接把指针当字符串用就是
-        // 悬垂读（t79 的 `Missing extension byte` 就是这么来的）；
-        // 不释放会泄漏，**重复释放是 UB**。
-        final String json = chunkJson.toDartString();
-        _freeString(chunkJson);
-        final sink = _sinks[user.address];
-        (sink?.onChunk ?? onChunk)(json);
+  final List<CourseRecord> courses = db.queryCourses(
+    term: term,
+    week: week,
+    weekday: weekday,
+  );
+  if (courses.isEmpty) {
+    return ToolExecutionResult.success(
+      summary: '没搜到相关课程',
+      data: <String, dynamic>{
+        'term': term,
+        if (week != null) 'week': week,
+        if (weekday != null) 'weekday': weekday,
+        'courses': <dynamic>[],
       },
     );
-    // **先登记再调用**（见类文档）
-    _sinks[streamId] = _ChatSink(callable: callable, onChunk: onChunk);
+  }
 
-    final request = requestJson.toNativeUtf8();
-    final dbPath = ''.toNativeUtf8();
+  const List<String> weekdayLabels = <String>['一', '二', '三', '四', '五', '六', '日'];
+  final List<String> previewParts = courses.take(3).map((CourseRecord c) {
+    final String day = weekdayLabels[(c.weekday - 1).clamp(0, 6)];
+    final String roomPart = c.room.isEmpty ? '' : '@${c.room}';
+    return '${c.name}(周$day 第${c.startSection}-${c.endSection}节$roomPart)';
+  }).toList(growable: false);
+  final String suffix = courses.length > 3 ? ' 等' : '';
+
+  return ToolExecutionResult.success(
+    summary: '找到 ${courses.length} 门课：${previewParts.join('、')}$suffix',
+    data: <String, dynamic>{
+      'term': term,
+      if (week != null) 'week': week,
+      if (weekday != null) 'weekday': weekday,
+      'courses': courses
+          .map((CourseRecord c) => <String, dynamic>{
+                'id': c.id,
+                'name': c.name,
+                'weekday': c.weekday,
+                'start_section': c.startSection,
+                'end_section': c.endSection,
+                'room': c.room,
+                'teacher': c.teacher,
+                'weeks': c.weeks,
+                'raw_weeks': c.rawWeeks,
+              })
+          .toList(growable: false),
+    },
+  );
+}
+
+ToolExecutionResult _executeMemorySearch(
+  String dbPath,
+  Map<String, dynamic> args,
+) {
+  final PersonalDatabase db = PersonalDatabasePool.open(dbPath);
+  final String query = ((args['query'] as String?) ?? '').trim();
+  final int limit = ((args['limit'] as num?)?.toInt() ?? 5).clamp(1, 50);
+
+  final List<PersonalSearchHit> hits = db.searchPersonalFts(
+    query,
+    limit: limit,
+    sourceTypes: const <String>{'memory'},
+  );
+  if (hits.isEmpty) {
+    return const ToolExecutionResult.success(
+      summary: '没搜到相关记忆',
+      data: <String, dynamic>{'hits': <dynamic>[]},
+    );
+  }
+  return ToolExecutionResult.success(
+    summary: '找到 ${hits.length} 条记忆',
+    data: <String, dynamic>{
+      'hits': hits
+          .map((PersonalSearchHit h) => <String, dynamic>{
+                'id': h.numericId,
+                'title': h.title,
+                'snippet': h.snippet,
+                'score': h.score,
+              })
+          .toList(growable: false),
+    },
+  );
+}
+
+ToolExecutionResult _executeMemorySave(
+  String dbPath,
+  Map<String, dynamic> args,
+) {
+  final PersonalDatabase db = PersonalDatabasePool.open(dbPath);
+  final String kind = ((args['kind'] as String?) ?? 'note').trim();
+  final String title = ((args['title'] as String?) ?? '').trim();
+  final String content = ((args['content'] as String?) ?? '').trim();
+  final String source = ((args['source'] as String?) ?? 'assistant').trim();
+
+  final int id = db.insertMemoryItem(
+    kind: kind,
+    title: title,
+    content: content,
+    source: source.isEmpty ? 'assistant' : source,
+  );
+  return ToolExecutionResult.success(
+    summary: '已保存记忆「$title」',
+    data: <String, dynamic>{
+      'id': id,
+      'kind': kind,
+      'title': title,
+    },
+  );
+}
+
+Future<ToolExecutionResult> _executeWebSearch(
+  DartSearchBackend searchBackend,
+  Map<String, dynamic> args,
+) async {
+  final String query = ((args['query'] as String?) ?? '').trim();
+  final int maxResults = ((args['max_results'] as num?)?.toInt() ?? 5).clamp(1, 10);
+  try {
+    final WebSearchResponse response = await searchBackend.search(
+      query,
+      maxResults: maxResults,
+    );
+    if (response.hits.isEmpty) {
+      return ToolExecutionResult.success(
+        summary: '没搜到相关网页',
+        data: response.toJson(),
+      );
+    }
+    return ToolExecutionResult.success(
+      summary: '找到 ${response.hits.length} 条网页结果',
+      data: response.toJson(),
+    );
+  } on SearchBackendException catch (err) {
+    return ToolExecutionResult.failure(
+      errorCode: err.code,
+      summary: err.message,
+    );
+  }
+}
+
+/// 将 Turn 与单调 `seq` 事件流持久化到统一 `personal.db` 的钩子实现。
+class PersonalDbTurnPersistenceHook implements TurnPersistenceHook {
+  PersonalDbTurnPersistenceHook({String? Function()? dbPathResolver})
+      : _dbPathResolver = dbPathResolver;
+
+  final String? Function()? _dbPathResolver;
+
+  PersonalDatabase? _openIfConfigured() {
+    final String? path = _dbPathResolver?.call();
+    if (path == null || path.trim().isEmpty) {
+      return null;
+    }
+    return PersonalDatabasePool.open(path.trim());
+  }
+
+  @override
+  Future<void> onTurnStart({
+    required String sessionId,
+    required String turnId,
+    required String model,
+    required String channel,
+  }) async {
+    final PersonalDatabase? db = _openIfConfigured();
+    if (db == null) {
+      return;
+    }
+    if (db.getSession(sessionId) == null) {
+      db.upsertSession(id: sessionId, title: '');
+    }
     try {
-      final handle = _stream(request, dbPath, callable.nativeFunction, Pointer<Void>.fromAddress(streamId));
-      if (handle > 0) {
-        _handleToStreamId[handle] = streamId;
-      } else {
-        _sinks.remove(streamId)?.callable.close();
-      }
-      return handle;
-    } finally {
-      calloc.free(request);
-      calloc.free(dbPath);
+      db.createTurn(
+        id: turnId,
+        sessionId: sessionId,
+        userText: '',
+        status: 'running',
+        model: model,
+        protocol: channel,
+      );
+    } on Object {
+      db.updateTurnStatus(turnId: turnId, status: 'running');
     }
   }
 
   @override
-  void cancel(int handle) {
-    _cancelFn(handle);
-    final streamId = _handleToStreamId.remove(handle);
-    if (streamId != null) {
-      _sinks.remove(streamId)?.callable.close();
+  Future<void> onEvent({
+    required String sessionId,
+    required String turnId,
+    required int seq,
+    required Map<String, dynamic> event,
+  }) async {
+    final PersonalDatabase? db = _openIfConfigured();
+    if (db == null) {
+      return;
     }
+    final String kind = (event['type'] as String?) ?? 'event';
+    db.appendTurnEvent(turnId: turnId, kind: kind, payload: event);
+  }
+
+  @override
+  Future<void> onTurnFinish({
+    required String sessionId,
+    required String turnId,
+    required String status,
+    String? finishReason,
+    String? errorCode,
+  }) async {
+    final PersonalDatabase? db = _openIfConfigured();
+    if (db == null) {
+      return;
+    }
+    db.updateTurnStatus(turnId: turnId, status: status);
   }
 }
 
-class _ChatSink {
-  _ChatSink({required this.callable, required this.onChunk});
+/// 构造默认纯 Dart [DartChatBackend]（已接通 `personal.db` 工具、Turn 持久化与安全存储凭据解析）。
+DartChatBackend createDefaultChatBackend({
+  SecretService? secrets,
+  DartSearchBackend? searchBackend,
+  String? defaultDbPath,
+  bool persistTurns = true,
+}) {
+  final SecretService effectiveSecrets = secrets ?? SecretService();
+  String? activeDbPath = defaultDbPath;
 
-  final NativeCallable<_ChunkCbNative> callable;
-  final void Function(String) onChunk;
+  final DartChatBackend inner = DartChatBackend(
+    toolExecutor: createPersonalDbToolExecutor(
+      searchBackend: searchBackend,
+      defaultDbPath: defaultDbPath,
+    ),
+    secretResolver: (String secretKey) => effectiveSecrets.get(secretKey),
+    persistenceHook: persistTurns
+        ? PersonalDbTurnPersistenceHook(
+            dbPathResolver: () => activeDbPath,
+          )
+        : null,
+  );
+  // 若需要按单次请求动态绑定 db_path 进行 Turn 持久化，可在 ChatService 中同步 activeDbPath。
+  return _DbAwareDartChatBackend(
+    delegate: inner,
+    onDbPath: (String? dbPath) {
+      if (dbPath != null && dbPath.trim().isNotEmpty) {
+        activeDbPath = dbPath.trim();
+      }
+    },
+  );
 }
 
-// listener 只能返回 void（取消走 yunong_chat_cancel，而不是回调返回值）
-typedef _ChunkCbNative = Void Function(Pointer<Utf8>, Pointer<Void>);
-typedef _StreamNative = Int64 Function(
-    Pointer<Utf8>, Pointer<Utf8>, Pointer<NativeFunction<_ChunkCbNative>>, Pointer<Void>);
-typedef _StreamDart = int Function(
-    Pointer<Utf8>, Pointer<Utf8>, Pointer<NativeFunction<_ChunkCbNative>>, Pointer<Void>);
-typedef _CancelNative = Int32 Function(Int64);
-typedef _CancelDart = int Function(int);
+class _DbAwareDartChatBackend extends DartChatBackend {
+  _DbAwareDartChatBackend({
+    required DartChatBackend delegate,
+    required this.onDbPath,
+  }) : _delegate = delegate;
+
+  final DartChatBackend _delegate;
+  final void Function(String? dbPath) onDbPath;
+
+  @override
+  int start(String requestJson, ChatChunkCallback onChunk) {
+    try {
+      final Object? decoded = jsonDecode(requestJson);
+      if (decoded is Map<String, dynamic>) {
+        onDbPath(decoded['db_path'] as String?);
+      }
+    } on FormatException {
+      // Malformed JSON handled by delegate.
+    }
+    return _delegate.start(requestJson, onChunk);
+  }
+
+  @override
+  void cancel(int handle) => _delegate.cancel(handle);
+}
 
 /// 对话服务：UI 只依赖它。
 class ChatService {
-  ChatService({ChatBackend? backend}) : _backend = backend ?? FfiChatBackend();
+  ChatService({
+    ChatBackend? backend,
+    SecretService? secrets,
+    DartSearchBackend? searchBackend,
+    String? defaultDbPath,
+  }) : _backend = backend ??
+            createDefaultChatBackend(
+              secrets: secrets,
+              searchBackend: searchBackend,
+              defaultDbPath: defaultDbPath,
+            );
 
   final ChatBackend _backend;
 
   /// 发起一次流式对话。
   ChatStream send(ChatRequestDto request) {
-    final diag = ChatDiagnostics()
+    final ChatDiagnostics diag = ChatDiagnostics()
       ..sendCalled = true
       ..channel = request.channel.wire
       ..model = request.model
       ..baseUrl = request.baseUrl ?? '(空)'
       ..protocol = request.protocol.wire
       ..startedAt = DateTime.now();
-    final controller = StreamController<ChatEvent>();
+    final StreamController<ChatEvent> controller = StreamController<ChatEvent>();
     void close() {
       if (!controller.isClosed) {
         unawaited(controller.close());
       }
     }
 
-    var handle = 0;
+    int handle = 0;
     try {
       handle = _backend.start(request.toJson(), (String chunkJson) {
-        final event = ChatEvent.fromJsonString(chunkJson);
+        final ChatEvent event = ChatEvent.fromJsonString(chunkJson);
         diag.eventsReceived += 1;
         diag.lastEventKind = event.kind.name;
         if (event.kind == ChatEventKind.delta) {
@@ -501,7 +744,6 @@ class ChatService {
     } on Object catch (err) {
       diag.callbackRegistered = false;
       diag.callbackError = err.runtimeType.toString();
-      // 不静默：任何异常都进诊断与 UI
       diag.lastError = '${err.runtimeType}: $err';
       diag.finishedAt = DateTime.now();
       if (!controller.isClosed) {
@@ -518,13 +760,13 @@ class ChatService {
     }
 
     if (handle <= 0) {
-      diag.lastError ??= 'yunong_chat_stream 返回 $handle（入口被拒）';
+      diag.lastError ??= '对话引擎返回无效句柄 $handle';
       diag.finishedAt = DateTime.now();
       if (!controller.isClosed) {
         controller.add(const ChatEvent(
           kind: ChatEventKind.error,
           errorCode: 'INTERNAL',
-          errorMessage: '端侧核心未就绪',
+          errorMessage: '对话引擎启动失败',
         ));
       }
       close();

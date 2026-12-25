@@ -5,6 +5,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:http/http.dart' as http;
 
@@ -65,10 +66,16 @@ class SecretTokenVault implements TokenVault {
   final SecretBackend? _secretBackend;
   final SecureKeyValueStore _secureStore;
   final String dbPath;
+  final Map<String, String> _memoryFallback = <String, String>{};
 
   @override
   Future<String?> read(String key) async {
-    final String? stored = await _secureStore.read(key);
+    String? stored;
+    try {
+      stored = await _secureStore.read(key);
+    } on MissingPluginException {
+      stored = _memoryFallback[key];
+    }
     if (stored != null && stored.isNotEmpty && stored != _legacyPlaceholder) {
       return stored;
     }
@@ -100,7 +107,12 @@ class SecretTokenVault implements TokenVault {
     if (value == _legacyPlaceholder) {
       return;
     }
-    await _secureStore.write(key, value);
+    _memoryFallback[key] = value;
+    try {
+      await _secureStore.write(key, value);
+    } on MissingPluginException {
+      // Keep in-memory fallback for widget/unit tests without platform channel.
+    }
     final SecretBackend? backend = _secretBackend;
     if (backend != null) {
       try {
@@ -113,7 +125,12 @@ class SecretTokenVault implements TokenVault {
 
   @override
   Future<void> delete(String key) async {
-    await _secureStore.delete(key);
+    _memoryFallback.remove(key);
+    try {
+      await _secureStore.delete(key);
+    } on MissingPluginException {
+      // Ignore missing platform channel in tests.
+    }
     final SecretBackend? backend = _secretBackend;
     if (backend != null) {
       try {
