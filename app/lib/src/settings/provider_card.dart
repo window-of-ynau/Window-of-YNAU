@@ -82,13 +82,13 @@ class _ProviderCardState extends State<ProviderCard> {
         baseUrl: draft.baseUrl,
         models: draft.models,
       );
+      if (draft.apiKey.isNotEmpty) {
+        await widget.secrets?.save(next.secretKeyName, draft.apiKey);
+      }
       if (provider == null) {
         await widget.store.add(next);
       } else {
         await widget.store.update(next);
-      }
-      if (draft.apiKey.isNotEmpty) {
-        await widget.secrets?.save(next.secretKeyName, draft.apiKey);
       }
       await _refreshKeys();
     } on Object catch (failure) {

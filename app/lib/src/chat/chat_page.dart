@@ -119,12 +119,14 @@ class ChatPage extends StatefulWidget {
 
 /// 公开（而非 `_`）只为 `@visibleForTesting` 的 getter 能被测试读取。
 class ChatPageState extends State<ChatPage> {
-  late final ChatService _service = widget.service ?? ChatService();
-  late final ChatSettings _settings =
-      widget.settings ?? widget.chatSettings?.settings ?? ChatSettings();
   late final SecretService _secrets =
       widget.secretService ?? SecretService(dbPath: widget.dbPath);
+  late final ChatService _service = widget.service ??
+      ChatService(secrets: _secrets, defaultDbPath: widget.dbPath);
+  late final ChatSettings _settings =
+      widget.settings ?? widget.chatSettings?.settings ?? ChatSettings();
   SecretStatus _keyStatus = const SecretStatus(set: false, masked: '');
+  String _resolvedSecretKeyName = SecretService.byokKeyName;
   /// 最近一次「取 Key 状态」失败的原因（诊断可观测；为空 = 没失败过）。
   String? _keyStatusError;
 
@@ -190,6 +192,9 @@ class ChatPageState extends State<ChatPage> {
 
   final List<ChatBubble> _bubbles = <ChatBubble>[];
   ChatStream? _stream;
+  StreamSubscription<ChatEvent>? _streamSub;
+  Timer? _watchdogTimer;
+  int _streamGen = 0;
   bool _streaming = false;
   String? _error;
   /// 首字慢的非致命提示（不取消流）
@@ -205,31 +210,101 @@ class ChatPageState extends State<ChatPage> {
   void initState() {
     super.initState();
     _channel = _settings.channel;
+    _syncModelWithActiveProvider(notify: false);
     // 共享设置源变化（例如在设置页保存了 Key）→ 立即刷新本页状态
     widget.chatSettings?.addListener(_onSharedSettingsChanged);
+    _providers.addListener(_onProviderStoreChanged);
     unawaited(_refreshKeyStatus());
-    // t123：供应商列表（与设置页同一份存储）
-    unawaited(_providers.load());
+    // t123：供应商列表（与设置页同一份存储）；未加载过时触发一次加载
+    if (widget.providerStore == null) {
+      unawaited(_providers.load());
+    }
     _migrateLegacyModel();
     unawaited(_refreshSearchStatus());
   }
 
   @override
   void dispose() {
-    _stream?.cancel();
+    _cancelActiveStream();
     widget.chatSettings?.removeListener(_onSharedSettingsChanged);
+    _providers.removeListener(_onProviderStoreChanged);
+    if (widget.providerStore == null) {
+      _providers.dispose();
+    }
+    _localQuery.dispose();
     _input.dispose();
     _scroll.dispose();
     super.dispose();
   }
 
-  void _onSharedSettingsChanged() {
+  void _cancelActiveStream() {
+    _streamGen += 1;
+    _watchdogTimer?.cancel();
+    _watchdogTimer = null;
+    final StreamSubscription<ChatEvent>? sub = _streamSub;
+    _streamSub = null;
+    if (sub != null) {
+      unawaited(sub.cancel());
+    }
+    final ChatStream? active = _stream;
+    _stream = null;
+    active?.cancel();
+  }
+
+  void _syncModelWithActiveProvider({bool notify = true}) {
+    final List<String> ownModels = _providers.activeModels;
+    if (ownModels.isEmpty || ownModels.contains(_model)) {
+      return;
+    }
+    if (notify && mounted) {
+      setState(() => _model = ownModels.first);
+    } else {
+      _model = ownModels.first;
+    }
+  }
+
+  void _onProviderStoreChanged() {
+    _syncModelWithActiveProvider(notify: false);
     unawaited(_refreshKeyStatus());
-    // t123：供应商列表（与设置页同一份存储）
-    unawaited(_providers.load());
     if (mounted) {
       setState(() {});
     }
+  }
+
+  void _onSharedSettingsChanged() {
+    unawaited(_refreshKeyStatus());
+    if (widget.providerStore == null) {
+      unawaited(_providers.load());
+    }
+    if (mounted) {
+      setState(() {});
+    }
+  }
+
+  String get _effectiveBaseUrl {
+    final ProviderConfig? active = _providers.activeOrNull;
+    if (active != null && active.baseUrl.trim().isNotEmpty) {
+      return active.baseUrl.trim();
+    }
+    return _settings.baseUrl;
+  }
+
+  ChatProtocol get _effectiveProtocol {
+    final String url = _effectiveBaseUrl;
+    final ProviderConfig? active = _providers.activeOrNull;
+    if (active != null && url.isNotEmpty) {
+      final Uri? parsed = Uri.tryParse(url);
+      final String host = parsed?.host.toLowerCase() ?? '';
+      if (DeepSeekPreset.isAnthropicEndpoint(url) ||
+          host == 'anthropic.com' ||
+          host.endsWith('.anthropic.com')) {
+        return ChatProtocol.anthropic;
+      }
+    }
+    return ChatProtocol.values.firstWhere(
+      (ChatProtocol value) => value.wire == _settings.protocol,
+      orElse: () => ChatProtocol.completions,
+    );
   }
 
   void _scrollToBottom() {
@@ -248,7 +323,8 @@ class ChatPageState extends State<ChatPage> {
     if (_channel == 'byok') {
       // t94：DeepSeek/OpenAI 只提供 OpenAI 兼容接口，没有 Anthropic Messages API。
       // 提前拦住，别让用户看到笼统的 UPSTREAM_ERROR。
-      if (_settings.protocol == 'anthropic_messages' && isOpenAiOnlyUpstream(_settings.baseUrl)) {
+      if (_effectiveProtocol == ChatProtocol.anthropic &&
+          isOpenAiOnlyUpstream(_effectiveBaseUrl)) {
         return (
           ready: false,
           reason: '该上游不支持 Anthropic Messages 协议，请改用 OpenAI Completions',
@@ -314,31 +390,29 @@ class ChatPageState extends State<ChatPage> {
     });
     _scrollToBottom();
 
-    final history = _bubbles
-        .where((ChatBubble bubble) => bubble.text.isNotEmpty)
+    final List<ChatTurn> history = _bubbles
+        .where((ChatBubble bubble) => !bubble.isTool && bubble.text.isNotEmpty)
         .map((ChatBubble bubble) => bubble.fromUser
             ? ChatTurn.user(bubble.text)
             : ChatTurn.assistant(bubble.text))
         .toList();
 
-    final request = ChatRequestDto(
+    final String effectiveSecretKey = await _resolveSecretKeyNameForSend();
+    if (!mounted) {
+      return;
+    }
+
+    final ChatRequestDto request = ChatRequestDto(
       channel: _channel == 'cloud' ? ChatChannel.cloud : ChatChannel.byok,
       // t122：发出去的 model 必须与界面上显示的一致（此前 UI 独立状态、请求走 _settings，
       // 存在“显示 A 实际发 B”的风险）。现在两者都读 `_model`。
       model: _model,
-      protocol: ChatProtocol.values.firstWhere(
-        (ChatProtocol value) => value.wire == _settings.protocol,
-        orElse: () => ChatProtocol.completions,
-      ),
+      protocol: _effectiveProtocol,
       messages: history,
-      // BYOK：只传 key 名，明文由 Rust 从安全存储取（Dart 不见明文）
-      baseUrl: _settings.baseUrl,
-      secretKey: _channel == 'byok' ? SecretService.byokKeyName : null,
-      // Rust 侧把 data_dir 当**目录**用（secrets 子目录）：必须传目录，不能传 .db 文件路径，
-      // 否则 set_secret（按 db_path 的父目录）与 chat（按 data_dir）各看一个目录 → 读不到 Key（t54 之后的新根因）。
+      // BYOK：优先使用当前激活供应商的 secretKeyName，未配置时回落 legacy byok_api_key
+      baseUrl: _effectiveBaseUrl,
+      secretKey: _channel == 'byok' ? effectiveSecretKey : null,
       dataDir: _dataDir,
-      // t122：`db_path` 是**数据库文件**路径，也是“启用内置工具”的开关。
-      // provider 化改造时这里漏传 → Rust 不挂工具 → 模型无从调用（本次工具不触发的直接原因）。
       dbPath: widget.dbPath,
       // 调试开关：required = 强制模型至少调用一个工具（区分“模型不调用”与“链路问题”）
       toolChoice: _toolChoiceRequired ? 'required' : null,
@@ -356,68 +430,85 @@ class ChatPageState extends State<ChatPage> {
       return;
     }
     _stream = stream;
-    // 无事件兜底：Rust 回调 ABI 不匹配时事件永远不来，界面就会停在占位三点。
-    // P0-1（t56）：失败必须可观测——内存诊断，不依赖 Release 看不了的日志
+    final int gen = ++_streamGen;
+    // 无事件兜底：P0-1（t56）失败必须可观测——内存诊断，不依赖 Release 看不了的日志
     _diagnostics = stream.diagnostics;
-    var sawEvent = false;
-    // P0-1（t79）：**只提示，不取消**。DeepSeek/思考模型首个 token 常 >3s；
-    // 之前 3s 看门狗直接 cancel → handle=1、callback_registered=true、events=0、无错误，
-    // 正是 owner 看到的“默默被杀”。取消只由用户点「停止」触发。
-    final watchdog = Timer(const Duration(seconds: 5), () {
-      if (!mounted || sawEvent) {
+    bool sawEvent = false;
+    // P0-1（t79）：**只提示，不取消**。取消只由用户点「停止」或清空对话触发。
+    _watchdogTimer?.cancel();
+    _watchdogTimer = Timer(const Duration(seconds: 5), () {
+      if (!mounted || sawEvent || gen != _streamGen) {
         return;
       }
       setState(() {
         _slowHint = '流已启动，但 5 秒内还没收到任何数据（handle=${stream.diagnostics.handle}），仍在等待…';
       });
     });
-    stream.events.listen(
+    _streamSub = stream.events.listen(
       (ChatEvent event) {
-        sawEvent = true;
-        watchdog.cancel();
-        if (_slowHint != null) {
-          setState(() => _slowHint = null);
-        }
-        if (!mounted) {
+        if (gen != _streamGen || !mounted) {
           return;
         }
+        sawEvent = true;
+        _watchdogTimer?.cancel();
+        _watchdogTimer = null;
         setState(() {
+          if (_slowHint != null) {
+            _slowHint = null;
+          }
           switch (event.kind) {
             case ChatEventKind.meta:
               // t122：meta 里带工具状态，用于诊断“没挂工具”还是“模型不调用”。
               if (event.toolsEnabled != null || event.tools != null) {
-                setState(() {
-                  _toolsEnabled = event.toolsEnabled ?? _toolsEnabled;
-                  _tools = event.tools ?? _tools;
-                });
+                _toolsEnabled = event.toolsEnabled ?? _toolsEnabled;
+                _tools = event.tools ?? _tools;
               }
             case ChatEventKind.delta:
-              _bubbles.last.text += event.text ?? '';
-            case ChatEventKind.toolCall:
-              setState(() {
-                _bubbles.add(ChatBubble.tool(
-                  toolName: event.toolName ?? 'tool',
-                  toolArgs: event.toolArgs,
-                  toolCallId: event.toolCallId,
-                ));
-              });
-            case ChatEventKind.toolResult:
-              setState(() {
-                final int index = _bubbles.indexWhere((ChatBubble b) =>
-                    b.isTool && b.toolCallId != null && b.toolCallId == event.toolCallId);
-                if (index >= 0) {
-                  final ChatBubble target = _bubbles[index];
-                  final bool ok = event.toolOk ?? false;
-                  // t104：CANCELLED 与失败语义不同（用户主动停止），UI 要分开显示
-                  if (!ok && event.errorCode == 'CANCELLED') {
-                    target.toolStatus = ToolCallStatus.cancelled;
-                  } else {
-                    target.toolStatus = ok ? ToolCallStatus.ok : ToolCallStatus.failed;
-                  }
-                  target.toolSummary = event.toolSummary ?? (ok ? '已完成' : null);
-                  target.toolError = ok ? null : toolFailureText(event.errorCode, fallback: event.toolSummary ?? event.errorMessage);
+              final String chunk = event.text ?? '';
+              if (chunk.isNotEmpty) {
+                // 工具卡片之后再收到 assistant delta 时必须新建一条文本气泡，
+                // 避免写入 ToolCallCard 气泡导致回复不可见。
+                if (_bubbles.isEmpty ||
+                    _bubbles.last.fromUser ||
+                    _bubbles.last.isTool) {
+                  _bubbles.add(ChatBubble(fromUser: false, text: chunk));
+                } else {
+                  _bubbles.last.text += chunk;
                 }
-              });
+              }
+            case ChatEventKind.toolCall:
+              // 如果工具调用前只是一个空占位气泡，先移除它避免留下孤立的 “…”
+              if (_bubbles.isNotEmpty &&
+                  !_bubbles.last.fromUser &&
+                  !_bubbles.last.isTool &&
+                  _bubbles.last.text.isEmpty) {
+                _bubbles.removeLast();
+              }
+              _bubbles.add(ChatBubble.tool(
+                toolName: event.toolName ?? 'tool',
+                toolArgs: event.toolArgs,
+                toolCallId: event.toolCallId,
+              ));
+            case ChatEventKind.toolResult:
+              final int index = _bubbles.indexWhere((ChatBubble b) =>
+                  b.isTool && b.toolCallId != null && b.toolCallId == event.toolCallId);
+              if (index >= 0) {
+                final ChatBubble target = _bubbles[index];
+                final bool ok = event.toolOk ?? false;
+                // t104：CANCELLED 与失败语义不同（用户主动停止），UI 要分开显示
+                if (!ok && event.errorCode == 'CANCELLED') {
+                  target.toolStatus = ToolCallStatus.cancelled;
+                } else {
+                  target.toolStatus = ok ? ToolCallStatus.ok : ToolCallStatus.failed;
+                }
+                target.toolSummary = event.toolSummary ?? (ok ? '已完成' : null);
+                target.toolError = ok
+                    ? null
+                    : toolFailureText(
+                        event.errorCode,
+                        fallback: event.toolSummary ?? event.errorMessage,
+                      );
+              }
             case ChatEventKind.usage:
               _promptTokens = event.promptTokens ?? _promptTokens;
               _completionTokens = event.completionTokens ?? _completionTokens;
@@ -432,7 +523,12 @@ class ChatPageState extends State<ChatPage> {
         _scrollToBottom();
       },
       onDone: () {
-        watchdog.cancel();
+        if (gen != _streamGen) {
+          return;
+        }
+        _watchdogTimer?.cancel();
+        _watchdogTimer = null;
+        _streamSub = null;
         if (!mounted) {
           return;
         }
@@ -442,6 +538,12 @@ class ChatPageState extends State<ChatPage> {
         });
       },
       onError: (Object _) {
+        if (gen != _streamGen) {
+          return;
+        }
+        _watchdogTimer?.cancel();
+        _watchdogTimer = null;
+        _streamSub = null;
         if (!mounted) {
           return;
         }
@@ -455,10 +557,10 @@ class ChatPageState extends State<ChatPage> {
   }
 
   void _stop() {
-    _stream?.cancel();
+    _cancelActiveStream();
     setState(() {
       _streaming = false;
-      _stream = null;
+      _slowHint = null;
     });
   }
 
@@ -522,11 +624,14 @@ class ChatPageState extends State<ChatPage> {
     if (confirmed != true || !mounted) {
       return;
     }
+    // 必须先取消正在进行的流并重置流状态，再清空气泡列表，防止迟到帧在空列表上抛 StateError。
+    _cancelActiveStream();
     setState(() {
       _bubbles.clear();
       _promptTokens = 0;
       _completionTokens = 0;
       _error = null;
+      _slowHint = null;
       _input.clear();
       _streaming = false;
     });
@@ -680,9 +785,60 @@ class ChatPageState extends State<ChatPage> {
     }
   }
 
+  Future<String> _resolveSecretKeyNameForSend() async {
+    final ProviderConfig? active = _providers.activeOrNull;
+    if (active != null && active.secretKeyName != SecretService.byokKeyName) {
+      try {
+        final SecretStatus providerStatus =
+            await _secrets.status(active.secretKeyName);
+        if (providerStatus.usable) {
+          _resolvedSecretKeyName = active.secretKeyName;
+          return active.secretKeyName;
+        }
+      } on Object {
+        // Ignore lookup error and try legacy fallback below.
+      }
+      try {
+        final SecretStatus legacyStatus =
+            await _secrets.status(SecretService.byokKeyName);
+        if (legacyStatus.usable) {
+          _resolvedSecretKeyName = SecretService.byokKeyName;
+          return SecretService.byokKeyName;
+        }
+      } on Object {
+        // Fall through to cached key name.
+      }
+      return active.secretKeyName;
+    }
+    return _resolvedSecretKeyName;
+  }
+
   Future<void> _refreshKeyStatus() async {
     try {
-      final status = await _secrets.status(SecretService.byokKeyName);
+      final ProviderConfig? active = _providers.activeOrNull;
+      SecretStatus status;
+      String keyName = SecretService.byokKeyName;
+      if (active != null && active.secretKeyName != SecretService.byokKeyName) {
+        final SecretStatus providerStatus =
+            await _secrets.status(active.secretKeyName);
+        if (providerStatus.set || providerStatus.broken) {
+          status = providerStatus;
+          keyName = active.secretKeyName;
+        } else {
+          final SecretStatus legacyStatus =
+              await _secrets.status(SecretService.byokKeyName);
+          if (legacyStatus.set || legacyStatus.broken) {
+            status = legacyStatus;
+            keyName = SecretService.byokKeyName;
+          } else {
+            status = providerStatus;
+            keyName = active.secretKeyName;
+          }
+        }
+      } else {
+        status = await _secrets.status(SecretService.byokKeyName);
+      }
+      _resolvedSecretKeyName = keyName;
       if (mounted) {
         setState(() => _keyStatus = status);
       }

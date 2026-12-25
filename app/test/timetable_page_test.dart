@@ -5,7 +5,7 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:yunong/src/campus/timetable_page.dart';
-import 'package:yunong/src/core/ffi_bindings.dart';
+import 'package:yunong/src/core/core_status.dart';
 import 'package:yunong/src/core/timetable_service.dart';
 
 /// 按队列返回响应的假核心。
