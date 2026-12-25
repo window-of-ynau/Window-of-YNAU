@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "云农之窗端侧核心：本地记忆、上下文、检索、日历、直连网关（供 Flutter FFI 调用）"
 
 # 端侧核心同时产出 rlib（内部使用）与 cdylib（Flutter 的 dart:ffi 加载）

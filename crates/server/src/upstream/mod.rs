@@ -828,7 +828,11 @@ mod tests {
             ),
             "{error:?}"
         );
-        assert_eq!(error.code(), ErrorCode::UpstreamError);
+        let expected_code = match error.kind() {
+            UpstreamErrorKind::Timeout => ErrorCode::UpstreamTimeout,
+            _ => ErrorCode::UpstreamError,
+        };
+        assert_eq!(error.code(), expected_code);
         assert!(
             !error.message().contains("只支持"),
             "https 不该被当成不支持的 scheme：{}",

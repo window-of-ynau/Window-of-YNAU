@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "云农之窗服务端：鉴权、代理转发、配额、知识检索、审计"
 
 [dependencies]
