@@ -10,6 +10,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
 import '../secret_service.dart';
@@ -311,6 +312,8 @@ class SecureStorageSecretBackend implements SecretBackend {
       }
       _cache[key] = value;
       return value;
+    } on MissingPluginException {
+      return _cache[key];
     } on Object {
       _brokenKeys.add(key);
       _reasons[key] = '安全存储密文无法解密，请重新填写凭据';
@@ -350,6 +353,13 @@ class SecureStorageSecretBackend implements SecretBackend {
       return SecureSecretStatus(
         set: true,
         masked: maskSecretValue(value),
+        backend: backendName,
+      );
+    } on MissingPluginException {
+      final String? cached = _cache[key];
+      return SecureSecretStatus(
+        set: cached != null && cached.isNotEmpty,
+        masked: cached == null ? '' : maskSecretValue(cached),
         backend: backendName,
       );
     } on Object {

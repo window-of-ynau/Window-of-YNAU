@@ -1,17 +1,13 @@
-// 联网搜索的 Dart 侧（ADR-19 决策 5）：**诚实**是第一位的。
+// 联网搜索状态服务（v2 纯 Dart，ADR-19 决策 5：**诚实**是第一位的）。
 //
-// 四通道优先级由 Rust 的 `yunong_search_status` 统一判定（单一事实来源），
-// Dart 只负责展示：`内置` / `我方代理` / `自带 Key` / **`未配置`**。
+// 四通道优先级由 [DartSearchBackend] 统一判定：
+// `内置` / `我方代理` / `自带 Key` / **`未配置`**。
 // 未配置时 UI 必须常驻提示"未配置联网搜索，模型无法获取实时信息"——禁止静默降级。
 
-import 'dart:convert';
-import 'dart:ffi';
+import 'app_paths.dart';
+import 'search/dart_search_backend.dart';
 
-import 'package:ffi/ffi.dart';
-
-import 'ffi_bindings.dart';
-
-/// 搜索来源（与 Rust 的 `SearchSource` 一一对应）。
+/// 搜索来源。
 enum SearchSource {
   builtIn('built_in', '内置'),
   proxy('proxy', '我方代理'),
@@ -40,7 +36,7 @@ class SearchStatus {
     this.hint = '',
   });
 
-  /// 诚实兜底：核心库不可用时一律显示"未配置"，绝不假装可用。
+  /// 诚实兜底：未配置或后端不可用时一律显示"未配置"，绝不假装可用。
   const SearchStatus.unknown()
       : source = SearchSource.none,
         label = '未配置',
@@ -48,7 +44,7 @@ class SearchStatus {
         hint = '未配置联网搜索，模型无法获取实时信息';
 
   factory SearchStatus.fromJson(Map<String, dynamic> data) {
-    final source = SearchSource.fromWire(data['source'] as String?);
+    final SearchSource source = SearchSource.fromWire(data['source'] as String?);
     return SearchStatus(
       source: source,
       label: (data['label'] as String?) ?? source.label,
@@ -65,7 +61,7 @@ class SearchStatus {
   String get display => label;
 }
 
-/// 搜索状态后端（测试用 fake）。
+/// 搜索状态后端（生产默认 [DartSearchBackend]，测试可注入 fake）。
 abstract class SearchBackend {
   Map<String, dynamic> status({
     required String channel,
@@ -74,65 +70,30 @@ abstract class SearchBackend {
   });
 }
 
-/// 真 FFI 后端：`yunong_search_status(channel, protocol, db_path)`。
-class FfiSearchBackend implements SearchBackend {
-  FfiSearchBackend() {
-    final library = CoreLibrary.openCoreLibrary();
-    _status = library.lookupFunction<_StatusNative, _StatusDart>('yunong_search_status');
-    _free = library.lookupFunction<_FreeNative, _FreeDart>('yunong_free_string');
-  }
-
-  late final _StatusDart _status;
-  late final _FreeDart _free;
-
-  @override
-  Map<String, dynamic> status({
-    required String channel,
-    required String protocol,
-    required String dbPath,
-  }) {
-    final p1 = channel.toNativeUtf8();
-    final p2 = protocol.toNativeUtf8();
-    final p3 = dbPath.toNativeUtf8();
-    try {
-      final result = _status(p1, p2, p3);
-      if (result == nullptr) {
-        return <String, dynamic>{'ok': false, 'code': 'INTERNAL', 'message': '核心库没有返回结果'};
-      }
-      final text = result.toDartString();
-      _free(result);
-      return jsonDecode(text) as Map<String, dynamic>;
-    } finally {
-      calloc.free(p1);
-      calloc.free(p2);
-      calloc.free(p3);
-    }
-  }
-}
-
-typedef _StatusNative = Pointer<Utf8> Function(Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>);
-typedef _StatusDart = Pointer<Utf8> Function(Pointer<Utf8>, Pointer<Utf8>, Pointer<Utf8>);
-typedef _FreeNative = Void Function(Pointer<Utf8>);
-typedef _FreeDart = void Function(Pointer<Utf8>);
-
 /// 搜索状态服务：UI 只依赖它。
 class SearchService {
   SearchService({SearchBackend? backend, String? dbPath})
-      : _backend = backend ?? FfiSearchBackend(),
-        _dbPath = dbPath ?? '';
+      : _backend = backend ?? DartSearchBackend.fixed(const SearchConfig()),
+        _dbPath = (dbPath == null || dbPath.trim().isEmpty)
+            ? AppPaths.databasePath
+            : dbPath;
 
   final SearchBackend _backend;
   final String _dbPath;
 
-  /// 查询当前通道/协议下的搜索来源。核心库不可用时返回 `SearchStatus.unknown()`
+  /// 查询当前通道/协议下的搜索来源。后端异常时返回 [SearchStatus.unknown]
   /// （显示"未配置"，而不是假装"内置/代理"可用）。
-  Future<SearchStatus> status({required String channel, required String protocol}) async {
+  Future<SearchStatus> status({
+    required String channel,
+    required String protocol,
+  }) async {
     try {
-      final json = _backend.status(channel: channel, protocol: protocol, dbPath: _dbPath);
+      final Map<String, dynamic> json =
+          _backend.status(channel: channel, protocol: protocol, dbPath: _dbPath);
       if (json['ok'] == false) {
         return const SearchStatus.unknown();
       }
-      final data = json['data'];
+      final Object? data = json['data'];
       if (data is! Map<String, dynamic>) {
         return const SearchStatus.unknown();
       }

@@ -189,15 +189,14 @@ void main() {
     expect(terms, <String>['2026-2027-1']);
   });
 
-  test('dbPath 默认与 AppPaths.dataDir 同根（不再用 HOME 拼旧路径）', () {
+  test('dbPath 默认与 AppPaths.dataDir 同根（统一使用 personal.db，不再脑裂 timetable.db）', () {
     final service = TimetableService(core: FakeCore(), dbPath: null);
-    // #91：旧实现返回 `<HOME|LOCALAPPDATA>/yunong/timetable.db`，Android 上 HOME=/
-    // 会拼出 //yunong/timetable.db。现在必须与设置页显示的数据根同源。
     expect(
       service.dbPath,
-      <String>[AppPaths.dataDir, 'timetable.db'].join(Platform.pathSeparator),
+      <String>[AppPaths.dataDir, 'personal.db'].join(Platform.pathSeparator),
     );
-    expect(service.dbPath, endsWith('timetable.db'));
+    expect(service.dbPath, endsWith('personal.db'));
+    expect(service.dbPath, AppPaths.databasePath);
     // 关键回归：课表库的**根**必须与设置页显示的数据根一致（不再 `//yunong`）。
     expect(AppPaths.dataDirOf(service.dbPath), AppPaths.dataDir);
     expect(service.dbPath.replaceAll(r'\', '/'), isNot(startsWith('//')));

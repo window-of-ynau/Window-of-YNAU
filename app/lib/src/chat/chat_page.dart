@@ -28,6 +28,7 @@ import 'tool_call_card.dart';
 // `ChatSettings` 已随设置面板搬到 `chat_settings_section.dart`；这里 re-export，
 // 保持既有调用方/测试的 `import chat_page.dart` 不变（纯搬迁，行为不变）。
 export 'chat_settings_section.dart' show ChatSettings;
+export '../core/provider_store.dart' show isOpenAiOnlyUpstream;
 import 'chat_top_bar.dart';
 import '../l10n/strings.dart';
 
@@ -1236,12 +1237,3 @@ class _MessageBubble extends StatelessWidget {
 /// 设置对话框：Key 输入框 `obscureText`，**不回显**已保存的值。
 
 /// 套餐账号登录对话框（邮箱 + 密码；密码不回显）。
-
-/// 只提供 OpenAI 兼容接口的上游（没有 Anthropic Messages API）。
-///
-/// t94：`anthropic_messages` + 这些上游 = 预期内失败，必须在发送前就提示，
-/// 而不是让用户看到一个笼统的 `UPSTREAM_ERROR`。
-bool isOpenAiOnlyUpstream(String baseUrl) {
-  final String host = Uri.tryParse(baseUrl)?.host.toLowerCase() ?? baseUrl.toLowerCase();
-  return host.contains('deepseek') || host.contains('openai') || host.contains('moonshot');
-}

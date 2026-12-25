@@ -134,7 +134,8 @@ class _YunongAppState extends State<YunongApp> {
   late final ThemeController _controller =
       widget.themeController ?? ThemeController(store: FileSettingsStore());
 
-  late final TitleBarBackend _titleBar = widget.titleBarBackend ?? FfiTitleBarBackend();
+  late final TitleBarBackend _titleBar =
+      widget.titleBarBackend ?? MethodChannelTitleBarBackend();
 
   /// 玻璃帧率闸门：**只在 B（深蓝玻璃）主题下挂载**，A/C 完全不启动。
   final GlassGovernor _glass = GlassGovernor();
