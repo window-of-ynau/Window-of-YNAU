@@ -13,6 +13,11 @@ dependencies:
   # 纯 Dart 包（不是插件）：dart:ffi 的 Utf8/内存辅助
   ffi: ^2.1.0
   path_provider: ^2.1.6
+  sqlite3: ^3.9.4
+  flutter_secure_storage: ^11.2.0
+  html: ^0.15.8
+  http: ^1.7.0
+  crypto: ^3.0.8
 
 dev_dependencies:
   flutter_test:
