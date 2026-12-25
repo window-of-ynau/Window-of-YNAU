@@ -11,10 +11,13 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
+import 'src/brand/brand_config.dart';
 import 'src/campus/campus_entries.dart';
+import 'src/campus/session_clear.dart';
 import 'src/campus/timetable_page.dart';
 import 'src/core/app_paths.dart';
-import 'src/core/ffi_bindings.dart';
+import 'src/core/core_status.dart';
+import 'src/core/provider_store.dart';
 import 'src/core/titlebar_service.dart';
 import 'src/chat/chat_settings_section.dart';
 import 'src/core/auth_service.dart';
@@ -54,13 +57,10 @@ Future<void> main(List<String> args) async {
     ));
     return;
   }
-  // t165：启动时探一次端侧核心（只 dlopen + 读版本，不建表），
-  // 结果供设置页「关于」常驻显示：已就绪（大小）/ 未加载（具体路径与错误）。
-  try {
-    CoreStatus.probe();
-  } on Object {
-    // 探测本身失败不应阻止启动（横幅与设置页会显示"未加载"）
-  }
+  // 启动阶段优先补删被锁延迟清理的 WebView 会话目录（必须在任何 WebView 创建之前）。
+  await CampusSessionClearService.clearPendingOnStartup();
+  // v2 纯 Dart 引擎启动即就绪（零 FFI / 零 DLL）。
+  CoreStatus.probe();
   runApp(const YunongApp());
 }
 
@@ -117,13 +117,21 @@ class DataRootErrorApp extends StatelessWidget {
 /// `AnimatedTheme` 做 200ms 过渡。不需要重启，也不需要重建页面状态
 /// （`home` 始终是同一个 `HomeShell`，路由栈不变）。
 class YunongApp extends StatefulWidget {
-  const YunongApp({super.key, this.themeController, this.titleBarBackend});
+  const YunongApp({
+    super.key,
+    this.themeController,
+    this.titleBarBackend,
+    this.brandConfig,
+  });
 
-  /// 测试可注入；生产为 null（用真 FFI，失败静默）
+  /// 测试可注入；生产为 null（用 MethodChannel，失败静默）
   final TitleBarBackend? titleBarBackend;
 
   /// 测试可注入；生产为 null（现造一个，**文件持久化**存储）。
   final ThemeController? themeController;
+
+  /// 运行时品牌配置（默认通过 [BrandRegistry.withDefaults] 解析）。
+  final AppBrandConfig? brandConfig;
 
 
   @override
@@ -136,6 +144,9 @@ class _YunongAppState extends State<YunongApp> {
 
   late final TitleBarBackend _titleBar =
       widget.titleBarBackend ?? MethodChannelTitleBarBackend();
+
+  late final AppBrandConfig _brand =
+      widget.brandConfig ?? BrandRegistry.withDefaults().activeConfig;
 
   /// 玻璃帧率闸门：**只在 B（深蓝玻璃）主题下挂载**，A/C 完全不启动。
   final GlassGovernor _glass = GlassGovernor();
@@ -182,7 +193,7 @@ class _YunongAppState extends State<YunongApp> {
         listenable: _controller,
         builder: (BuildContext context, Widget? child) {
           return MaterialApp(
-            title: '云农之窗',
+            title: _brand.appName,
             debugShowCheckedModeBanner: false,
             // WebView 抓取页需要根导航（CampusWebViewPage 全屏 push）
             navigatorKey: WebViewSchoolFetcher.navigatorKey,
@@ -309,6 +320,7 @@ class _HomeShellState extends State<HomeShell> {
       children: <Widget>[
         _ChatPane(
           chatSettings: _chatSettings,
+          providerStore: _providers,
           secrets: _secrets,
           auth: _auth,
           statusLeading: phoneMenu,
@@ -455,6 +467,9 @@ class _HomeShellState extends State<HomeShell> {
   /// 对话设置与设置页**共享**同一个状态源（t86：一处改，两处立即见）
   late final ChatSettingsController _chatSettings = ChatSettingsController();
 
+  /// 供应商列表（持久化到 settings.json，与设置页和对话页共享同一实例）。
+  late final ProviderStore _providers;
+
   /// 共享的服务实例（t89）：ChatPage 与 SettingsPage 用**同一份**，不是各自 new。
   /// 构造失败不影响启动：降级为 null（设置页里账号/Key 显示为暂不可用）。
   SecretService? _secrets;
@@ -463,23 +478,40 @@ class _HomeShellState extends State<HomeShell> {
   void _initSharedServices() {
     try {
       _secrets = SecretService(dbPath: AppPaths.databasePath);
-      _auth = AuthService();
+      unawaited(_secrets!.preload());
     } on Object {
       _secrets = null;
+    }
+    try {
+      _auth = AuthService();
+      unawaited(_auth!.restore());
+    } on Object {
       _auth = null;
     }
+    _providers = ProviderStore(
+      store: widget.themeController.store,
+      secrets: _secrets,
+    );
+    unawaited(_providers.load());
+  }
+
+  @override
+  void dispose() {
+    _chatSettings.dispose();
+    _providers.dispose();
+    super.dispose();
   }
 
   void _openSettings() {
     Navigator.of(context).push(
       MaterialPageRoute<void>(
-        builder: (BuildContext context) =>
-            SettingsPage(
-              controller: widget.themeController,
-              chatSettings: _chatSettings,
-              authService: _auth,
-              secretService: _secrets,
-            ),
+        builder: (BuildContext context) => SettingsPage(
+          controller: widget.themeController,
+          chatSettings: _chatSettings,
+          providerStore: _providers,
+          authService: _auth,
+          secretService: _secrets,
+        ),
       ),
     );
   }
@@ -494,6 +526,7 @@ class _HomeShellState extends State<HomeShell> {
 class _ChatPane extends StatelessWidget {
   const _ChatPane({
     required this.chatSettings,
+    required this.providerStore,
     this.secrets,
     this.auth,
     this.statusLeading,
@@ -501,16 +534,17 @@ class _ChatPane extends StatelessWidget {
   });
 
   final ChatSettingsController chatSettings;
+  final ProviderStore providerStore;
   final SecretService? secrets;
   final AuthService? auth;
   final Widget? statusLeading;
   final Widget? statusTrailing;
 
   @override
-  Widget build(BuildContext context) =>
-      ChatPage(
+  Widget build(BuildContext context) => ChatPage(
         dbPath: AppPaths.databasePath,
         chatSettings: chatSettings,
+        providerStore: providerStore,
         secretService: secrets,
         authService: auth,
         statusLeading: statusLeading,

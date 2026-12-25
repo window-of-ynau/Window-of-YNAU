@@ -27,17 +27,12 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
-    // t165：让 .so 以**未压缩、安装时解压**的方式打包（AGP 4+ 默认 useLegacyPackaging=false，
-    // 库只留在 APK 里、不落盘；而 Dart 的 DynamicLibrary.open 走 dlopen，只能找到落盘的库）。
+    // 兼容插件原生库（如 sqlite3）按传统方式解压加载，并收敛 APK 仅保留 arm64-v8a。
     packaging {
         jniLibs {
             useLegacyPackaging = true
-            // ABI 收敛（#82）：只保留 arm64-v8a。`ndk.abiFilters` / `--target-platform` 只约束
-            // Flutter 引擎（libflutter/libapp）与 NDK 编译产物，**不约束**依赖 AAR 里预编译的
-            // 多 ABI 原生库——`jni` 包（path_provider_android 2.3.1 的传递依赖）自带
-            // armeabi-v7a/arm64-v8a/x86_64 三套 libdartjni.so，会被原样合并进 APK，
-            // 形成"arm64 有核心库、其它 ABI 只有 libdartjni"的混合包（t175 时无 jni 依赖故为纯单 ABI）。
-            // 在打包阶段直接剔掉其它 ABI 的所有原生库，与 splits/abiFilters 均无冲突。
+            // ABI 收敛（#82）：只保留 arm64-v8a，剔除依赖 AAR 中附带的其它 ABI 原生库
+            // （如 path_provider_android 传递依赖的 jni 包自带的多 ABI libdartjni.so）。
             excludes += listOf("lib/armeabi-v7a/**", "lib/x86/**", "lib/x86_64/**")
         }
     }
@@ -45,8 +40,8 @@ android {
     defaultConfig {
         // TODO: Specify your own unique Application ID (https://developer.android.com/studio/build/application-id.html).
         applicationId = "cn.ynau.yunong"
-        // 只打包 arm64-v8a：体积可控（单个 .so 约 6 MB），且 2018 年后的真机基本都是 arm64。
-        // 需要模拟器联调时可把 x86_64 加进来，并在 scripts/build-android-core.ps1 里多编一个 ABI。
+        // 只打包 arm64-v8a：体积可控，且 2018 年后的真机基本都是 arm64。
+        // 需要模拟器联调时可将 x86_64 加回 abiFilters。
         ndk {
             abiFilters += listOf("arm64-v8a")
         }

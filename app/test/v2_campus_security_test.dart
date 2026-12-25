@@ -14,7 +14,7 @@ import 'package:yunong/src/campus/timetable_page.dart';
 import 'package:yunong/src/campus/webview_fetcher.dart';
 import 'package:yunong/src/core/app_paths.dart';
 import 'package:yunong/src/core/debug_flags.dart';
-import 'package:yunong/src/core/ffi_bindings.dart';
+import 'package:yunong/src/core/core_status.dart';
 import 'package:yunong/src/core/timetable_service.dart';
 
 class _RecordingCore implements CoreApi {

@@ -4,7 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:yunong/main.dart';
 import 'package:yunong/src/core/app_paths.dart';
-import 'package:yunong/src/core/ffi_bindings.dart';
+import 'package:yunong/src/core/core_status.dart';
 import 'package:yunong/src/theme/theme_controller.dart';
 
 import 'support/test_window.dart';

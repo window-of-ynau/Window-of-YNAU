@@ -9,7 +9,7 @@ import 'dart:convert';
 import 'package:flutter/services.dart' show Clipboard, ClipboardData;
 
 import '../core/debug_flags.dart';
-import '../core/ffi_bindings.dart';
+import '../core/core_status.dart';
 import 'campus_entries.dart';
 import 'portal_api.dart';
 import '../core/timetable_service.dart';
