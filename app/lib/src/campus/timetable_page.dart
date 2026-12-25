@@ -8,6 +8,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/services.dart' show Clipboard, ClipboardData;
 
+import '../core/debug_flags.dart';
 import '../core/ffi_bindings.dart';
 import 'campus_entries.dart';
 import 'portal_api.dart';
@@ -200,6 +201,7 @@ class _TimetablePageState extends State<TimetablePage> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final bool showDebugTools = DebugFlags.showDebugEntries;
     // t149：课表页的「学期」输入框会弹文本选择菜单，它读的是**本页 context 的主题**。
     // 用 OpaqueMenuScope 兜一层，保证菜单表面一定不透明（透底会让菜单文字与课程块混色）。
     return OpaqueMenuScope(
@@ -237,30 +239,33 @@ class _TimetablePageState extends State<TimetablePage> {
                     icon: const Icon(Icons.login, size: 18),
                     label: const Text('登录并抓取课表'),
                   ),
-                  OutlinedButton.icon(
-                    onPressed: _busy ? null : () => _importFixture(revamped: false),
-                    style: _compactButtonStyle,
-                    icon: const Icon(Icons.description_outlined, size: 18),
-                    label: const Text('导入内置样本'),
-                  ),
-                  OutlinedButton.icon(
-                    onPressed: _busy ? null : () => _importFixture(revamped: true),
-                    style: _compactButtonStyle,
-                    icon: const Icon(Icons.bug_report_outlined, size: 18),
-                    label: const Text('模拟页面改版'),
-                  ),
+                  if (showDebugTools) ...<Widget>[
+                    OutlinedButton.icon(
+                      onPressed: _busy ? null : () => _importFixture(revamped: false),
+                      style: _compactButtonStyle,
+                      icon: const Icon(Icons.description_outlined, size: 18),
+                      label: const Text('导入内置样本'),
+                    ),
+                    OutlinedButton.icon(
+                      onPressed: _busy ? null : () => _importFixture(revamped: true),
+                      style: _compactButtonStyle,
+                      icon: const Icon(Icons.bug_report_outlined, size: 18),
+                      label: const Text('模拟页面改版'),
+                    ),
+                  ],
                   OutlinedButton.icon(
                     onPressed: _busy ? null : _exportIcs,
                     style: _compactButtonStyle,
                     icon: const Icon(Icons.event_available, size: 18),
                     label: const Text('导出到日历'),
                   ),
-                  TextButton.icon(
-                    onPressed: _busy ? null : _importFromClipboard,
-                    style: _compactButtonStyle,
-                    icon: const Icon(Icons.content_paste, size: 18),
-                    label: const Text('从剪贴板导入'),
-                  ),
+                  if (showDebugTools)
+                    TextButton.icon(
+                      onPressed: _busy ? null : _importFromClipboard,
+                      style: _compactButtonStyle,
+                      icon: const Icon(Icons.content_paste, size: 18),
+                      label: const Text('从剪贴板导入'),
+                    ),
                   // 「本学期 N 门课 / 最近一次抓取结果」合成一个 chip。
                   // 原来它单独占一行（"已从门户接口抓取，本学期 9 门课"），
                   // 1280×720 下白吃 22px 竖向空间，导致 10 节看不全。
@@ -298,8 +303,11 @@ class _TimetablePageState extends State<TimetablePage> {
               ),
               const SizedBox(height: 8),
               Text(
-                '取数说明：课表 HTML 只交给端侧核心解析；Cookie 只留在本机 WebView，'
-                '不上传、不打印。调试按钮是确定性回归入口，不需要登录。',
+                showDebugTools
+                    ? '取数说明：课表 HTML 只交给端侧核心解析；Cookie 只留在本机 WebView，'
+                        '不上传、不打印。调试按钮是确定性回归入口，不需要登录。'
+                    : '取数说明：课表数据只在本地解析与保存；Cookie 只留在本机 WebView，'
+                        '不上传、不打印。',
                 style: theme.textTheme.bodySmall?.copyWith(color: theme.hintColor),
               ),
             ],
@@ -641,11 +649,13 @@ class _TimetablePageState extends State<TimetablePage> {
     final fetcher = widget.fetcher;
     if (fetcher == null || !fetcher.isAvailable) {
       final reason = fetcher?.unavailableReason ?? '当前构建未包含 WebView（调试构建）';
+      final String suffix =
+          DebugFlags.showDebugEntries ? '；可以先用"导入内置样本"验证链路。' : '。';
       setState(() {
         _failure = TimetableException(
           code: 'NO_WEBVIEW',
           userHint: '暂时无法在应用内登录校务系统',
-          message: '$reason；可以先用"导入内置样本"验证链路。',
+          message: '$reason$suffix',
         );
       });
       return;
@@ -973,7 +983,11 @@ class _TimetablePageState extends State<TimetablePage> {
       helpText: '学期开始日（第 1 周周一）',
     );
     if (picked != null && mounted) {
-      setState(() => _termStartDraft = mondayOf(picked));
+      setState(() {
+        _termStartDraft = mondayOf(picked);
+        _selectedWeek = null;
+      });
+      await _saveTermStart();
     }
   }
 

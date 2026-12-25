@@ -22,6 +22,7 @@ import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 
 import '../core/timetable_service.dart';
 import 'campus_bridge.dart';
+import 'campus_guard.dart';
 import 'portal_api.dart';
 import 'webview_session.dart';
 
@@ -50,6 +51,79 @@ final RegExp _termPattern = RegExp(r'^20\d\d-20\d\d-[12]$');
 /// `x';globalThis.PWNED=1;//` 这类输入执行任意 JS（R4-F1）。
 String termAssignmentJs(String term) => 'window.__yunongTerm = ${jsonEncode(term)};';
 
+/// 构造受校方源规则限制的注入脚本列表（禁止通配符 `*`）。
+///
+/// 保留 `forMainFrameOnly: false` 以兼容校内同域课表 iframe（`timetable_iframe`），
+/// 同时通过 `allowedOriginRules` 严格限制仅在 `ynau.edu.cn` / `ynu.edu.cn` 源下注入，
+/// 第三方域绝不注入任何脚本。
+List<UserScript> buildCampusUserScripts({
+  required CampusFetchMode mode,
+  Set<String>? allowedOriginRules,
+}) {
+  final Set<String> origins = allowedOriginRules ?? campusAllowedOriginRules();
+  return <UserScript>[
+    UserScript(
+      source: kCampusProbeScript,
+      injectionTime: UserScriptInjectionTime.AT_DOCUMENT_END,
+      forMainFrameOnly: false,
+      allowedOriginRules: origins,
+    ),
+    // 【t151】课程行计数（就绪判定用；只回数字，不回 DOM）
+    UserScript(
+      source: kCourseRowCountInstallScript,
+      injectionTime: UserScriptInjectionTime.AT_DOCUMENT_END,
+      forMainFrameOnly: false,
+      allowedOriginRules: origins,
+    ),
+    // 【t148】可重复调用的抓取入口：`window.__yunongGrabHtml()`
+    UserScript(
+      source: kGrabHtmlInstallScript,
+      injectionTime: UserScriptInjectionTime.AT_DOCUMENT_END,
+      forMainFrameOnly: false,
+      allowedOriginRules: origins,
+    ),
+    if (mode == CampusFetchMode.portalApi)
+      UserScript(
+        source: kPortalScheduleScript,
+        // 提前到文档开始 + 校方 frame：owner 实测"切了周次也没捕获"，说明钩子没挂上
+        injectionTime: UserScriptInjectionTime.AT_DOCUMENT_START,
+        forMainFrameOnly: false,
+        allowedOriginRules: origins,
+      ),
+  ];
+}
+
+/// 校验 `yunongBridge` 调用方来源后才放行消息（防第三方页面伪造 bridge 消息）。
+Future<bool> handleCampusBridgeCall({
+  required Future<Uri?> Function() getUrl,
+  required Object? rawPayload,
+  required CampusBridge bridge,
+  Set<String> allowedHosts = kCampusHosts,
+}) async {
+  Uri? currentUri;
+  try {
+    currentUri = await getUrl();
+  } on Object catch (err) {
+    debugPrint('[campus_guard] yunongBridge 读取来源 URL 失败，已拒绝消息: ${err.runtimeType}');
+    return false;
+  }
+  if (!isAllowedCampusUri(currentUri, allowedHosts: allowedHosts)) {
+    debugPrint(
+      '[campus_guard] 拒绝非校方源的 yunongBridge 消息: '
+      '${currentUri?.scheme ?? ''}://${currentUri?.host ?? ''}',
+    );
+    return false;
+  }
+  return bridge.handleRaw(rawPayload);
+}
+
+/// 活跃 WebView 句柄（用于清理校务会话前优雅关闭 WebView2 以释放目录文件锁）。
+class ActiveWebViewHandle {
+  ActiveWebViewHandle({required this.onClose});
+
+  final Future<void> Function() onClose;
+}
+
 class WebViewSchoolFetcher implements SchoolFetcher {
   WebViewSchoolFetcher({this.timeout = const Duration(minutes: 5)});
 
@@ -58,6 +132,54 @@ class WebViewSchoolFetcher implements SchoolFetcher {
 
   /// App 根导航 key（WebView 页面要全屏 push 出来）。
   static final GlobalKey<NavigatorState> navigatorKey = GlobalKey<NavigatorState>();
+
+  /// 当前活跃的校务 WebView 集合。
+  static final Set<ActiveWebViewHandle> _activeWebViews = <ActiveWebViewHandle>{};
+
+  static int get activeWebViewCount => _activeWebViews.length;
+
+  static void _registerActiveWebView(ActiveWebViewHandle handle) {
+    _activeWebViews.add(handle);
+  }
+
+  static void _unregisterActiveWebView(ActiveWebViewHandle handle) {
+    _activeWebViews.remove(handle);
+  }
+
+  @visibleForTesting
+  static ActiveWebViewHandle registerActiveWebViewForTest(
+    Future<void> Function() onClose,
+  ) {
+    final ActiveWebViewHandle handle = ActiveWebViewHandle(onClose: onClose);
+    _activeWebViews.add(handle);
+    return handle;
+  }
+
+  @visibleForTesting
+  static void unregisterActiveWebViewForTest(ActiveWebViewHandle handle) {
+    _activeWebViews.remove(handle);
+  }
+
+  /// 清理会话目录前优雅关闭所有活跃 WebView，并等待 [settleDelay] 让 WebView2 释放句柄。
+  static Future<void> closeActiveWebViewsForSessionClear({
+    Duration settleDelay = const Duration(milliseconds: 300),
+  }) async {
+    if (_activeWebViews.isEmpty) {
+      return;
+    }
+    final List<ActiveWebViewHandle> snapshot = _activeWebViews.toList(growable: false);
+    _activeWebViews.clear();
+    for (final ActiveWebViewHandle handle in snapshot) {
+      try {
+        await handle.onClose();
+      } on Object catch (err) {
+        debugPrint('[campus_session] 关闭活跃 WebView 时发生异常: ${err.runtimeType}');
+      }
+    }
+    if (settleDelay > Duration.zero) {
+      await Future<void>.delayed(settleDelay);
+    }
+  }
 
   @override
   bool get isAvailable => WebViewSession.isSupportedPlatform;
@@ -111,15 +233,20 @@ class WebViewSchoolFetcher implements SchoolFetcher {
     }
     final completer = Completer<T>();
     var closed = false;
+    late final Route<void> route;
     void close() {
       if (closed) {
         return;
       }
       closed = true;
-      navigator.pop();
+      if (route.isCurrent) {
+        navigator.pop();
+      } else if (route.isActive) {
+        navigator.removeRoute(route);
+      }
     }
 
-    unawaited(navigator.push<void>(MaterialPageRoute<void>(
+    route = MaterialPageRoute<void>(
       builder: (BuildContext context) => CampusWebViewPage(
         entryUrl: entryUrl,
         mode: mode,
@@ -143,7 +270,16 @@ class WebViewSchoolFetcher implements SchoolFetcher {
           close();
         },
       ),
-    )));
+    );
+
+    unawaited(navigator.push<void>(route).whenComplete(() {
+      closed = true;
+      if (!completer.isCompleted) {
+        completer.completeError(
+          const FetchException(code: 'CANCELLED', userHint: '已取消抓取'),
+        );
+      }
+    }));
 
     return completer.future.timeout(timeout, onTimeout: () {
       close();
@@ -166,6 +302,7 @@ class CampusWebViewPage extends StatefulWidget {
     required this.onFetchedSchedule,
     required this.onError,
     this.onStage,
+    this.webViewOverride,
   });
 
   final String entryUrl;
@@ -177,6 +314,10 @@ class CampusWebViewPage extends StatefulWidget {
   final void Function(ScheduleApiResult result) onFetchedSchedule;
   final void Function(FetchException error) onError;
   final void Function(FetchStage stage)? onStage;
+
+  /// 测试注入用：跳过原生 WebView/WebView2 环境初始化，仅验证页面壳与 PopScope 生命周期。
+  @visibleForTesting
+  final Widget? webViewOverride;
 
   @override
   State<CampusWebViewPage> createState() => _CampusWebViewPageState();
@@ -207,16 +348,18 @@ class _CampusWebViewPageState extends State<CampusWebViewPage> {
   static const int _maxGrabAttempts = 20;
 
   bool _busy = true;
+  bool _settled = false;
+  late final ActiveWebViewHandle _activeHandle;
   LoginProbe _probe = const LoginProbe(
     state: CampusLoginState.unknown,
     reason: 'probing',
   );
   late final CampusBridge _bridge = CampusBridge(
-    onFetched: widget.onFetched,
+    onFetched: _deliverFetched,
     onError: _onBridgeError,
     onLoginState: _onLoginState,
     onScheduleTemplate: _onScheduleTemplate,
-    onScheduleApi: widget.onFetchedSchedule,
+    onScheduleApi: _deliverSchedule,
     onStageChange: _onStageChange,
     // t151：课程行数（就绪判定要求 > 0，避免"框架在、行还没渲染"→ PARSE_EMPTY）
     rowProbe: () async {
@@ -285,15 +428,71 @@ class _CampusWebViewPageState extends State<CampusWebViewPage> {
     },
   );
 
+  void _deliverFetched(FetchedPage page) {
+    if (_settled) {
+      return;
+    }
+    _settled = true;
+    _stopAllTimers();
+    widget.onFetched(page);
+  }
+
+  void _deliverSchedule(ScheduleApiResult result) {
+    if (_settled) {
+      return;
+    }
+    _settled = true;
+    _stopAllTimers();
+    widget.onFetchedSchedule(result);
+  }
+
+  void _deliverError(FetchException error) {
+    if (_settled) {
+      return;
+    }
+    _settled = true;
+    _stopAllTimers();
+    widget.onError(error);
+  }
+
+  void _stopAllTimers() {
+    _stopProgressWatchdog();
+    _stopGrabLoop();
+    _stopStatePull();
+  }
+
+  Future<void> _closeForSessionClear() async {
+    _stopAllTimers();
+    final InAppWebViewController? controller = _controller;
+    _controller = null;
+    if (controller != null) {
+      try {
+        await controller.stopLoading();
+      } on Object catch (err) {
+        debugPrint('[campus_session] stopLoading 异常: ${err.runtimeType}');
+      }
+      try {
+        controller.dispose();
+      } on Object catch (err) {
+        debugPrint('[campus_session] dispose WebView 异常: ${err.runtimeType}');
+      }
+    }
+    _deliverError(const FetchException(code: 'CANCELLED', userHint: '已取消抓取'));
+  }
+
   @override
   void initState() {
     super.initState();
-    // Windows 必须在创建 WebView 之前指定 user data folder（Cookie 就存在那里）
-    WebViewSession.ensureEnvironment().then((WebViewEnvironment? environment) {
-      if (mounted) {
-        setState(() => _environment = environment);
-      }
-    });
+    _activeHandle = ActiveWebViewHandle(onClose: _closeForSessionClear);
+    WebViewSchoolFetcher._registerActiveWebView(_activeHandle);
+    if (widget.webViewOverride == null) {
+      // Windows 必须在创建 WebView 之前指定 user data folder（Cookie 就存在那里）
+      WebViewSession.ensureEnvironment().then((WebViewEnvironment? environment) {
+        if (mounted) {
+          setState(() => _environment = environment);
+        }
+      });
+    }
   }
 
   /// t98：主路径——Dart 每 400ms 拉一次 `window.__yunongState`，把新事件喂给同一个 bridge。
@@ -360,9 +559,8 @@ class _CampusWebViewPageState extends State<CampusWebViewPage> {
 
   @override
   void dispose() {
-    _stopProgressWatchdog();
-    _stopGrabLoop();
-    _stopStatePull();
+    WebViewSchoolFetcher._unregisterActiveWebView(_activeHandle);
+    _stopAllTimers();
     super.dispose();
   }
 
@@ -426,7 +624,7 @@ class _CampusWebViewPageState extends State<CampusWebViewPage> {
       final Object? diagnostics = await _controller?.evaluateJavascript(
         source: 'window.__yunongDiagnostics ? window.__yunongDiagnostics() : ""',
       );
-      widget.onError(FetchException(
+      _deliverError(FetchException(
         code: 'CAPTURE_TIMEOUT',
         userHint: describeFetchFailure('CAPTURE_TIMEOUT'),
         message: diagnostics is String ? diagnostics : '',
@@ -477,7 +675,7 @@ class _CampusWebViewPageState extends State<CampusWebViewPage> {
       if (_grabAttempts > _maxGrabAttempts) {
         _stopGrabLoop();
         // 已登录但 30s 都没抓到表格：多半是课表页改版/还没渲染完，明确报错而不是死等
-        widget.onError(const FetchException(
+        _deliverError(const FetchException(
           code: 'HTML_CHANGED',
           userHint: '学校页面可能已更新，请反馈',
           message: '已登录但 30 秒内没有找到课表表格，可点"抓取当前页"重试',
@@ -505,7 +703,7 @@ class _CampusWebViewPageState extends State<CampusWebViewPage> {
       return;
     }
     _stopGrabLoop();
-    widget.onError(error);
+    _deliverError(error);
   }
 
   // ---------------------------------------------------------------------------
@@ -515,12 +713,21 @@ class _CampusWebViewPageState extends State<CampusWebViewPage> {
   @override
   Widget build(BuildContext context) {
     final ThemeData theme = Theme.of(context);
-    return Scaffold(
+    return PopScope(
+      canPop: true,
+      onPopInvokedWithResult: (bool didPop, Object? _) {
+        if (didPop) {
+          _deliverError(
+            const FetchException(code: 'CANCELLED', userHint: '已取消抓取'),
+          );
+        }
+      },
+      child: Scaffold(
       appBar: AppBar(
         title: const Text('登录校务系统'),
         actions: <Widget>[
           TextButton(
-            onPressed: () => widget.onError(
+            onPressed: () => _deliverError(
               const FetchException(code: 'CANCELLED', userHint: '已取消抓取'),
             ),
             child: const Text('取消'),
@@ -576,44 +783,42 @@ class _CampusWebViewPageState extends State<CampusWebViewPage> {
             ),
           ),
           Expanded(
-            child: _environment == null && WebViewSession.needsEnvironment
+            child: widget.webViewOverride ??
+                (_environment == null && WebViewSession.needsEnvironment
                 ? const Center(child: Text('正在准备本地会话目录…'))
                 : InAppWebView(
                     webViewEnvironment: _environment,
                     initialUrlRequest: URLRequest(url: WebUri(widget.entryUrl)),
-                    initialSettings: WebViewSession.settings(),
-                    initialUserScripts: UnmodifiableListView<UserScript>(<UserScript>[
-                      UserScript(
-                        source: kCampusProbeScript,
-                        injectionTime: UserScriptInjectionTime.AT_DOCUMENT_END,
-                        forMainFrameOnly: false,
-                      ),
-                      // 【t151】课程行计数（就绪判定用；只回数字，不回 DOM）
-                      UserScript(
-                        source: kCourseRowCountInstallScript,
-                        injectionTime: UserScriptInjectionTime.AT_DOCUMENT_END,
-                        forMainFrameOnly: false,
-                      ),
-                      // 【t148】可重复调用的抓取入口：`window.__yunongGrabHtml()`
-                      UserScript(
-                        source: kGrabHtmlInstallScript,
-                        injectionTime: UserScriptInjectionTime.AT_DOCUMENT_END,
-                        forMainFrameOnly: false,
-                      ),
-                      if (widget.mode == CampusFetchMode.portalApi)
-                        UserScript(
-                          source: kPortalScheduleScript,
-                          // 提前到文档开始 + 所有 frame：owner 实测"切了周次也没捕获"，说明钩子没挂上
-                          injectionTime: UserScriptInjectionTime.AT_DOCUMENT_START,
-                          forMainFrameOnly: false,
-                        ),
-                    ]),
+                    initialSettings: WebViewSession.settings()
+                      ..useShouldOverrideUrlLoading = true,
+                    initialUserScripts: UnmodifiableListView<UserScript>(
+                      buildCampusUserScripts(mode: widget.mode),
+                    ),
+                    shouldOverrideUrlLoading: (
+                      InAppWebViewController controller,
+                      NavigationAction navigationAction,
+                    ) async {
+                      final Uri? uri = navigationAction.request.url?.uriValue;
+                      final NavigationActionPolicy decision =
+                          evaluateCampusNavigation(uri);
+                      if (decision == NavigationActionPolicy.CANCEL) {
+                        debugPrint(
+                          '[campus_guard] 拦截非校方导航: '
+                          '${uri?.scheme ?? ''}://${uri?.host ?? ''}',
+                        );
+                      }
+                      return decision;
+                    },
                     onWebViewCreated: (InAppWebViewController controller) {
                       _controller = controller;
                       controller.addJavaScriptHandler(
                         handlerName: 'yunongBridge',
-                        callback: (List<dynamic> args) {
-                          _bridge.handleRaw(args.isEmpty ? null : args.first);
+                        callback: (List<dynamic> args) async {
+                          await handleCampusBridgeCall(
+                            getUrl: () async => (await controller.getUrl())?.uriValue,
+                            rawPayload: args.isEmpty ? null : args.first,
+                            bridge: _bridge,
+                          );
                           return null;
                         },
                       );
@@ -674,15 +879,16 @@ class _CampusWebViewPageState extends State<CampusWebViewPage> {
                         type: error.type.toString(),
                       );
                       _stopGrabLoop();
-                      widget.onError(FetchException(
+                      _deliverError(FetchException(
                         code: code,
                         userHint: describeFetchFailure(code),
                         message: error.description,
                       ));
                     },
-                  ),
+                  )),
           ),
         ],
+      ),
       ),
     );
   }

@@ -37,9 +37,9 @@ void main() {
     }
   });
 
-  test('M1/M2：sanitize 掩码学号 / 姓名 / cardId / token', () {
+  test('M1/M2：sanitize 掩码学号 / 姓名 / cardId / token，且不误伤课程名', () {
     const String raw = '学号：20231122 姓名：张三 '
-        'cardId=$_cardId studentId=20231123 name="李四" '
+        'cardId=$_cardId studentId=20231123 studentName="李四" name="高等数学" '
         'access_token="a1b2c3d4e5f6" ticket=ST-123456';
 
     final String out = CaptureLog.sanitize(raw);
@@ -60,7 +60,8 @@ void main() {
     expect(out, contains('studentId=****1123'));
     expect(out, contains('d907dd…6789'));
     expect(out, contains('姓名：<已脱敏>'));
-    expect(out, contains('name=<已脱敏>'));
+    expect(out, contains('studentName=<已脱敏>'));
+    expect(out, contains('name="高等数学"'), reason: '课程名字段不应被误伤');
     expect(out, contains('access_token=<已脱敏>'));
   });
 
