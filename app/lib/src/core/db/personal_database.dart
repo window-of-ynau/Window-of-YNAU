@@ -393,6 +393,12 @@ class PersonalDatabase {
   ];
 
   final Database _db;
+
+  /// Exposes the underlying SQLite handle for domain repositories sharing `personal.db`.
+  Database get rawDatabase {
+    _ensureOpen();
+    return _db;
+  }
   final String path;
   final bool isInMemory;
   final void Function()? _onClose;
@@ -1003,6 +1009,40 @@ LIMIT ?;
     return _db.lastInsertRowId;
   }
 
+  List<Map<String, dynamic>> listMemoryEvents({String? kind, int limit = 50}) {
+    _ensureOpen();
+    final bool filterKind = kind != null && kind.trim().isNotEmpty;
+    final ResultSet rs = filterKind
+        ? _db.select(
+            '''
+SELECT id, kind, payload_json, created_at
+FROM memory_events
+WHERE kind = ?
+ORDER BY id DESC
+LIMIT ?;
+''',
+            <Object?>[kind.trim(), limit],
+          )
+        : _db.select(
+            '''
+SELECT id, kind, payload_json, created_at
+FROM memory_events
+ORDER BY id DESC
+LIMIT ?;
+''',
+            <Object?>[limit],
+          );
+    return rs.map((Row row) {
+      final Object? decoded = jsonDecode(row['payload_json'] as String);
+      return <String, dynamic>{
+        'id': row['id'] as int,
+        'kind': row['kind'] as String,
+        'payload': decoded is Map<String, dynamic> ? decoded : <String, dynamic>{},
+        'created_at': row['created_at'] as String,
+      };
+    }).toList(growable: false);
+  }
+
   int insertMemoryItem({
     required String kind,
     String title = '',
@@ -1211,6 +1251,52 @@ ON CONFLICT(id) DO UPDATE SET
       <Object?>[id],
     );
     return rs.isEmpty ? null : rs.first['content'] as String;
+  }
+
+  bool deleteMemoryBlob(String id) {
+    _ensureOpen();
+    _db.execute('DELETE FROM memory_blobs WHERE id = ?;', <Object?>[id]);
+    return _db.updatedRows > 0;
+  }
+
+  List<String> listMemoryBlobIds({String? turnId, int limit = 100}) {
+    _ensureOpen();
+    final bool filterTurn = turnId != null && turnId.trim().isNotEmpty;
+    final ResultSet rs = filterTurn
+        ? _db.select(
+            'SELECT id FROM memory_blobs WHERE turn_id = ? ORDER BY created_at DESC LIMIT ?;',
+            <Object?>[turnId.trim(), limit],
+          )
+        : _db.select(
+            'SELECT id FROM memory_blobs ORDER BY created_at DESC LIMIT ?;',
+            <Object?>[limit],
+          );
+    return rs.map((Row r) => r['id'] as String).toList(growable: false);
+  }
+
+  /// Syncs a domain document (e.g., paper note, reading note, tutor summary) into `personal_fts`.
+  void upsertFtsDocument({
+    required String sourceType,
+    required String sourceId,
+    required String title,
+    required String content,
+  }) {
+    _ensureOpen();
+    _syncFtsEntry(
+      sourceType: sourceType,
+      sourceId: sourceId,
+      title: title,
+      content: content,
+    );
+  }
+
+  /// Removes a domain document from `personal_fts`.
+  void deleteFtsDocument({
+    required String sourceType,
+    required String sourceId,
+  }) {
+    _ensureOpen();
+    _deleteFtsEntry(sourceType: sourceType, sourceId: sourceId);
   }
 
   // ---------------------------------------------------------------------------
