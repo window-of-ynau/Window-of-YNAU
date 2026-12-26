@@ -65,7 +65,11 @@ class LearnerMemoryS {
   static const String sectionProfileSubtitle =
       '记录你的专业背景、偏好与从 L2 汇总出的强弱项，仅存本机。';
   static const String sectionL2Title = 'L2 学习记忆条目';
+  static const String sectionL2Subtitle =
+      '按分类沉淀长期记忆，支持手动增删并一键汇总至 L3 画像。';
   static const String sectionL1Title = 'L1 近期学习活动';
+  static const String sectionL1Subtitle =
+      '记录近期自动汇总与学习事件，默认折叠以保持清爽。';
 
   static const String fieldMajor = '专业方向';
   static const String fieldMajorHint = '例如：农学 / 植物保护 / 计算机科学';
@@ -77,6 +81,7 @@ class LearnerMemoryS {
   static const String fieldCitationPreferenceHint = '例如：GB/T 7714 / APA / 标明教材页码';
 
   static const String consolidatedSummaryTitle = 'L2 自动汇总摘要';
+  static const String consolidatedMasterySummary = '综合掌握摘要';
   static const String consolidatedWeakTopics = '薄弱知识点';
   static const String consolidatedMasteredTopics = '已掌握主题';
   static const String consolidatedPreferences = '学习偏好';
@@ -91,6 +96,7 @@ class LearnerMemoryS {
   static const String confirmDeleteTitle = '删除这条学习记忆？';
 
   static const String profileSaved = '学习画像已保存到本机';
+  static const String emptyL2Title = '暂无学习记忆条目';
   static const String emptyL2 = '当前分类下还没有学习记忆条目';
   static const String emptyL1 = '暂无近期学习活动记录';
   static const String untitled = '（无标题）';
@@ -145,8 +151,11 @@ class KbPackS {
   const KbPackS._();
 
   static const String sectionRedeemTitle = '权益兑换';
+  static const String sectionRedeemSubtitle = '输入激活码开通或续期商业加密知识包权限。';
   static const String sectionPacksTitle = '加密商业知识包';
+  static const String sectionPacksSubtitle = '本地加密存储，按租约自动校验并按需解锁内存索引。';
   static const String sectionSearchTitle = '本地加密知识库检索';
+  static const String sectionSearchSubtitle = '仅在当前已解锁的本地加密知识包内离线检索。';
 
   static const String redeemHint = '输入激活/兑换码';
   static const String redeemButton = '兑换';
@@ -168,6 +177,7 @@ class KbPackS {
   static const String actionUnlock = '解锁';
   static const String actionLock = '锁定';
 
+  static const String noPacksTitle = '暂无加密知识包';
   static const String noPacksInstalled = '暂无已安装或可用的加密知识包';
   static const String leaseExpired = '租约已过期，请同步续租';
   static const String leaseNone = '尚未获取租约';
@@ -179,6 +189,7 @@ class KbPackS {
       '当前没有已解锁的知识包。请先兑换激活码或同步解锁知识包后再进行本地检索。';
   static const String leaseExpiredSearchNotice =
       '本地知识包租约已过期，已自动锁定。请重新同步续租后再检索。';
+  static const String noSearchHitsTitle = '未检索到匹配条目';
   static const String noSearchHits = '未在已解锁的知识包中检索到匹配条目';
 
   static String redeemSuccess(String planCode, String? expiryLabel) {

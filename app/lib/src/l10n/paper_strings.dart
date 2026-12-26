@@ -30,7 +30,9 @@ class PaperS {
   static const String sourceOpenAlex = 'OpenAlex';
   static const String sourceCrossref = 'Crossref';
   static const String sourceArxiv = 'arXiv';
+  static const String searchEmptyTitle = '开始多源文献检索';
   static const String searchEmptyPrompt = '输入主题或关键词，并发检索 OpenAlex、Crossref 与 arXiv';
+  static const String searchNoResultsTitle = '未找到匹配文献';
   static const String searchNoResults = '未检索到匹配文献，可尝试更换关键词或勾选更多数据源';
   static const String saveToLibrary = '收入文献库';
   static const String savedInLibrary = '已入库';
@@ -44,8 +46,11 @@ class PaperS {
 
   // Library & Notes tab
   static const String libraryFilterHint = '筛选本地文献（标题 / 作者 / 标签）';
+  static const String libraryEmptyTitle = '文献库尚为空';
   static const String libraryEmpty = '文献库为空，请先在「文献检索」中收入文献';
+  static const String libraryNoMatchTitle = '无匹配文献';
   static const String libraryNoMatch = '没有匹配的本地文献';
+  static const String selectPaperTitle = '选择一篇文献';
   static const String selectPaperHint = '在左侧选择一篇文献查看详情、引文与阅读笔记';
   static const String deletePaper = '移除文献';
   static const String paperDeletedToast = '已从文献库移除';
@@ -70,6 +75,7 @@ class PaperS {
   static const String create = '创建';
   static const String cancel = '取消';
   static const String deleteProject = '删除项目';
+  static const String noProjectsTitle = '开始你的学术写作';
   static const String noProjects = '尚无写作项目，点击「新建项目」开始学术写作';
   static const String outlineLabel = '大纲（Markdown）';
   static const String outlineHint = '# 1. 引言\n- 研究背景与问题定义…';
@@ -79,6 +85,8 @@ class PaperS {
   static const String draftSaved = '草稿已保存';
   static const String boundCitationsTitle = '已绑定引用';
   static const String boundCitationsEmpty = '尚未绑定文献。所有正文引用 [@key] 必须绑定自本地文献库，杜绝虚假引用。';
+  static const String bibliographyPreviewTitle = '参考文献实时预览';
+  static const String bibliographyPreviewEmpty = '在正文插入 [@citeKey] 后将自动生成规范参考文献条目';
   static const String bindFromLibrary = '绑定文献';
   static const String selectPaperToBind = '从本地文献库绑定到当前项目';
   static const String allPapersBound = '本地文献库中的文献均已绑定到当前项目';

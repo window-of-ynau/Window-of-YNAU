@@ -16,6 +16,7 @@ import '../core/kb/kb_models.dart';
 import '../core/kb/kb_sync_client.dart';
 import '../l10n/memory_kb_strings.dart';
 import '../theme/yunong_tokens.dart';
+import '../ui/workbench_chrome.dart';
 
 /// Immutable UI snapshot for a single commercial encrypted knowledge pack.
 class KbPackItemView {
@@ -631,55 +632,46 @@ class _KbPackPanelState extends State<KbPackPanel> {
     final ThemeData theme = Theme.of(context);
     final KbPackController ctrl = widget.controller;
 
-    return ListView(
-      padding: const EdgeInsets.all(16),
-      children: <Widget>[
-        _buildRedeemCard(tokens, theme, ctrl),
-        const SizedBox(height: 16),
-        _buildPacksSection(tokens, theme, ctrl),
-        const SizedBox(height: 16),
-        _buildSearchSection(tokens, theme, ctrl),
-      ],
+    return SingleChildScrollView(
+      child: CenteredContentColumn(
+        maxWidth: 880,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
+            _buildRedeemSection(tokens, theme, ctrl),
+            const SizedBox(height: 16),
+            _buildPacksSection(tokens, theme, ctrl),
+            const SizedBox(height: 16),
+            _buildSearchSection(tokens, theme, ctrl),
+            const SizedBox(height: 12),
+          ],
+        ),
+      ),
     );
   }
 
-  Widget _buildRedeemCard(
+  Widget _buildRedeemSection(
     YunongTokens tokens,
     ThemeData theme,
     KbPackController ctrl,
   ) {
     final EntitlementStatus? ent = ctrl.entitlement;
-    return _SectionCard(
-      tokens: tokens,
+    return SurfaceSection(
+      title: KbPackS.sectionRedeemTitle,
+      subtitle: KbPackS.sectionRedeemSubtitle,
+      trailing: ent != null
+          ? StatusPill(
+              label: ent.active
+                  ? (ent.planCode.isNotEmpty
+                      ? '${KbPackS.entitlementActive} · ${ent.planCode}'
+                      : KbPackS.entitlementActive)
+                  : KbPackS.entitlementInactive,
+              tone: ent.active ? StatusTone.accent : StatusTone.warning,
+            )
+          : null,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
-          Row(
-            children: <Widget>[
-              Expanded(
-                child: Text(
-                  KbPackS.sectionRedeemTitle,
-                  style: TextStyle(
-                    fontSize: tokens.titleSize - 2,
-                    fontWeight: tokens.titleWeight,
-                    color: tokens.ink,
-                  ),
-                ),
-              ),
-              if (ent != null)
-                _StatusBadge(
-                  tokens: tokens,
-                  label: ent.active
-                      ? (ent.planCode.isNotEmpty
-                          ? '${KbPackS.entitlementActive} · ${ent.planCode}'
-                          : KbPackS.entitlementActive)
-                      : KbPackS.entitlementInactive,
-                  accent: ent.active,
-                  warning: !ent.active,
-                ),
-            ],
-          ),
-          const SizedBox(height: 12),
           Row(
             children: <Widget>[
               Expanded(
@@ -696,7 +688,7 @@ class _KbPackPanelState extends State<KbPackPanel> {
                     fillColor: tokens.canvas,
                     contentPadding: const EdgeInsets.symmetric(
                       horizontal: 12,
-                      vertical: 10,
+                      vertical: 11,
                     ),
                     enabledBorder: OutlineInputBorder(
                       borderRadius: BorderRadius.circular(tokens.radiusS),
@@ -716,6 +708,10 @@ class _KbPackPanelState extends State<KbPackPanel> {
                 style: FilledButton.styleFrom(
                   backgroundColor: tokens.ctaBg,
                   foregroundColor: tokens.ctaFg,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 18,
+                    vertical: 12,
+                  ),
                   shape: RoundedRectangleBorder(
                     borderRadius: BorderRadius.circular(tokens.radiusS),
                   ),
@@ -728,7 +724,7 @@ class _KbPackPanelState extends State<KbPackPanel> {
             ],
           ),
           if (ctrl.statusMessage != null) ...<Widget>[
-            const SizedBox(height: 10),
+            const SizedBox(height: 12),
             _BannerNote(
               tokens: tokens,
               text: ctrl.statusMessage!,
@@ -738,13 +734,13 @@ class _KbPackPanelState extends State<KbPackPanel> {
             ),
           ],
           if (ctrl.errorMessage != null) ...<Widget>[
-            const SizedBox(height: 10),
+            const SizedBox(height: 12),
             _BannerNote(
               tokens: tokens,
               text: ctrl.errorMessage!,
-              background: tokens.warnBg,
+              background: theme.colorScheme.error.withValues(alpha: 0.08),
               foreground: theme.colorScheme.error,
-              border: tokens.warnLine,
+              border: theme.colorScheme.error.withValues(alpha: 0.35),
             ),
           ],
         ],
@@ -757,65 +753,42 @@ class _KbPackPanelState extends State<KbPackPanel> {
     ThemeData theme,
     KbPackController ctrl,
   ) {
-    return _SectionCard(
-      tokens: tokens,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: <Widget>[
-          Row(
-            children: <Widget>[
-              Expanded(
-                child: Text(
-                  KbPackS.sectionPacksTitle,
-                  style: TextStyle(
-                    fontSize: tokens.titleSize - 2,
-                    fontWeight: tokens.titleWeight,
-                    color: tokens.ink,
-                  ),
-                ),
-              ),
-              IconButton(
-                key: const Key('kb_refresh_button'),
-                tooltip: KbPackS.refreshTooltip,
-                onPressed: ctrl.loading
-                    ? null
-                    : () => ctrl.refresh(clearMessages: true),
-                icon: Icon(
-                  Icons.refresh,
-                  size: 20,
-                  color: tokens.inkSoft,
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 8),
-          if (ctrl.loading && ctrl.packs.isEmpty)
-            const Padding(
-              padding: EdgeInsets.symmetric(vertical: 20),
-              child: Center(child: CircularProgressIndicator()),
-            )
-          else if (ctrl.packs.isEmpty)
-            Padding(
-              padding: const EdgeInsets.symmetric(vertical: 12),
-              child: Text(
-                KbPackS.noPacksInstalled,
-                style: TextStyle(
-                  color: tokens.inkSoft,
-                  fontSize: tokens.bodySize,
-                ),
-              ),
-            )
-          else
-            Column(
-              children: <Widget>[
-                for (int i = 0; i < ctrl.packs.length; i++) ...<Widget>[
-                  if (i > 0) Divider(height: 20, color: tokens.hairline),
-                  _buildPackRow(tokens, theme, ctrl, ctrl.packs[i]),
-                ],
-              ],
-            ),
-        ],
+    return SurfaceSection(
+      title: KbPackS.sectionPacksTitle,
+      subtitle: KbPackS.sectionPacksSubtitle,
+      trailing: IconButton(
+        key: const Key('kb_refresh_button'),
+        tooltip: KbPackS.refreshTooltip,
+        visualDensity: VisualDensity.compact,
+        onPressed:
+            ctrl.loading ? null : () => ctrl.refresh(clearMessages: true),
+        icon: Icon(
+          Icons.refresh,
+          size: 19,
+          color: tokens.inkSoft,
+        ),
       ),
+      child: ctrl.loading && ctrl.packs.isEmpty
+          ? const Padding(
+              padding: EdgeInsets.symmetric(vertical: 24),
+              child: Center(child: CircularProgressIndicator(strokeWidth: 2)),
+            )
+          : ctrl.packs.isEmpty
+              ? const EmptyStateView(
+                  icon: Icons.inventory_2_outlined,
+                  title: KbPackS.noPacksTitle,
+                  subtitle: KbPackS.noPacksInstalled,
+                )
+              : Column(
+                  children: <Widget>[
+                    for (int i = 0; i < ctrl.packs.length; i++) ...<Widget>[
+                      if (i > 0) Divider(height: 24, color: tokens.hairline),
+                      RepaintBoundary(
+                        child: _buildPackRow(tokens, theme, ctrl, ctrl.packs[i]),
+                      ),
+                    ],
+                  ],
+                ),
     );
   }
 
@@ -832,47 +805,46 @@ class _KbPackPanelState extends State<KbPackPanel> {
     final bool isUnlocked = pack.state == KbPackState.unlocked;
     final bool isLocked = pack.state == KbPackState.locked;
 
-    return Column(
+    return Row(
       key: Key('kb_pack_card_${pack.packId}'),
       crossAxisAlignment: CrossAxisAlignment.start,
       children: <Widget>[
-        Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: <Widget>[
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                crossAxisAlignment: WrapCrossAlignment.center,
                 children: <Widget>[
-                  Wrap(
-                    spacing: 8,
-                    runSpacing: 4,
-                    crossAxisAlignment: WrapCrossAlignment.center,
-                    children: <Widget>[
-                      Text(
-                        pack.displayTitle,
-                        style: TextStyle(
-                          fontSize: tokens.bodySize,
-                          fontWeight: tokens.strongWeight,
-                          color: tokens.ink,
-                        ),
-                      ),
-                      Text(
-                        KbPackS.versionBadge(pack.version),
-                        style: TextStyle(
-                          fontSize: tokens.metaSize,
-                          color: tokens.inkSoft,
-                        ),
-                      ),
-                      _StatusBadge(
-                        tokens: tokens,
-                        label: _stateLabel(pack.state),
-                        accent: isUnlocked,
-                        warning: isExpired ||
-                            pack.state == KbPackState.signatureInvalid,
-                      ),
-                    ],
+                  Text(
+                    pack.displayTitle,
+                    style: TextStyle(
+                      fontSize: tokens.bodySize,
+                      fontWeight: tokens.strongWeight,
+                      color: tokens.ink,
+                    ),
                   ),
-                  const SizedBox(height: 4),
+                  Text(
+                    KbPackS.versionBadge(pack.version),
+                    style: TextStyle(
+                      fontSize: tokens.metaSize,
+                      color: tokens.inkSoft,
+                    ),
+                  ),
+                  StatusPill(
+                    label: _stateLabel(pack.state),
+                    tone: _stateTone(pack.state),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 6),
+              Wrap(
+                spacing: 10,
+                runSpacing: 4,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: <Widget>[
                   Text(
                     pack.packId,
                     style: TextStyle(
@@ -880,11 +852,10 @@ class _KbPackPanelState extends State<KbPackPanel> {
                       color: tokens.inkFaint,
                     ),
                   ),
-                  const SizedBox(height: 4),
                   Text(
                     leaseLabel,
                     style: TextStyle(
-                      fontSize: tokens.metaSize + 1,
+                      fontSize: tokens.metaSize + 0.5,
                       color: isExpired ? tokens.warnFg : tokens.inkSoft,
                       fontWeight:
                           isExpired ? FontWeight.w600 : FontWeight.normal,
@@ -892,46 +863,55 @@ class _KbPackPanelState extends State<KbPackPanel> {
                   ),
                 ],
               ),
+            ],
+          ),
+        ),
+        const SizedBox(width: 12),
+        Wrap(
+          spacing: 6,
+          runSpacing: 6,
+          children: <Widget>[
+            OutlinedButton(
+              key: Key('kb_sync_${pack.packId}'),
+              style: OutlinedButton.styleFrom(
+                foregroundColor: tokens.ink,
+                side: BorderSide(color: tokens.controlBorder),
+                visualDensity: VisualDensity.compact,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(tokens.radiusS),
+                ),
+              ),
+              onPressed: busy ? null : () => ctrl.syncPack(pack.packId),
+              child: const Text(KbPackS.actionSync),
             ),
-            const SizedBox(width: 8),
-            Wrap(
-              spacing: 6,
-              runSpacing: 6,
-              children: <Widget>[
-                OutlinedButton(
-                  key: Key('kb_sync_${pack.packId}'),
-                  style: OutlinedButton.styleFrom(
-                    foregroundColor: tokens.ink,
-                    side: BorderSide(color: tokens.controlBorder),
-                    visualDensity: VisualDensity.compact,
+            if (isLocked)
+              OutlinedButton(
+                key: Key('kb_unlock_${pack.packId}'),
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: tokens.accent,
+                  side: BorderSide(color: tokens.accent.withValues(alpha: 0.5)),
+                  visualDensity: VisualDensity.compact,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(tokens.radiusS),
                   ),
-                  onPressed: busy ? null : () => ctrl.syncPack(pack.packId),
-                  child: const Text(KbPackS.actionSync),
                 ),
-                if (isLocked)
-                  OutlinedButton(
-                    key: Key('kb_unlock_${pack.packId}'),
-                    style: OutlinedButton.styleFrom(
-                      foregroundColor: tokens.ink,
-                      side: BorderSide(color: tokens.controlBorder),
-                      visualDensity: VisualDensity.compact,
-                    ),
-                    onPressed: busy ? null : () => ctrl.unlockPack(pack.packId),
-                    child: const Text(KbPackS.actionUnlock),
-                  ),
-                OutlinedButton(
-                  key: Key('kb_lock_${pack.packId}'),
-                  style: OutlinedButton.styleFrom(
-                    foregroundColor: tokens.inkSoft,
-                    side: BorderSide(color: tokens.hairline),
-                    visualDensity: VisualDensity.compact,
-                  ),
-                  onPressed: (!isUnlocked || busy)
-                      ? null
-                      : () => ctrl.lockPack(pack.packId),
-                  child: const Text(KbPackS.actionLock),
+                onPressed: busy ? null : () => ctrl.unlockPack(pack.packId),
+                child: const Text(KbPackS.actionUnlock),
+              ),
+            OutlinedButton(
+              key: Key('kb_lock_${pack.packId}'),
+              style: OutlinedButton.styleFrom(
+                foregroundColor: tokens.inkSoft,
+                side: BorderSide(color: tokens.hairline),
+                visualDensity: VisualDensity.compact,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(tokens.radiusS),
                 ),
-              ],
+              ),
+              onPressed: (!isUnlocked || busy)
+                  ? null
+                  : () => ctrl.lockPack(pack.packId),
+              child: const Text(KbPackS.actionLock),
             ),
           ],
         ),
@@ -944,20 +924,12 @@ class _KbPackPanelState extends State<KbPackPanel> {
     ThemeData theme,
     KbPackController ctrl,
   ) {
-    return _SectionCard(
-      tokens: tokens,
+    return SurfaceSection(
+      title: KbPackS.sectionSearchTitle,
+      subtitle: KbPackS.sectionSearchSubtitle,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
-          Text(
-            KbPackS.sectionSearchTitle,
-            style: TextStyle(
-              fontSize: tokens.titleSize - 2,
-              fontWeight: tokens.titleWeight,
-              color: tokens.ink,
-            ),
-          ),
-          const SizedBox(height: 10),
           Row(
             children: <Widget>[
               Expanded(
@@ -972,10 +944,11 @@ class _KbPackPanelState extends State<KbPackPanel> {
                     isDense: true,
                     filled: true,
                     fillColor: tokens.canvas,
-                    prefixIcon: Icon(Icons.search, size: 18, color: tokens.inkSoft),
+                    prefixIcon:
+                        Icon(Icons.search, size: 18, color: tokens.inkSoft),
                     contentPadding: const EdgeInsets.symmetric(
                       horizontal: 12,
-                      vertical: 10,
+                      vertical: 11,
                     ),
                     enabledBorder: OutlineInputBorder(
                       borderRadius: BorderRadius.circular(tokens.radiusS),
@@ -995,6 +968,10 @@ class _KbPackPanelState extends State<KbPackPanel> {
                 style: FilledButton.styleFrom(
                   backgroundColor: tokens.ctaBg,
                   foregroundColor: tokens.ctaFg,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 18,
+                    vertical: 12,
+                  ),
                   shape: RoundedRectangleBorder(
                     borderRadius: BorderRadius.circular(tokens.radiusS),
                   ),
@@ -1004,7 +981,7 @@ class _KbPackPanelState extends State<KbPackPanel> {
               ),
             ],
           ),
-          const SizedBox(height: 12),
+          const SizedBox(height: 14),
           if (ctrl.searchBlockedByExpired)
             _BannerNote(
               tokens: tokens,
@@ -1026,16 +1003,14 @@ class _KbPackPanelState extends State<KbPackPanel> {
             )
           else if (ctrl.searching)
             const Padding(
-              padding: EdgeInsets.symmetric(vertical: 12),
-              child: Center(child: CircularProgressIndicator()),
+              padding: EdgeInsets.symmetric(vertical: 16),
+              child: Center(child: CircularProgressIndicator(strokeWidth: 2)),
             )
           else if (ctrl.hasSearched && ctrl.searchHits.isEmpty)
-            Text(
-              KbPackS.noSearchHits,
-              style: TextStyle(
-                color: tokens.inkSoft,
-                fontSize: tokens.bodySize,
-              ),
+            const EmptyStateView(
+              icon: Icons.search_off_rounded,
+              title: KbPackS.noSearchHitsTitle,
+              subtitle: KbPackS.noSearchHits,
             )
           else if (ctrl.searchHits.isNotEmpty)
             Column(
@@ -1048,10 +1023,12 @@ class _KbPackPanelState extends State<KbPackPanel> {
                     color: tokens.inkSoft,
                   ),
                 ),
-                const SizedBox(height: 8),
+                const SizedBox(height: 10),
                 for (int i = 0; i < ctrl.searchHits.length; i++) ...<Widget>[
-                  if (i > 0) const SizedBox(height: 8),
-                  _buildHitCard(tokens, ctrl.searchHits[i]),
+                  if (i > 0) Divider(height: 22, color: tokens.hairline),
+                  RepaintBoundary(
+                    child: _buildHitRow(tokens, ctrl.searchHits[i]),
+                  ),
                 ],
               ],
             ),
@@ -1060,21 +1037,15 @@ class _KbPackPanelState extends State<KbPackPanel> {
     );
   }
 
-  Widget _buildHitCard(YunongTokens tokens, KbSearchHit hit) {
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.all(12),
-      decoration: BoxDecoration(
-        color: tokens.canvas,
-        borderRadius: BorderRadius.circular(tokens.radiusS),
-        border: Border.all(color: tokens.hairline, width: tokens.borderWidth),
-      ),
+  Widget _buildHitRow(YunongTokens tokens, KbSearchHit hit) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 2),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
           Wrap(
             spacing: 8,
-            runSpacing: 4,
+            runSpacing: 6,
             crossAxisAlignment: WrapCrossAlignment.center,
             children: <Widget>[
               Text(
@@ -1085,11 +1056,10 @@ class _KbPackPanelState extends State<KbPackPanel> {
                   color: tokens.ink,
                 ),
               ),
-              _StatusBadge(
-                tokens: tokens,
+              StatusPill(
                 label: KbPackS.packAttribution(hit.packId),
-                accent: false,
-                warning: false,
+                tone: StatusTone.neutral,
+                showDot: false,
               ),
               if (hit.category.isNotEmpty)
                 Text(
@@ -1105,9 +1075,9 @@ class _KbPackPanelState extends State<KbPackPanel> {
           Text(
             hit.snippet,
             style: TextStyle(
-              fontSize: tokens.bodySize - 1,
+              fontSize: tokens.bodySize - 0.5,
               color: tokens.bodyText,
-              height: 1.5,
+              height: 1.55,
             ),
           ),
           if (hit.sourceRef.isNotEmpty) ...<Widget>[
@@ -1123,6 +1093,20 @@ class _KbPackPanelState extends State<KbPackPanel> {
         ],
       ),
     );
+  }
+
+  static StatusTone _stateTone(KbPackState state) {
+    switch (state) {
+      case KbPackState.unlocked:
+        return StatusTone.accent;
+      case KbPackState.expired:
+        return StatusTone.warning;
+      case KbPackState.signatureInvalid:
+        return StatusTone.danger;
+      case KbPackState.locked:
+      case KbPackState.uninstalled:
+        return StatusTone.neutral;
+    }
   }
 
   static String _stateLabel(KbPackState state) {
@@ -1165,73 +1149,6 @@ class _KbPackPanelState extends State<KbPackPanel> {
   }
 }
 
-class _SectionCard extends StatelessWidget {
-  const _SectionCard({
-    required this.tokens,
-    required this.child,
-  });
-
-  final YunongTokens tokens;
-  final Widget child;
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: tokens.surface,
-        borderRadius: BorderRadius.circular(tokens.radiusM),
-        border: Border.all(color: tokens.hairline, width: tokens.borderWidth),
-      ),
-      child: child,
-    );
-  }
-}
-
-class _StatusBadge extends StatelessWidget {
-  const _StatusBadge({
-    required this.tokens,
-    required this.label,
-    required this.accent,
-    required this.warning,
-  });
-
-  final YunongTokens tokens;
-  final String label;
-  final bool accent;
-  final bool warning;
-
-  @override
-  Widget build(BuildContext context) {
-    final Color bg = warning
-        ? tokens.warnBg
-        : (accent ? tokens.accent : tokens.surfaceAlt);
-    final Color fg = warning
-        ? tokens.warnFg
-        : (accent ? tokens.onAccent : tokens.inkSoft);
-    final Color border = warning
-        ? tokens.warnLine
-        : (accent ? tokens.accent : tokens.hairline);
-
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-      decoration: BoxDecoration(
-        color: bg,
-        borderRadius: BorderRadius.circular(tokens.radiusS),
-        border: Border.all(color: border, width: tokens.borderWidth),
-      ),
-      child: Text(
-        label,
-        style: TextStyle(
-          fontSize: tokens.metaSize,
-          fontWeight: FontWeight.w600,
-          color: fg,
-        ),
-      ),
-    );
-  }
-}
-
 class _BannerNote extends StatelessWidget {
   const _BannerNote({
     required this.tokens,
@@ -1262,7 +1179,7 @@ class _BannerNote extends StatelessWidget {
         style: TextStyle(
           fontSize: tokens.bodySize - 1,
           color: foreground,
-          height: 1.4,
+          height: 1.45,
         ),
       ),
     );
