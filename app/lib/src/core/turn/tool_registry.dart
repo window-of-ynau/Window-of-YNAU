@@ -5,8 +5,11 @@
 import 'dart:async';
 import 'dart:convert';
 
+import '../../l10n/memory_kb_strings.dart';
+import '../db/personal_database.dart';
 import '../model/model_client.dart';
 import '../model/protocol_adapter.dart';
+import 'context_compactor.dart';
 
 /// Platform availability of a tool.
 enum PlatformSupport {
@@ -21,12 +24,14 @@ class ToolExecutionContext {
     this.dbPath,
     this.sessionId,
     this.turnId,
+    this.blobStore,
   });
 
   final CancelToken cancelToken;
   final String? dbPath;
   final String? sessionId;
   final String? turnId;
+  final MemoryBlobStore? blobStore;
 }
 
 /// Outcome of a single tool invocation.
@@ -221,9 +226,39 @@ class BuiltinTools {
     validator: _validateWebSearch,
   );
 
+  static const ToolDefinition memoryRestore = ToolDefinition(
+    name: 'memory_restore',
+    description: DcpS.memoryRestoreDescription,
+    platformSupport: PlatformSupport.all,
+    parametersSchema: const <String, dynamic>{
+      'type': 'object',
+      'properties': <String, dynamic>{
+        'ref': <String, dynamic>{
+          'type': 'string',
+          'description': DcpS.memoryRestoreRefParam,
+        },
+        'offset': <String, dynamic>{
+          'type': 'integer',
+          'description': DcpS.memoryRestoreOffsetParam,
+          'minimum': 0,
+        },
+        'max_chars': <String, dynamic>{
+          'type': 'integer',
+          'description': DcpS.memoryRestoreMaxCharsParam,
+          'minimum': 1,
+          'maximum': 16000,
+        },
+      },
+      'required': <String>['ref'],
+      'additionalProperties': false,
+    },
+    validator: _validateMemoryRestore,
+  );
+
   static List<ToolDefinition> get all => <ToolDefinition>[
         memorySearch,
         memorySave,
+        memoryRestore,
         timetableQuery,
         webSearch,
       ];
@@ -235,11 +270,77 @@ class BuiltinTools {
     final ToolRegistry registry = ToolRegistry();
     registry.register(memorySearch);
     registry.register(memorySave);
+    registry.register(memoryRestore, handler: executeMemoryRestore);
     registry.register(timetableQuery);
     if (includeWebSearch) {
       registry.register(webSearch);
     }
     return registry;
+  }
+
+  /// Built-in executor for `memory_restore` recovering DCP-pruned blobs via
+  /// [MemoryRestoreHandler] backed by [ToolExecutionContext.blobStore] or
+  /// `PersonalDatabasePool.open(context.dbPath)`.
+  static Future<ToolExecutionResult> executeMemoryRestore(
+    String toolName,
+    Map<String, dynamic> args,
+    ToolExecutionContext context,
+  ) async {
+    MemoryBlobStore? store = context.blobStore;
+    if (store == null) {
+      final String? path = context.dbPath?.trim();
+      if (path != null && path.isNotEmpty) {
+        final PersonalDatabase db = PersonalDatabasePool.open(path);
+        store = PersonalDbBlobStore(db);
+      }
+    }
+    if (store == null) {
+      return const ToolExecutionResult.failure(
+        errorCode: 'NOT_READY',
+        summary: DcpS.memoryRestoreNoStore,
+      );
+    }
+
+    final String ref = ((args['ref'] as String?) ?? '').trim();
+    final int offset = (args['offset'] as num?)?.toInt() ?? 0;
+    final int maxChars = (args['max_chars'] as num?)?.toInt() ?? 4000;
+    final MemoryRestoreResult result = MemoryRestoreHandler(store).restore(
+      ref,
+      offset: offset,
+      maxChars: maxChars,
+    );
+    if (!result.found) {
+      return ToolExecutionResult.failure(
+        errorCode: 'NOT_FOUND',
+        summary: DcpS.memoryRestoreNotFound(result.blobId),
+        data: result.toJson(),
+      );
+    }
+    return ToolExecutionResult.success(
+      summary: DcpS.memoryRestoreOkSummary(
+        blobId: result.blobId,
+        returnedChars: result.content.length,
+        totalChars: result.totalChars,
+        truncated: result.truncated,
+      ),
+      data: result.toJson(),
+    );
+  }
+
+  static String? _validateMemoryRestore(Map<String, dynamic> args) {
+    final Object? ref = args['ref'];
+    if (ref is! String || ref.trim().isEmpty) {
+      return DcpS.memoryRestoreBadRef;
+    }
+    final Object? offset = args['offset'];
+    if (offset != null && (offset is! int || offset < 0)) {
+      return DcpS.memoryRestoreBadOffset;
+    }
+    final Object? maxChars = args['max_chars'];
+    if (maxChars != null && (maxChars is! int || maxChars < 1 || maxChars > 16000)) {
+      return DcpS.memoryRestoreBadMaxChars;
+    }
+    return null;
   }
 
   static String? _validateMemorySearch(Map<String, dynamic> args) {
@@ -310,6 +411,13 @@ class BuiltinTools {
 
 /// Registry of declared tools, their validators, and optional per-tool handlers.
 class ToolRegistry {
+  ToolRegistry();
+
+  /// Creates a registry pre-populated with all built-in tools (including
+  /// `memory_restore` wired to `PersonalDbBlobStore`).
+  factory ToolRegistry.withBuiltins({bool includeWebSearch = true}) =>
+      BuiltinTools.createDefaultRegistry(includeWebSearch: includeWebSearch);
+
   final Map<String, ToolDefinition> _definitions = <String, ToolDefinition>{};
   final Map<String, ToolExecutor> _handlers = <String, ToolExecutor>{};
 
