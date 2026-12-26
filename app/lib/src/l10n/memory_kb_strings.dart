@@ -31,6 +31,30 @@ class DcpS {
     required String triggerReason,
   }) =>
       'dcp: 已压缩 $prunedCount 条历史（约省 $savedTokens tokens，触发：$triggerReason，0 次 LLM 调用）';
+
+  static const String memoryRestoreDescription =
+      '按 memory://<blob_id> 或 blob_id 恢复被 DCP 上下文压缩归档的完整工具输出或历史片段（支持分页读取）。';
+  static const String memoryRestoreRefParam =
+      '需要恢复的引用标识，例如 memory://dcp_xxxxxxxxxxxx 或裸 blob_id（必填）';
+  static const String memoryRestoreOffsetParam = '起始字符偏移量（>= 0，默认 0）';
+  static const String memoryRestoreMaxCharsParam = '本次最多返回的字符数（1-16000，默认 4000）';
+  static const String memoryRestoreBadRef = 'memory_restore 缺少有效的 ref 参数';
+  static const String memoryRestoreBadOffset = 'memory_restore 的 offset 必须为非负整数';
+  static const String memoryRestoreBadMaxChars =
+      'memory_restore 的 max_chars 必须为 1-16000 的整数';
+  static const String memoryRestoreNoStore = '当前会话未配置本地数据库，无法恢复归档片段';
+
+  static String memoryRestoreNotFound(String blobId) => '未找到归档片段：$blobId';
+
+  static String memoryRestoreOkSummary({
+    required String blobId,
+    required int returnedChars,
+    required int totalChars,
+    required bool truncated,
+  }) =>
+      truncated
+          ? '已恢复片段 $blobId（$returnedChars/$totalChars 字符，可继续分页读取）'
+          : '已完整恢复片段 $blobId（$returnedChars/$totalChars 字符）';
 }
 
 /// User-facing strings for the L1/L2/L3 Learner Memory engine and profile UI.
@@ -212,4 +236,15 @@ class KbPackS {
         return fallbackMessage.isNotEmpty ? fallbackMessage : '操作失败（$code）';
     }
   }
+}
+
+/// Tab labels and fallback messages for the 3-tab MemoryPage hub.
+class MemoryHubS {
+  const MemoryHubS._();
+
+  static const String tabMemory = '记忆条目';
+  static const String tabLearnerProfile = '学习画像';
+  static const String tabKbPacks = '商业知识包';
+  static const String unavailableLearnerProfile = '本地学习画像暂不可用';
+  static const String unavailableKbPacks = '本地商业知识包引擎暂不可用';
 }

@@ -1,32 +1,159 @@
-// 记忆管理页（W7）：列表 / 新增 / 编辑 / 删除 + 到期过滤。
+// 记忆管理页（W7）：列表 / 新增 / 编辑 / 删除 + 到期过滤 + 三标签学习记忆与商业知识包中心。
 //
 // 纯本地能力（ADR-19 原则 1）：不联网、不上云、不显示任何"同步"字样。
 
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 
+import '../core/app_paths.dart';
+import '../core/db/personal_database.dart';
+import '../core/kb/kb_engine.dart';
+import '../core/memory/learner_memory_engine.dart';
 import '../core/memory_service.dart';
+import '../core/secrets/secure_secret_backend.dart';
+import '../l10n/memory_kb_strings.dart';
+import 'kb_pack_panel.dart';
+import 'learner_profile_panel.dart';
 
-/// 记忆管理页。
+/// 记忆管理页（Tab 0: 记忆条目 / Tab 1: 学习画像 / Tab 2: 商业知识包）。
 class MemoryPage extends StatefulWidget {
-  const MemoryPage({super.key, required this.service});
+  const MemoryPage({
+    super.key,
+    this.service,
+    this.learnerEngine,
+    this.kbController,
+    this.initialTab = 0,
+    this.statusLeading,
+    this.statusTrailing,
+    this.embedded = false,
+  });
 
-  final MemoryService service;
+  final MemoryService? service;
+  final LearnerMemoryEngine? learnerEngine;
+  final KbPackController? kbController;
+  final int initialTab;
+  final Widget? statusLeading;
+  final Widget? statusTrailing;
+  final bool embedded;
 
   @override
   State<MemoryPage> createState() => _MemoryPageState();
 }
 
-class _MemoryPageState extends State<MemoryPage> {
+class _MemoryPageState extends State<MemoryPage>
+    with SingleTickerProviderStateMixin {
+  late final MemoryService _service = widget.service ?? MemoryService();
+  late final TabController _tabController;
+
   List<MemoryEntry> _entries = const <MemoryEntry>[];
   bool _loading = true;
   bool _hideExpired = true;
   MemoryKind? _kindFilter;
   String? _error;
 
+  LearnerMemoryEngine? _resolvedLearnerEngine;
+  bool _learnerInitAttempted = false;
+
+  KbPackController? _resolvedKbController;
+  KbPackEngine? _ownedKbEngine;
+  bool _ownsKbController = false;
+  bool _kbInitAttempted = false;
+
   @override
   void initState() {
     super.initState();
+    final int safeInitialTab = widget.initialTab.clamp(0, 2);
+    _tabController = TabController(
+      length: 3,
+      initialIndex: safeInitialTab,
+      vsync: this,
+    );
+    _tabController.addListener(_onTabChanged);
     _reload();
+  }
+
+  @override
+  void didUpdateWidget(covariant MemoryPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.learnerEngine != widget.learnerEngine) {
+      _resolvedLearnerEngine = widget.learnerEngine;
+      _learnerInitAttempted = widget.learnerEngine != null;
+    }
+    if (oldWidget.kbController != widget.kbController) {
+      if (_ownsKbController) {
+        _resolvedKbController?.dispose();
+        _ownedKbEngine?.dispose();
+        _ownsKbController = false;
+        _ownedKbEngine = null;
+      }
+      _resolvedKbController = widget.kbController;
+      _kbInitAttempted = widget.kbController != null;
+    }
+  }
+
+  @override
+  void dispose() {
+    _tabController.removeListener(_onTabChanged);
+    _tabController.dispose();
+    if (_ownsKbController) {
+      _resolvedKbController?.dispose();
+      _ownedKbEngine?.dispose();
+    }
+    super.dispose();
+  }
+
+  void _onTabChanged() {
+    if (mounted) {
+      setState(() {});
+    }
+  }
+
+  LearnerMemoryEngine? _ensureLearnerEngine() {
+    if (widget.learnerEngine != null) {
+      return widget.learnerEngine;
+    }
+    if (_learnerInitAttempted) {
+      return _resolvedLearnerEngine;
+    }
+    _learnerInitAttempted = true;
+    try {
+      final PersonalDatabase db =
+          PersonalDatabasePool.open(AppPaths.databasePath);
+      _resolvedLearnerEngine = LearnerMemoryEngine(db);
+    } on Object {
+      _resolvedLearnerEngine = null;
+    }
+    return _resolvedLearnerEngine;
+  }
+
+  KbPackController? _ensureKbController() {
+    if (widget.kbController != null) {
+      return widget.kbController;
+    }
+    if (_kbInitAttempted) {
+      return _resolvedKbController;
+    }
+    _kbInitAttempted = true;
+    try {
+      final PersonalDatabase db =
+          PersonalDatabasePool.open(AppPaths.databasePath);
+      final String kbDir =
+          '${AppPaths.dataDir}${Platform.pathSeparator}kb_packs';
+      final KbPackEngine engine = KbPackEngine(
+        personalDb: db,
+        secureStorage: FlutterSecureStorageClient(),
+        kbDir: kbDir,
+      );
+      _ownedKbEngine = engine;
+      _resolvedKbController = KbPackController(engine: engine);
+      _ownsKbController = true;
+    } on Object {
+      _resolvedKbController = null;
+      _ownedKbEngine = null;
+      _ownsKbController = false;
+    }
+    return _resolvedKbController;
   }
 
   Future<void> _reload() async {
@@ -35,7 +162,7 @@ class _MemoryPageState extends State<MemoryPage> {
       _error = null;
     });
     try {
-      final entries = await widget.service.list(kind: _kindFilter, hideExpired: _hideExpired);
+      final entries = await _service.list(kind: _kindFilter, hideExpired: _hideExpired);
       if (mounted) {
         setState(() => _entries = entries);
       }
@@ -64,7 +191,7 @@ class _MemoryPageState extends State<MemoryPage> {
       return;
     }
     try {
-      await widget.service.save(
+      await _service.save(
         entry: entry,
         kind: draft.kind,
         title: draft.title,
@@ -94,7 +221,7 @@ class _MemoryPageState extends State<MemoryPage> {
       return;
     }
     try {
-      await widget.service.delete(entry);
+      await _service.delete(entry);
       await _reload();
     } on MemoryException catch (failure) {
       if (mounted) {
@@ -103,116 +230,155 @@ class _MemoryPageState extends State<MemoryPage> {
     }
   }
 
+  Widget _buildMemoryListTab(ThemeData theme) {
+    return Column(
+      children: <Widget>[
+        Padding(
+          padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+          child: Row(
+            children: <Widget>[
+              DropdownButton<MemoryKind?>(
+                value: _kindFilter,
+                hint: const Text('全部种类'),
+                items: <DropdownMenuItem<MemoryKind?>>[
+                  const DropdownMenuItem<MemoryKind?>(value: null, child: Text('全部种类')),
+                  for (final kind in MemoryKind.values)
+                    DropdownMenuItem<MemoryKind?>(value: kind, child: Text(kind.label)),
+                ],
+                onChanged: (MemoryKind? value) {
+                  setState(() => _kindFilter = value);
+                  _reload();
+                },
+              ),
+              const SizedBox(width: 12),
+              const Text('隐藏已到期'),
+              Switch(
+                value: _hideExpired,
+                onChanged: (bool value) {
+                  setState(() => _hideExpired = value);
+                  _reload();
+                },
+              ),
+            ],
+          ),
+        ),
+        if (_error != null)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+            child: Text(_error!, style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.error)),
+          ),
+        Expanded(
+          child: _loading
+              ? const Center(child: CircularProgressIndicator())
+              : _entries.isEmpty
+                  ? _EmptyState(onAdd: () => _edit())
+                  : ListView.separated(
+                      padding: const EdgeInsets.all(12),
+                      itemCount: _entries.length,
+                      separatorBuilder: (BuildContext context, int index) => const Divider(height: 1),
+                      itemBuilder: (BuildContext context, int index) {
+                        final entry = _entries[index];
+                        return ListTile(
+                          title: Row(
+                            children: <Widget>[
+                              Chip(
+                                label: Text(entry.kind.label),
+                                visualDensity: VisualDensity.compact,
+                              ),
+                              if (entry.expired) ...<Widget>[
+                                const SizedBox(width: 6),
+                                Chip(
+                                  label: Text('已到期', style: theme.textTheme.labelSmall),
+                                  visualDensity: VisualDensity.compact,
+                                  backgroundColor: theme.colorScheme.surfaceContainerHighest,
+                                ),
+                              ],
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: Text(entry.displayTitle, overflow: TextOverflow.ellipsis),
+                              ),
+                            ],
+                          ),
+                          subtitle: Text(entry.preview, maxLines: 2, overflow: TextOverflow.ellipsis),
+                          trailing: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: <Widget>[
+                              IconButton(
+                                tooltip: '编辑',
+                                onPressed: () => _edit(entry: entry),
+                                icon: const Icon(Icons.edit_outlined, size: 20),
+                              ),
+                              IconButton(
+                                tooltip: '删除',
+                                onPressed: () => _delete(entry),
+                                icon: const Icon(Icons.delete_outline, size: 20),
+                              ),
+                            ],
+                          ),
+                          onTap: () => _edit(entry: entry),
+                        );
+                      },
+                    ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildLearnerProfileTab() {
+    final LearnerMemoryEngine? engine = _ensureLearnerEngine();
+    if (engine == null) {
+      return const Center(child: Text(MemoryHubS.unavailableLearnerProfile));
+    }
+    return LearnerProfilePanel(engine: engine);
+  }
+
+  Widget _buildKbPacksTab() {
+    final KbPackController? controller = _ensureKbController();
+    if (controller == null) {
+      return const Center(child: Text(MemoryHubS.unavailableKbPacks));
+    }
+    return KbPackPanel(controller: controller);
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final int activeTab = _tabController.index;
     return Scaffold(
       appBar: AppBar(
+        automaticallyImplyLeading: !widget.embedded,
+        leading: widget.statusLeading,
         title: const Text('记忆'),
         actions: <Widget>[
-          IconButton(
-            tooltip: '新增记忆',
-            onPressed: () => _edit(),
-            icon: const Icon(Icons.add),
-          ),
-        ],
-      ),
-      floatingActionButton: FloatingActionButton.extended(
-        onPressed: () => _edit(),
-        icon: const Icon(Icons.add),
-        label: const Text('新增'),
-      ),
-      body: Column(
-        children: <Widget>[
-          Padding(
-            padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
-            child: Row(
-              children: <Widget>[
-                DropdownButton<MemoryKind?>(
-                  value: _kindFilter,
-                  hint: const Text('全部种类'),
-                  items: <DropdownMenuItem<MemoryKind?>>[
-                    const DropdownMenuItem<MemoryKind?>(value: null, child: Text('全部种类')),
-                    for (final kind in MemoryKind.values)
-                      DropdownMenuItem<MemoryKind?>(value: kind, child: Text(kind.label)),
-                  ],
-                  onChanged: (MemoryKind? value) {
-                    setState(() => _kindFilter = value);
-                    _reload();
-                  },
-                ),
-                const SizedBox(width: 12),
-                const Text('隐藏已到期'),
-                Switch(
-                  value: _hideExpired,
-                  onChanged: (bool value) {
-                    setState(() => _hideExpired = value);
-                    _reload();
-                  },
-                ),
-              ],
+          if (activeTab == 0)
+            IconButton(
+              tooltip: '新增记忆',
+              onPressed: () => _edit(),
+              icon: const Icon(Icons.add),
             ),
-          ),
-          if (_error != null)
-            Padding(
-              padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
-              child: Text(_error!, style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.error)),
-            ),
-          Expanded(
-            child: _loading
-                ? const Center(child: CircularProgressIndicator())
-                : _entries.isEmpty
-                    ? _EmptyState(onAdd: () => _edit())
-                    : ListView.separated(
-                        padding: const EdgeInsets.all(12),
-                        itemCount: _entries.length,
-                        separatorBuilder: (BuildContext context, int index) => const Divider(height: 1),
-                        itemBuilder: (BuildContext context, int index) {
-                          final entry = _entries[index];
-                          return ListTile(
-                            title: Row(
-                              children: <Widget>[
-                                Chip(
-                                  label: Text(entry.kind.label),
-                                  visualDensity: VisualDensity.compact,
-                                ),
-                                if (entry.expired) ...<Widget>[
-                                  const SizedBox(width: 6),
-                                  Chip(
-                                    label: Text('已到期', style: theme.textTheme.labelSmall),
-                                    visualDensity: VisualDensity.compact,
-                                    backgroundColor: theme.colorScheme.surfaceContainerHighest,
-                                  ),
-                                ],
-                                const SizedBox(width: 8),
-                                Expanded(
-                                  child: Text(entry.displayTitle, overflow: TextOverflow.ellipsis),
-                                ),
-                              ],
-                            ),
-                            subtitle: Text(entry.preview, maxLines: 2, overflow: TextOverflow.ellipsis),
-                            trailing: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: <Widget>[
-                                IconButton(
-                                  tooltip: '编辑',
-                                  onPressed: () => _edit(entry: entry),
-                                  icon: const Icon(Icons.edit_outlined, size: 20),
-                                ),
-                                IconButton(
-                                  tooltip: '删除',
-                                  onPressed: () => _delete(entry),
-                                  icon: const Icon(Icons.delete_outline, size: 20),
-                                ),
-                              ],
-                            ),
-                            onTap: () => _edit(entry: entry),
-                          );
-                        },
-                      ),
-          ),
+          if (widget.statusTrailing != null) widget.statusTrailing!,
         ],
+        bottom: TabBar(
+          controller: _tabController,
+          tabs: const <Tab>[
+            Tab(key: Key('memory_tab_items'), text: MemoryHubS.tabMemory),
+            Tab(key: Key('memory_tab_profile'), text: MemoryHubS.tabLearnerProfile),
+            Tab(key: Key('memory_tab_kb'), text: MemoryHubS.tabKbPacks),
+          ],
+        ),
       ),
+      floatingActionButton: activeTab == 0
+          ? FloatingActionButton.extended(
+              onPressed: () => _edit(),
+              icon: const Icon(Icons.add),
+              label: const Text('新增'),
+            )
+          : null,
+      body: switch (activeTab) {
+        1 => _buildLearnerProfileTab(),
+        2 => _buildKbPacksTab(),
+        _ => _buildMemoryListTab(theme),
+      },
     );
   }
 }

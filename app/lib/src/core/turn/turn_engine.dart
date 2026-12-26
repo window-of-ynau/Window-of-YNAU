@@ -12,10 +12,14 @@
 
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import '../chat_service.dart';
+import '../db/personal_database.dart';
+import '../memory/learner_memory_engine.dart';
 import '../model/model_client.dart';
 import '../model/protocol_adapter.dart';
+import 'context_compactor.dart';
 import 'tool_registry.dart';
 
 /// Chunk callback matching `ChatBackend.start`.
@@ -59,6 +63,55 @@ class _ActiveTurn {
   bool terminated = false;
 }
 
+class _LazyTurnBlobStore implements MemoryBlobStore {
+  _LazyTurnBlobStore({required this.dbPath});
+
+  final String? dbPath;
+  MemoryBlobStore? _delegate;
+
+  MemoryBlobStore _resolve({required bool forWrite}) {
+    final MemoryBlobStore? existing = _delegate;
+    if (existing != null) {
+      return existing;
+    }
+    final String? trimmed = dbPath?.trim();
+    if (trimmed != null && trimmed.isNotEmpty) {
+      final bool canUseFileDb = trimmed == ':memory:' ||
+          PersonalDatabasePool.isOpen(trimmed) ||
+          File(trimmed).existsSync() ||
+          (forWrite && File(trimmed).parent.existsSync());
+      if (canUseFileDb) {
+        try {
+          _delegate = PersonalDbBlobStore(PersonalDatabasePool.open(trimmed));
+          return _delegate!;
+        } on Object {
+          // Fall back to ephemeral in-memory blob store if disk DB cannot open.
+        }
+      }
+    }
+    _delegate = InMemoryBlobStore();
+    return _delegate!;
+  }
+
+  @override
+  void put({
+    required String id,
+    String? turnId,
+    required String content,
+  }) =>
+      _resolve(forWrite: true).put(id: id, turnId: turnId, content: content);
+
+  @override
+  String? get(String id) => _resolve(forWrite: false).get(id);
+
+  @override
+  bool delete(String id) => _resolve(forWrite: false).delete(id);
+
+  @override
+  List<String> listIds({String? turnId, int limit = 100}) =>
+      _resolve(forWrite: false).listIds(turnId: turnId, limit: limit);
+}
+
 /// Pure-Dart `ChatBackend` powering the v2 multi-round streaming turn engine.
 class DartChatBackend implements ChatBackend {
   DartChatBackend({
@@ -67,6 +120,8 @@ class DartChatBackend implements ChatBackend {
     this.toolExecutor,
     this.secretResolver,
     this.persistenceHook,
+    this.dcpConfig,
+    this.enableLearnerMemoryContext = true,
     this.maxToolRounds = 6,
     this.toolTimeout = const Duration(seconds: 15),
     this.isDesktop = true,
@@ -79,6 +134,8 @@ class DartChatBackend implements ChatBackend {
   final ToolExecutor? toolExecutor;
   final SecretResolver? secretResolver;
   final TurnPersistenceHook? persistenceHook;
+  final DcpConfig? dcpConfig;
+  final bool enableLearnerMemoryContext;
   final int maxToolRounds;
   final Duration toolTimeout;
   final bool isDesktop;
@@ -355,10 +412,72 @@ class DartChatBackend implements ChatBackend {
       final List<ProtocolMessage> conversation =
           List<ProtocolMessage>.of(messages);
 
+      // Inject compact L3/L2 learner memory context into the leading system prompt
+      // only when a real database exists and contains non-empty learner context.
+      if (enableLearnerMemoryContext &&
+          dbPath != null &&
+          dbPath.isNotEmpty &&
+          (PersonalDatabasePool.isOpen(dbPath) || File(dbPath).existsSync())) {
+        try {
+          final PersonalDatabase db = PersonalDatabasePool.open(dbPath);
+          final String learnerPrompt =
+              LearnerMemoryEngine(db).buildPromptContext(maxChars: 1000);
+          if (learnerPrompt.isNotEmpty) {
+            _injectLearnerContext(conversation, learnerPrompt);
+          }
+        } on Object {
+          // Best-effort prompt enrichment; never fail a turn on DB read error.
+        }
+      }
+
+      final _LazyTurnBlobStore turnBlobStore = _LazyTurnBlobStore(dbPath: dbPath);
+      final DcpContextCompactor compactor = DcpContextCompactor(
+        config: dcpConfig ?? const DcpConfig(),
+        blobStore: turnBlobStore,
+      );
+      int assistantRoundsSinceCompact = conversation
+          .where((ProtocolMessage m) => m.role == 'assistant')
+          .length;
+
       for (int round = 0; round < maxToolRounds; round++) {
         if (turn.cancelled) {
           await finishPersistence(status: 'cancelled', errorCode: 'CANCELLED');
           return;
+        }
+
+        // Deterministic 0-LLM DSH-DCP pruning & compaction before outbound request.
+        List<DcpMessage> dcpMessages = conversation
+            .map((ProtocolMessage m) => _toDcpMessage(m, turnId: turnId))
+            .toList(growable: false);
+
+        final DcpCompactionResult pruned = compactor.pruneOversizedToolOutputs(
+          dcpMessages,
+          turnId: turnId,
+        );
+        if (pruned.compacted) {
+          dcpMessages = pruned.messages;
+          conversation
+            ..clear()
+            ..addAll(dcpMessages.map(_fromDcpMessage));
+        }
+
+        final bool compactByPressure =
+            compactor.shouldCompactByPressure(dcpMessages);
+        final bool compactByRound = !compactByPressure &&
+            compactor.shouldCompactByRound(assistantRoundsSinceCompact);
+        if (compactByPressure || compactByRound) {
+          final DcpCompactionResult compacted = compactor.compact(
+            dcpMessages,
+            force: compactByRound,
+            turnId: turnId,
+            triggerReason: compactByPressure ? 'pressure' : 'round',
+          );
+          if (compacted.compacted) {
+            assistantRoundsSinceCompact = 0;
+            conversation
+              ..clear()
+              ..addAll(compacted.messages.map(_fromDcpMessage));
+          }
         }
 
         final StringBuffer roundText = StringBuffer();
@@ -473,12 +592,14 @@ class DartChatBackend implements ChatBackend {
             toolCalls: roundToolCalls,
           ),
         );
+        assistantRoundsSinceCompact += 1;
 
         final ToolExecutionContext execContext = ToolExecutionContext(
           cancelToken: turn.cancelToken,
           dbPath: dbPath,
           sessionId: sessionId.isEmpty ? null : sessionId,
           turnId: turnId,
+          blobStore: turnBlobStore,
         );
 
         for (final ProtocolToolCall tc in roundToolCalls) {
@@ -694,9 +815,123 @@ class DartChatBackend implements ChatBackend {
       }
       final String role = ((item['role'] as String?) ?? 'user').trim();
       final String content = (item['content'] as String?) ?? '';
-      out.add(ProtocolMessage(role: role, content: content));
+      final String? toolCallId =
+          (item['tool_call_id'] as String?) ?? (item['toolCallId'] as String?);
+      final String? toolName = (item['tool_name'] as String?) ??
+          (item['toolName'] as String?) ??
+          (item['name'] as String?);
+      final bool isError = item['is_error'] == true || item['isError'] == true;
+      out.add(
+        ProtocolMessage(
+          role: role,
+          content: content,
+          toolCallId: toolCallId,
+          toolName: toolName,
+          isError: isError,
+        ),
+      );
     }
     return out;
+  }
+
+  void _injectLearnerContext(
+    List<ProtocolMessage> conversation,
+    String learnerContext,
+  ) {
+    for (int i = 0; i < conversation.length; i++) {
+      final ProtocolMessage msg = conversation[i];
+      if (msg.role != 'system') {
+        break;
+      }
+      if (!msg.content.trimLeft().startsWith(kDcpCheckpointHeader)) {
+        final String merged = msg.content.trim().isEmpty
+            ? learnerContext
+            : '${msg.content.trimRight()}\n\n$learnerContext';
+        conversation[i] = ProtocolMessage.system(merged);
+        return;
+      }
+    }
+    conversation.insert(0, ProtocolMessage.system(learnerContext));
+  }
+
+  DcpMessage _toDcpMessage(ProtocolMessage msg, {String? turnId}) {
+    return DcpMessage(
+      role: msg.role,
+      content: msg.content,
+      toolCallId: msg.toolCallId,
+      toolName: msg.toolName,
+      toolCalls: msg.toolCalls
+          .map(
+            (ProtocolToolCall tc) => <String, dynamic>{
+              'id': tc.id,
+              'index': tc.index,
+              'type': 'function',
+              'function': <String, dynamic>{
+                'name': tc.name,
+                'arguments': tc.argumentsJson,
+              },
+            },
+          )
+          .toList(growable: false),
+      isError: msg.isError,
+      turnId: turnId,
+    );
+  }
+
+  ProtocolMessage _fromDcpMessage(DcpMessage msg) {
+    final List<ProtocolToolCall> calls = <ProtocolToolCall>[];
+    for (int i = 0; i < msg.toolCalls.length; i++) {
+      final Map<String, dynamic> raw = msg.toolCalls[i];
+      final Object? fn = raw['function'];
+      final String id = (raw['id'] as String?) ?? 'call_$i';
+      final int index = (raw['index'] as num?)?.toInt() ?? i;
+      String name = (raw['name'] as String?) ?? '';
+      String argsJson = '{}';
+      if (fn is Map) {
+        name = (fn['name'] as String?) ?? name;
+        final Object? rawArgs = fn['arguments'];
+        if (rawArgs is String) {
+          argsJson = rawArgs;
+        } else if (rawArgs != null) {
+          argsJson = jsonEncode(rawArgs);
+        }
+      } else if (raw.containsKey('arguments')) {
+        final Object? rawArgs = raw['arguments'];
+        if (rawArgs is String) {
+          argsJson = rawArgs;
+        } else if (rawArgs != null) {
+          argsJson = jsonEncode(rawArgs);
+        }
+      }
+      Map<String, dynamic> parsedArgs = const <String, dynamic>{};
+      String? parseError;
+      try {
+        final Object? decoded = jsonDecode(argsJson);
+        if (decoded is Map<String, dynamic>) {
+          parsedArgs = decoded;
+        }
+      } on Object catch (err) {
+        parseError = err.toString();
+      }
+      calls.add(
+        ProtocolToolCall(
+          id: id,
+          name: name,
+          index: index,
+          argumentsJson: argsJson,
+          arguments: parsedArgs,
+          parseError: parseError,
+        ),
+      );
+    }
+    return ProtocolMessage(
+      role: msg.role,
+      content: msg.content,
+      toolCalls: calls,
+      toolCallId: msg.toolCallId,
+      toolName: msg.toolName,
+      isError: msg.isError,
+    );
   }
 
   int? _intOf(Object? value) {
