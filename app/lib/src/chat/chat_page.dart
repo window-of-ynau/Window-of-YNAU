@@ -5,6 +5,7 @@
 
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -87,6 +88,8 @@ class ChatPage extends StatefulWidget {
     this.providerStore,
     this.statusLeading,
     this.statusTrailing,
+    this.externalPromptNotifier,
+    this.onExternalPromptConsumed,
   });
 
   final ChatService? service;
@@ -112,6 +115,10 @@ class ChatPage extends StatefulWidget {
   /// t25 F4/F6：手机档并入 ChatTopBar 的汉堡/设置按钮（由 HomeShell 注入）。
   final Widget? statusLeading;
   final Widget? statusTrailing;
+
+  /// Optional external prompt handoff from learning workbenches (Reading/Tutor).
+  final ValueListenable<String?>? externalPromptNotifier;
+  final VoidCallback? onExternalPromptConsumed;
 
   @override
   State<ChatPage> createState() => ChatPageState();
@@ -214,6 +221,8 @@ class ChatPageState extends State<ChatPage> {
     // 共享设置源变化（例如在设置页保存了 Key）→ 立即刷新本页状态
     widget.chatSettings?.addListener(_onSharedSettingsChanged);
     _providers.addListener(_onProviderStoreChanged);
+    widget.externalPromptNotifier?.addListener(_onExternalPromptChanged);
+    _consumeExternalPromptIfPresent(notify: false);
     unawaited(_refreshKeyStatus());
     // t123：供应商列表（与设置页同一份存储）；未加载过时触发一次加载
     if (widget.providerStore == null) {
@@ -224,10 +233,41 @@ class ChatPageState extends State<ChatPage> {
   }
 
   @override
+  void didUpdateWidget(covariant ChatPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.externalPromptNotifier != widget.externalPromptNotifier) {
+      oldWidget.externalPromptNotifier?.removeListener(_onExternalPromptChanged);
+      widget.externalPromptNotifier?.addListener(_onExternalPromptChanged);
+      _consumeExternalPromptIfPresent(notify: false);
+    }
+  }
+
+  void _onExternalPromptChanged() {
+    _consumeExternalPromptIfPresent(notify: true);
+  }
+
+  void _consumeExternalPromptIfPresent({required bool notify}) {
+    final String? prompt = widget.externalPromptNotifier?.value;
+    if (prompt == null || prompt.trim().isEmpty) {
+      return;
+    }
+    final String text = prompt.trim();
+    _input.value = TextEditingValue(
+      text: text,
+      selection: TextSelection.collapsed(offset: text.length),
+    );
+    widget.onExternalPromptConsumed?.call();
+    if (notify && mounted) {
+      setState(() {});
+    }
+  }
+
+  @override
   void dispose() {
     _cancelActiveStream();
     widget.chatSettings?.removeListener(_onSharedSettingsChanged);
     _providers.removeListener(_onProviderStoreChanged);
+    widget.externalPromptNotifier?.removeListener(_onExternalPromptChanged);
     if (widget.providerStore == null) {
       _providers.dispose();
     }

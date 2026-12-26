@@ -9,19 +9,36 @@ import 'dart:math' as math;
 //
 // 本文件只负责结构与导航；真正的对话、课表、日程在后续里程碑接入 Rust 核心（FFI）。
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import 'src/brand/brand_config.dart';
 import 'src/campus/campus_entries.dart';
 import 'src/campus/session_clear.dart';
 import 'src/campus/timetable_page.dart';
+import 'src/capabilities/capability_registry.dart';
+import 'src/capabilities/paper/academic_search_client.dart';
+import 'src/capabilities/paper/paper_repository.dart';
+import 'src/capabilities/paper/paper_workbench_page.dart';
+import 'src/capabilities/reading/reading_page.dart';
+import 'src/capabilities/reading/reading_service.dart';
+import 'src/capabilities/tutor/tutor_page.dart';
+import 'src/capabilities/tutor/tutor_service.dart';
 import 'src/core/app_paths.dart';
 import 'src/core/core_status.dart';
+import 'src/core/db/personal_database.dart';
+import 'src/core/kb/kb_engine.dart';
+import 'src/core/memory/learner_memory_engine.dart';
 import 'src/core/provider_store.dart';
+import 'src/core/secrets/secure_secret_backend.dart';
 import 'src/core/titlebar_service.dart';
 import 'src/chat/chat_settings_section.dart';
 import 'src/core/auth_service.dart';
 import 'src/core/secret_service.dart';
+import 'src/l10n/learning_strings.dart';
+import 'src/l10n/memory_kb_strings.dart';
+import 'src/memory/kb_pack_panel.dart';
+import 'src/memory/learner_profile_panel.dart';
 import 'src/theme/context_menu.dart';
 import 'src/theme/file_settings_store.dart';
 import 'src/chat/chat_page.dart';
@@ -122,6 +139,8 @@ class YunongApp extends StatefulWidget {
     this.themeController,
     this.titleBarBackend,
     this.brandConfig,
+    this.platformProfileOverride,
+    this.databaseOverride,
   });
 
   /// 测试可注入；生产为 null（用 MethodChannel，失败静默）
@@ -132,6 +151,12 @@ class YunongApp extends StatefulWidget {
 
   /// 运行时品牌配置（默认通过 [BrandRegistry.withDefaults] 解析）。
   final AppBrandConfig? brandConfig;
+
+  /// 测试或预览可覆写平台档位（桌面 / 移动）。
+  final AppPlatformProfile? platformProfileOverride;
+
+  /// 测试可注入内存/临时数据库（不归 YunongApp 销毁）。
+  final PersonalDatabase? databaseOverride;
 
 
   @override
@@ -229,7 +254,12 @@ class _YunongAppState extends State<YunongApp> {
               }
               return content;
             },
-            home: HomeShell(themeController: _controller),
+            home: HomeShell(
+              themeController: _controller,
+              brandConfig: _brand,
+              platformProfileOverride: widget.platformProfileOverride,
+              databaseOverride: widget.databaseOverride,
+            ),
           );
         },
       ),
@@ -256,17 +286,93 @@ NavMode navModeOf(double width) {
   return NavMode.desktopSidebar;
 }
 
+enum _NavTargetKind { chat, capability, campus }
+
+@immutable
+class _NavTarget {
+  const _NavTarget.chat()
+      : kind = _NavTargetKind.chat,
+        capabilityId = CapabilityId.chat,
+        campusEntry = null;
+
+  const _NavTarget.capability(CapabilityId id)
+      : kind = _NavTargetKind.capability,
+        capabilityId = id,
+        campusEntry = null;
+
+  const _NavTarget.campus(CampusEntry entry)
+      : kind = _NavTargetKind.campus,
+        capabilityId = null,
+        campusEntry = entry;
+
+  final _NavTargetKind kind;
+  final CapabilityId? capabilityId;
+  final CampusEntry? campusEntry;
+
+  @override
+  bool operator ==(Object other) =>
+      other is _NavTarget &&
+      other.kind == kind &&
+      other.capabilityId == capabilityId &&
+      other.campusEntry == campusEntry;
+
+  @override
+  int get hashCode => Object.hash(kind, capabilityId, campusEntry);
+}
+
+Key _capabilityNavKey(CapabilityId id) => switch (id) {
+      CapabilityId.reading => const Key('nav-cap-reading'),
+      CapabilityId.tutor => const Key('nav-cap-tutor'),
+      CapabilityId.paperWorkbench => const Key('nav-cap-paper'),
+      CapabilityId.memoryKb => const Key('nav-cap-memory'),
+      CapabilityId.chat => const Key('nav-cap-chat'),
+      CapabilityId.timetable => const Key('nav-cap-timetable'),
+      CapabilityId.campusPortal => const Key('nav-cap-campus'),
+    };
+
 /// 左侧导航 + 右侧主区（PRD §4 信息架构）。
 class HomeShell extends StatefulWidget {
-  const HomeShell({super.key, required this.themeController});
+  const HomeShell({
+    super.key,
+    required this.themeController,
+    this.brandConfig,
+    this.platformProfileOverride,
+    this.databaseOverride,
+  });
 
   final ThemeController themeController;
+
+  /// 运行时品牌配置（默认通过 [BrandRegistry.withDefaults] 解析）。
+  final AppBrandConfig? brandConfig;
+
+  /// 平台能力分档覆写（默认 `AppPlatformProfile.detect()`）。
+  final AppPlatformProfile? platformProfileOverride;
+
+  /// 测试可注入的统一数据库实例（外部持有，[HomeShell] 不负责关闭）。
+  final PersonalDatabase? databaseOverride;
 
   @override
   State<HomeShell> createState() => _HomeShellState();
 }
 
 class _HomeShellState extends State<HomeShell> {
+  final CapabilityRegistry _capabilityRegistry = CapabilityRegistry.defaults();
+  late final AppBrandConfig _brand =
+      widget.brandConfig ?? BrandRegistry.withDefaults().activeConfig;
+
+  final ValueNotifier<String?> _externalPromptNotifier =
+      ValueNotifier<String?>(null);
+
+  PersonalDatabase? _workbenchDb;
+  bool _ownsFallbackDb = false;
+  ReadingService? _readingService;
+  TutorService? _tutorService;
+  PaperRepository? _paperRepo;
+  AcademicSearchClient? _academicSearchClient;
+  LearnerMemoryEngine? _learnerMemoryEngine;
+  KbPackEngine? _kbPackEngine;
+  KbPackController? _kbPackController;
+
   @override
   void initState() {
     super.initState();
@@ -275,7 +381,7 @@ class _HomeShellState extends State<HomeShell> {
     unawaited(_loadSidebarState());
   }
 
-  int _selected = 0;
+  _NavTarget _selectedTarget = const _NavTarget.chat();
 
   /// t117：侧栏折叠状态。
   ///
@@ -297,26 +403,185 @@ class _HomeShellState extends State<HomeShell> {
   /// 打开手机抽屉用（不依赖 BuildContext 层级）。
   final GlobalKey<ScaffoldState> _scaffoldKey = GlobalKey<ScaffoldState>();
 
+  PersonalDatabase _ensureWorkbenchDb() {
+    final PersonalDatabase? existing = _workbenchDb;
+    if (existing != null) {
+      return existing;
+    }
+    if (widget.databaseOverride != null) {
+      _workbenchDb = widget.databaseOverride;
+      return _workbenchDb!;
+    }
+    try {
+      _workbenchDb = PersonalDatabasePool.open(AppPaths.databasePath);
+    } on Object {
+      _workbenchDb = PersonalDatabase.openInMemory();
+      _ownsFallbackDb = true;
+    }
+    return _workbenchDb!;
+  }
 
+  ReadingService _ensureReadingService() =>
+      _readingService ??= ReadingService(_ensureWorkbenchDb());
+
+  TutorService _ensureTutorService() =>
+      _tutorService ??= TutorService(_ensureWorkbenchDb());
+
+  PaperRepository _ensurePaperRepo() =>
+      _paperRepo ??= PaperRepository(_ensureWorkbenchDb());
+
+  AcademicSearchClient _ensureAcademicSearchClient() =>
+      _academicSearchClient ??= AcademicSearchClient();
+
+  LearnerMemoryEngine _ensureLearnerMemoryEngine() =>
+      _learnerMemoryEngine ??= LearnerMemoryEngine(_ensureWorkbenchDb());
+
+  KbPackController _ensureKbPackController() {
+    final KbPackController? existing = _kbPackController;
+    if (existing != null) {
+      return existing;
+    }
+    final PersonalDatabase db = _ensureWorkbenchDb();
+    final bool useInMemoryStorage =
+        widget.databaseOverride != null || _ownsFallbackDb;
+    final SecureStorageClient secureStorage = useInMemoryStorage
+        ? InMemorySecureStorageClient()
+        : FlutterSecureStorageClient();
+    final String kbDir =
+        <String>[AppPaths.dataDir, 'kb_packs'].join(Platform.pathSeparator);
+    final KbPackEngine engine = KbPackEngine(
+      personalDb: db,
+      secureStorage: secureStorage,
+      kbDir: kbDir,
+    );
+    _kbPackEngine = engine;
+    _kbPackController = KbPackController(engine: engine);
+    return _kbPackController!;
+  }
+
+  void _askAiFromWorkbench(String prompt) {
+    final String trimmed = prompt.trim();
+    if (trimmed.isEmpty) {
+      return;
+    }
+    setState(() => _selectedTarget = const _NavTarget.chat());
+    if (_externalPromptNotifier.value == trimmed) {
+      _externalPromptNotifier.value = null;
+    }
+    _externalPromptNotifier.value = trimmed;
+  }
+
+  void _clearExternalPrompt() {
+    if (_externalPromptNotifier.value != null) {
+      _externalPromptNotifier.value = null;
+    }
+  }
+
+  Widget _buildActiveNonChatPane({
+    required _NavTarget target,
+    required bool isDesktopSurface,
+    required Widget? phoneMenu,
+    required Widget? phoneSettings,
+  }) {
+    if (target.kind == _NavTargetKind.campus && target.campusEntry != null) {
+      return _CampusPane(
+        entry: target.campusEntry!,
+        statusLeading: phoneMenu,
+        statusTrailing: phoneSettings,
+      );
+    }
+    if (target.kind == _NavTargetKind.capability) {
+      switch (target.capabilityId) {
+        case CapabilityId.reading:
+          return ReadingPage(
+            service: _ensureReadingService(),
+            isDesktop: isDesktopSurface,
+            onAskAi: _askAiFromWorkbench,
+            statusLeading: phoneMenu,
+            statusTrailing: phoneSettings,
+          );
+        case CapabilityId.tutor:
+          return TutorPage(
+            service: _ensureTutorService(),
+            readingService: _ensureReadingService(),
+            isDesktop: isDesktopSurface,
+            onAskAi: _askAiFromWorkbench,
+            statusLeading: phoneMenu,
+            statusTrailing: phoneSettings,
+          );
+        case CapabilityId.paperWorkbench:
+          return PaperWorkbenchPage(
+            repository: _ensurePaperRepo(),
+            searchClient: _ensureAcademicSearchClient(),
+            statusLeading: phoneMenu,
+            statusTrailing: phoneSettings,
+          );
+        case CapabilityId.memoryKb:
+          return _MemoryKbHubPane(
+            learnerEngine: _ensureLearnerMemoryEngine(),
+            kbController: _ensureKbPackController(),
+            statusLeading: phoneMenu,
+            statusTrailing: phoneSettings,
+          );
+        case CapabilityId.chat:
+        case CapabilityId.timetable:
+        case CapabilityId.campusPortal:
+        case null:
+          break;
+      }
+    }
+    return const SizedBox.shrink();
+  }
 
   @override
   Widget build(BuildContext context) {
-    const entries = CampusEntry.values;
-    final CampusEntry? destination = _selected == 0 ? null : entries[_selected - 1];
+    final AppPlatformProfile effectiveProfile =
+        widget.platformProfileOverride ?? AppPlatformProfile.detect();
+    final List<CapabilityDescriptor> visibleCapabilities = _capabilityRegistry
+        .visibleForBrand(profile: effectiveProfile, brand: _brand);
+    final List<CapabilityDescriptor> workbenchCapabilities = visibleCapabilities
+        .where(
+          (CapabilityDescriptor d) =>
+              d.id == CapabilityId.reading ||
+              d.id == CapabilityId.tutor ||
+              d.id == CapabilityId.paperWorkbench ||
+              d.id == CapabilityId.memoryKb,
+        )
+        .toList(growable: false);
+    final List<CampusEntry> entries = _brand.enableCampusAdapter
+        ? CampusEntry.values
+        : const <CampusEntry>[CampusEntry.timetable];
+
+    _NavTarget activeTarget = _selectedTarget;
+    if (activeTarget.kind == _NavTargetKind.capability) {
+      final bool stillVisible = workbenchCapabilities.any(
+        (CapabilityDescriptor d) => d.id == activeTarget.capabilityId,
+      );
+      if (!stillVisible) {
+        activeTarget = const _NavTarget.chat();
+      }
+    } else if (activeTarget.kind == _NavTargetKind.campus &&
+        (activeTarget.campusEntry == null ||
+            !entries.contains(activeTarget.campusEntry))) {
+      activeTarget = const _NavTarget.chat();
+    }
+
     final double width = MediaQuery.sizeOf(context).width;
     final YunongTokens tokens = context.tokens;
     // #90：三档布局。手机不再有"折叠的 rail"，而是没有 rail + 覆盖抽屉。
     final NavMode mode = navModeOf(width);
     final bool phone = mode == NavMode.phoneDrawer;
     final bool tablet = mode == NavMode.tabletRail;
-    final bool collapsed = mode == NavMode.desktopSidebar && (_collapsedOverride ?? false);
+    final bool collapsed =
+        mode == NavMode.desktopSidebar && (_collapsedOverride ?? false);
+    final bool isDesktopSurface = effectiveProfile.isDesktop && !phone;
 
     // t25 F4/F6：手机档的操作放进各 pane 既有状态行，HomeShell 不再另起一条顶栏。
     final Widget? phoneMenu = phone ? _PhoneMenuButton(onTap: _openDrawer) : null;
     final Widget? phoneSettings = phone ? _PhoneSettingsButton(onTap: _openSettings) : null;
 
     final Widget panes = IndexedStack(
-      index: destination == null ? 0 : 1,
+      index: activeTarget.kind == _NavTargetKind.chat ? 0 : 1,
       children: <Widget>[
         _ChatPane(
           chatSettings: _chatSettings,
@@ -325,14 +590,17 @@ class _HomeShellState extends State<HomeShell> {
           auth: _auth,
           statusLeading: phoneMenu,
           statusTrailing: phoneSettings,
+          externalPromptNotifier: _externalPromptNotifier,
+          onExternalPromptConsumed: _clearExternalPrompt,
         ),
-        if (destination == null)
+        if (activeTarget.kind == _NavTargetKind.chat)
           const SizedBox.shrink()
         else
-          _CampusPane(
-            entry: destination,
-            statusLeading: phoneMenu,
-            statusTrailing: phoneSettings,
+          _buildActiveNonChatPane(
+            target: activeTarget,
+            isDesktopSurface: isDesktopSurface,
+            phoneMenu: phoneMenu,
+            phoneSettings: phoneSettings,
           ),
       ],
     );
@@ -366,7 +634,8 @@ class _HomeShellState extends State<HomeShell> {
             collapsed: collapsed,
             narrow: tablet,
             width: sideWidth,
-            selected: _selected,
+            selected: activeTarget,
+            workbenchCapabilities: workbenchCapabilities,
             entries: entries,
             onSelect: _select,
             onToggle: _toggleSidebar,
@@ -426,7 +695,9 @@ class _HomeShellState extends State<HomeShell> {
       // 手机档才挂抽屉；平板/桌面为 null。
       drawer: phone
           ? _CoverDrawer(
-              selected: _selected,
+              appName: _brand.appName,
+              selected: activeTarget,
+              workbenchCapabilities: workbenchCapabilities,
               entries: entries,
               onSelect: _select,
               onOpenSettings: _openSettings,
@@ -497,6 +768,13 @@ class _HomeShellState extends State<HomeShell> {
 
   @override
   void dispose() {
+    _academicSearchClient?.close();
+    _kbPackController?.dispose();
+    _kbPackEngine?.dispose();
+    if (_ownsFallbackDb) {
+      _workbenchDb?.close();
+    }
+    _externalPromptNotifier.dispose();
     _chatSettings.dispose();
     _providers.dispose();
     super.dispose();
@@ -516,8 +794,8 @@ class _HomeShellState extends State<HomeShell> {
     );
   }
 
-  void _select(int index) {
-    setState(() => _selected = index);
+  void _select(_NavTarget target) {
+    setState(() => _selectedTarget = target);
     Navigator.of(context).maybePop();
   }
 }
@@ -531,6 +809,8 @@ class _ChatPane extends StatelessWidget {
     this.auth,
     this.statusLeading,
     this.statusTrailing,
+    this.externalPromptNotifier,
+    this.onExternalPromptConsumed,
   });
 
   final ChatSettingsController chatSettings;
@@ -539,6 +819,8 @@ class _ChatPane extends StatelessWidget {
   final AuthService? auth;
   final Widget? statusLeading;
   final Widget? statusTrailing;
+  final ValueListenable<String?>? externalPromptNotifier;
+  final VoidCallback? onExternalPromptConsumed;
 
   @override
   Widget build(BuildContext context) => ChatPage(
@@ -549,7 +831,149 @@ class _ChatPane extends StatelessWidget {
         authService: auth,
         statusLeading: statusLeading,
         statusTrailing: statusTrailing,
+        externalPromptNotifier: externalPromptNotifier,
+        onExternalPromptConsumed: onExternalPromptConsumed,
       );
+}
+
+/// 记忆与加密知识包聚合工作台（L1/L2/L3 学习画像 + 本地商业知识包）。
+class _MemoryKbHubPane extends StatefulWidget {
+  const _MemoryKbHubPane({
+    required this.learnerEngine,
+    required this.kbController,
+    this.statusLeading,
+    this.statusTrailing,
+  });
+
+  final LearnerMemoryEngine learnerEngine;
+  final KbPackController kbController;
+  final Widget? statusLeading;
+  final Widget? statusTrailing;
+
+  @override
+  State<_MemoryKbHubPane> createState() => _MemoryKbHubPaneState();
+}
+
+class _MemoryKbHubPaneState extends State<_MemoryKbHubPane> {
+  int _tabIndex = 0;
+
+  @override
+  Widget build(BuildContext context) {
+    final YunongTokens tokens = context.tokens;
+    return Column(
+      key: const Key('memory-kb-hub'),
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        SizedBox(
+          height: _HomeShellState.kStatusRowHeight,
+          child: Material(
+            color: tokens.surface,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+              child: Row(
+                children: <Widget>[
+                  if (widget.statusLeading != null) ...<Widget>[
+                    widget.statusLeading!,
+                    const SizedBox(width: 4),
+                  ],
+                  Expanded(
+                    child: Text(
+                      CapabilityS.memoryKbTitle,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: Theme.of(context)
+                          .textTheme
+                          .titleSmall
+                          ?.copyWith(color: tokens.ink),
+                    ),
+                  ),
+                  if (widget.statusTrailing != null) widget.statusTrailing!,
+                ],
+              ),
+            ),
+          ),
+        ),
+        Container(height: 1, color: tokens.hairline),
+        Material(
+          color: tokens.surface,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                children: <Widget>[
+                  _HubTabChip(
+                    buttonKey: const Key('memory-hub-tab-learner'),
+                    label: LearnerMemoryS.sectionProfileTitle,
+                    selected: _tabIndex == 0,
+                    onTap: () => setState(() => _tabIndex = 0),
+                  ),
+                  const SizedBox(width: 8),
+                  _HubTabChip(
+                    buttonKey: const Key('memory-hub-tab-kb'),
+                    label: KbPackS.sectionPacksTitle,
+                    selected: _tabIndex == 1,
+                    onTap: () => setState(() => _tabIndex = 1),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+        Container(height: 1, color: tokens.hairline),
+        Expanded(
+          child: _tabIndex == 0
+              ? LearnerProfilePanel(engine: widget.learnerEngine)
+              : KbPackPanel(controller: widget.kbController),
+        ),
+      ],
+    );
+  }
+}
+
+class _HubTabChip extends StatelessWidget {
+  const _HubTabChip({
+    required this.buttonKey,
+    required this.label,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final Key buttonKey;
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final YunongTokens tokens = context.tokens;
+    return Material(
+      color: selected ? tokens.accentWash : Colors.transparent,
+      borderRadius: BorderRadius.circular(tokens.radiusS),
+      child: InkWell(
+        key: buttonKey,
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(tokens.radiusS),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(tokens.radiusS),
+            border: Border.all(
+              color: selected ? tokens.accent : tokens.hairline,
+            ),
+          ),
+          child: Text(
+            label,
+            style: TextStyle(
+              fontSize: 13,
+              fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
+              color: selected ? tokens.ink : tokens.inkSoft,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
 }
 
 /// 校务入口（后续替换为真实 WebView；Cookie 只留在本机，ADR-11）。
@@ -702,6 +1126,7 @@ class _Sidebar extends StatelessWidget {
     required this.narrow,
     required this.width,
     required this.selected,
+    required this.workbenchCapabilities,
     required this.entries,
     required this.onSelect,
     required this.onToggle,
@@ -715,9 +1140,10 @@ class _Sidebar extends StatelessWidget {
 
   /// 目标宽度（224 / 200 / 64）。
   final double width;
-  final int selected;
+  final _NavTarget selected;
+  final List<CapabilityDescriptor> workbenchCapabilities;
   final List<CampusEntry> entries;
-  final ValueChanged<int> onSelect;
+  final ValueChanged<_NavTarget> onSelect;
   final VoidCallback onToggle;
   final VoidCallback onOpenSettings;
 
@@ -755,18 +1181,34 @@ class _Sidebar extends StatelessWidget {
                   collapsed: narrow || collapsed,
                   icon: Icons.chat_bubble_outline,
                   label: '对话',
-                  selected: selected == 0,
-                  onTap: () => onSelect(0),
+                  selected: selected.kind == _NavTargetKind.chat,
+                  onTap: () => onSelect(const _NavTarget.chat()),
                 ),
-                if (!narrow && !collapsed) _DrawerSectionLabel(text: '校园 · ${entries.length}'),
-                for (var i = 0; i < entries.length; i++)
-                  _SidebarItem(
-                    collapsed: narrow || collapsed,
-                    icon: entries[i].icon,
-                    label: entries[i].label,
-                    selected: selected == i + 1,
-                    onTap: () => onSelect(i + 1),
-                  ),
+                if (workbenchCapabilities.isNotEmpty) ...<Widget>[
+                  if (!narrow && !collapsed)
+                    const _DrawerSectionLabel(text: CapabilityS.categoryLearning),
+                  for (final CapabilityDescriptor cap in workbenchCapabilities)
+                    _SidebarItem(
+                      buttonKey: _capabilityNavKey(cap.id),
+                      collapsed: narrow || collapsed,
+                      icon: cap.icon,
+                      label: cap.title,
+                      selected: selected == _NavTarget.capability(cap.id),
+                      onTap: () => onSelect(_NavTarget.capability(cap.id)),
+                    ),
+                ],
+                if (entries.isNotEmpty) ...<Widget>[
+                  if (!narrow && !collapsed)
+                    _DrawerSectionLabel(text: '校园 · ${entries.length}'),
+                  for (final CampusEntry entry in entries)
+                    _SidebarItem(
+                      collapsed: narrow || collapsed,
+                      icon: entry.icon,
+                      label: entry.label,
+                      selected: selected == _NavTarget.campus(entry),
+                      onTap: () => onSelect(_NavTarget.campus(entry)),
+                    ),
+                ],
               ],
             ),
           ),
@@ -956,15 +1398,19 @@ class _PhoneSettingsButton extends StatelessWidget {
 /// 结构照 `design/android-adaptive-nav.md` §2：品牌行 44 + 分组标签 + 导航项 + 底部设置。
 class _CoverDrawer extends StatelessWidget {
   const _CoverDrawer({
+    required this.appName,
     required this.selected,
+    required this.workbenchCapabilities,
     required this.entries,
     required this.onSelect,
     required this.onOpenSettings,
   });
 
-  final int selected;
+  final String appName;
+  final _NavTarget selected;
+  final List<CapabilityDescriptor> workbenchCapabilities;
   final List<CampusEntry> entries;
-  final ValueChanged<int> onSelect;
+  final ValueChanged<_NavTarget> onSelect;
   final VoidCallback onOpenSettings;
 
   @override
@@ -999,7 +1445,7 @@ class _CoverDrawer extends StatelessWidget {
                       children: <Widget>[
                         Expanded(
                           child: Text(
-                            '云农之窗',
+                            appName,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: Theme.of(ctx).textTheme.titleSmall?.copyWith(
@@ -1030,26 +1476,54 @@ class _CoverDrawer extends StatelessWidget {
                         rowKey: const Key('drawer-item-chat'),
                         icon: Icons.chat_bubble_outline,
                         label: '对话',
-                        selected: selected == 0,
+                        selected: selected.kind == _NavTargetKind.chat,
                         onTap: () {
-                          onSelect(0);
+                          onSelect(const _NavTarget.chat());
                           close();
                         },
                       ),
-                      _drawerSectionLabel(ctx, tokens, '校园 · ${entries.length}'),
-                      for (int i = 0; i < entries.length; i++)
-                        _drawerRow(
-                          context,
+                      if (workbenchCapabilities.isNotEmpty) ...<Widget>[
+                        _drawerSectionLabel(
+                          ctx,
                           tokens,
-                          rowKey: Key('drawer-item-${entries[i].name}'),
-                          icon: entries[i].icon,
-                          label: entries[i].label,
-                          selected: selected == i + 1,
-                          onTap: () {
-                            onSelect(i + 1);
-                            close();
-                          },
+                          CapabilityS.categoryLearning,
                         ),
+                        for (final CapabilityDescriptor cap
+                            in workbenchCapabilities)
+                          _drawerRow(
+                            context,
+                            tokens,
+                            rowKey: _capabilityNavKey(cap.id),
+                            icon: cap.icon,
+                            label: cap.title,
+                            selected:
+                                selected == _NavTarget.capability(cap.id),
+                            onTap: () {
+                              onSelect(_NavTarget.capability(cap.id));
+                              close();
+                            },
+                          ),
+                      ],
+                      if (entries.isNotEmpty) ...<Widget>[
+                        _drawerSectionLabel(
+                          ctx,
+                          tokens,
+                          '校园 · ${entries.length}',
+                        ),
+                        for (final CampusEntry entry in entries)
+                          _drawerRow(
+                            context,
+                            tokens,
+                            rowKey: Key('drawer-item-${entry.name}'),
+                            icon: entry.icon,
+                            label: entry.label,
+                            selected: selected == _NavTarget.campus(entry),
+                            onTap: () {
+                              onSelect(_NavTarget.campus(entry));
+                              close();
+                            },
+                          ),
+                      ],
                     ],
                   ),
                 ),
