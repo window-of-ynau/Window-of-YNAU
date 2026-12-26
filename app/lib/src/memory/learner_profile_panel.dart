@@ -18,6 +18,7 @@ import '../core/db/personal_database.dart';
 import '../core/memory/learner_memory_engine.dart';
 import '../l10n/memory_kb_strings.dart';
 import '../theme/yunong_tokens.dart';
+import '../ui/workbench_chrome.dart';
 
 /// Stateful panel exposing L3 learner profile, L2 typed items, and L1 events.
 class LearnerProfilePanel extends StatefulWidget {
@@ -148,21 +149,31 @@ class _LearnerProfilePanelState extends State<LearnerProfilePanel> {
   @override
   Widget build(BuildContext context) {
     final YunongTokens tokens = context.tokens;
-    return ListView(
-      padding: const EdgeInsets.all(16),
-      children: <Widget>[
-        _buildProfileSection(tokens),
-        const SizedBox(height: 16),
-        _buildL2Section(tokens),
-        const SizedBox(height: 16),
-        _buildL1Section(tokens),
-      ],
+    return SingleChildScrollView(
+      child: CenteredContentColumn(
+        maxWidth: 880,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
+            _buildProfileSection(tokens),
+            const SizedBox(height: 16),
+            _buildL2Section(tokens),
+            const SizedBox(height: 16),
+            _buildL1Section(tokens),
+            const SizedBox(height: 12),
+          ],
+        ),
+      ),
     );
   }
 
   Widget _buildProfileSection(YunongTokens tokens) {
     final List<MapEntry<String, String>> consolidatedEntries =
         <MapEntry<String, String>>[
+      MapEntry<String, String>(
+        LearnerMemoryS.consolidatedMasterySummary,
+        _profile['mastery_summary'] ?? '',
+      ),
       MapEntry<String, String>(
         LearnerMemoryS.consolidatedWeakTopics,
         _profile[LearnerProfileKeys.weakTopics] ?? '',
@@ -181,60 +192,78 @@ class _LearnerProfilePanelState extends State<LearnerProfilePanel> {
       ),
     ].where((MapEntry<String, String> e) => e.value.trim().isNotEmpty).toList();
 
-    return _PanelCard(
+    final Widget majorField = _buildProfileField(
       tokens: tokens,
+      fieldKey: const Key('profile_field_major'),
+      controller: _majorCtrl,
+      label: LearnerMemoryS.fieldMajor,
+      hint: LearnerMemoryS.fieldMajorHint,
+    );
+    final Widget coursesField = _buildProfileField(
+      tokens: tokens,
+      fieldKey: const Key('profile_field_focus_courses'),
+      controller: _focusCoursesCtrl,
+      label: LearnerMemoryS.fieldFocusCourses,
+      hint: LearnerMemoryS.fieldFocusCoursesHint,
+    );
+    final Widget styleField = _buildProfileField(
+      tokens: tokens,
+      fieldKey: const Key('profile_field_study_style'),
+      controller: _studyStyleCtrl,
+      label: LearnerMemoryS.fieldStudyStyle,
+      hint: LearnerMemoryS.fieldStudyStyleHint,
+    );
+    final Widget citationField = _buildProfileField(
+      tokens: tokens,
+      fieldKey: const Key('profile_field_citation_preference'),
+      controller: _citationCtrl,
+      label: LearnerMemoryS.fieldCitationPreference,
+      hint: LearnerMemoryS.fieldCitationPreferenceHint,
+    );
+
+    return SurfaceSection(
+      title: LearnerMemoryS.sectionProfileTitle,
+      subtitle: LearnerMemoryS.sectionProfileSubtitle,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
-          Text(
-            LearnerMemoryS.sectionProfileTitle,
-            style: TextStyle(
-              fontSize: tokens.titleSize - 2,
-              fontWeight: tokens.titleWeight,
-              color: tokens.ink,
-            ),
+          LayoutBuilder(
+            builder: (BuildContext ctx, BoxConstraints constraints) {
+              if (constraints.maxWidth >= 560) {
+                return Column(
+                  children: <Widget>[
+                    Row(
+                      children: <Widget>[
+                        Expanded(child: majorField),
+                        const SizedBox(width: 12),
+                        Expanded(child: coursesField),
+                      ],
+                    ),
+                    const SizedBox(height: 12),
+                    Row(
+                      children: <Widget>[
+                        Expanded(child: styleField),
+                        const SizedBox(width: 12),
+                        Expanded(child: citationField),
+                      ],
+                    ),
+                  ],
+                );
+              }
+              return Column(
+                children: <Widget>[
+                  majorField,
+                  const SizedBox(height: 10),
+                  coursesField,
+                  const SizedBox(height: 10),
+                  styleField,
+                  const SizedBox(height: 10),
+                  citationField,
+                ],
+              );
+            },
           ),
-          const SizedBox(height: 4),
-          Text(
-            LearnerMemoryS.sectionProfileSubtitle,
-            style: TextStyle(
-              fontSize: tokens.metaSize + 1,
-              color: tokens.inkSoft,
-            ),
-          ),
-          const SizedBox(height: 14),
-          _buildProfileField(
-            tokens: tokens,
-            fieldKey: const Key('profile_field_major'),
-            controller: _majorCtrl,
-            label: LearnerMemoryS.fieldMajor,
-            hint: LearnerMemoryS.fieldMajorHint,
-          ),
-          const SizedBox(height: 10),
-          _buildProfileField(
-            tokens: tokens,
-            fieldKey: const Key('profile_field_focus_courses'),
-            controller: _focusCoursesCtrl,
-            label: LearnerMemoryS.fieldFocusCourses,
-            hint: LearnerMemoryS.fieldFocusCoursesHint,
-          ),
-          const SizedBox(height: 10),
-          _buildProfileField(
-            tokens: tokens,
-            fieldKey: const Key('profile_field_study_style'),
-            controller: _studyStyleCtrl,
-            label: LearnerMemoryS.fieldStudyStyle,
-            hint: LearnerMemoryS.fieldStudyStyleHint,
-          ),
-          const SizedBox(height: 10),
-          _buildProfileField(
-            tokens: tokens,
-            fieldKey: const Key('profile_field_citation_preference'),
-            controller: _citationCtrl,
-            label: LearnerMemoryS.fieldCitationPreference,
-            hint: LearnerMemoryS.fieldCitationPreferenceHint,
-          ),
-          const SizedBox(height: 14),
+          const SizedBox(height: 16),
           Wrap(
             spacing: 10,
             runSpacing: 8,
@@ -267,10 +296,10 @@ class _LearnerProfilePanelState extends State<LearnerProfilePanel> {
             ],
           ),
           if (_statusMessage != null) ...<Widget>[
-            const SizedBox(height: 10),
+            const SizedBox(height: 12),
             Container(
               width: double.infinity,
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
               decoration: BoxDecoration(
                 color: tokens.accentWash,
                 borderRadius: BorderRadius.circular(tokens.radiusS),
@@ -289,9 +318,9 @@ class _LearnerProfilePanelState extends State<LearnerProfilePanel> {
             ),
           ],
           if (consolidatedEntries.isNotEmpty) ...<Widget>[
-            const SizedBox(height: 14),
+            const SizedBox(height: 16),
             Divider(height: 1, color: tokens.hairline),
-            const SizedBox(height: 12),
+            const SizedBox(height: 14),
             Text(
               LearnerMemoryS.consolidatedSummaryTitle,
               style: TextStyle(
@@ -300,20 +329,20 @@ class _LearnerProfilePanelState extends State<LearnerProfilePanel> {
                 color: tokens.inkSoft,
               ),
             ),
-            const SizedBox(height: 8),
+            const SizedBox(height: 10),
             for (final MapEntry<String, String> entry
                 in consolidatedEntries) ...<Widget>[
               Padding(
-                padding: const EdgeInsets.only(bottom: 6),
+                padding: const EdgeInsets.only(bottom: 8),
                 child: Row(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: <Widget>[
                     SizedBox(
-                      width: 88,
+                      width: 96,
                       child: Text(
                         entry.key,
                         style: TextStyle(
-                          fontSize: tokens.metaSize + 1,
+                          fontSize: tokens.metaSize + 0.5,
                           color: tokens.inkSoft,
                         ),
                       ),
@@ -322,8 +351,9 @@ class _LearnerProfilePanelState extends State<LearnerProfilePanel> {
                       child: Text(
                         entry.value,
                         style: TextStyle(
-                          fontSize: tokens.bodySize - 1,
+                          fontSize: tokens.bodySize - 0.5,
                           color: tokens.bodyText,
+                          height: 1.45,
                         ),
                       ),
                     ),
@@ -358,7 +388,7 @@ class _LearnerProfilePanelState extends State<LearnerProfilePanel> {
         fillColor: tokens.canvas,
         contentPadding: const EdgeInsets.symmetric(
           horizontal: 12,
-          vertical: 10,
+          vertical: 11,
         ),
         enabledBorder: OutlineInputBorder(
           borderRadius: BorderRadius.circular(tokens.radiusS),
@@ -373,79 +403,61 @@ class _LearnerProfilePanelState extends State<LearnerProfilePanel> {
   }
 
   Widget _buildL2Section(YunongTokens tokens) {
-    return _PanelCard(
-      tokens: tokens,
+    return SurfaceSection(
+      title: LearnerMemoryS.sectionL2Title,
+      subtitle: LearnerMemoryS.sectionL2Subtitle,
+      trailing: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          StatusPill(
+            label: LearnerMemoryS.itemsCountLabel(_items.length),
+            tone: StatusTone.neutral,
+            showDot: false,
+          ),
+          const SizedBox(width: 8),
+          FilledButton.icon(
+            key: const Key('l2_add_button'),
+            style: FilledButton.styleFrom(
+              backgroundColor: tokens.ctaBg,
+              foregroundColor: tokens.ctaFg,
+              visualDensity: VisualDensity.compact,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(tokens.radiusS),
+              ),
+            ),
+            onPressed: _openAddItemDialog,
+            icon: const Icon(Icons.add, size: 16),
+            label: const Text(LearnerMemoryS.addItem),
+          ),
+        ],
+      ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
-          Row(
-            children: <Widget>[
-              Expanded(
-                child: Row(
-                  children: <Widget>[
-                    Text(
-                      LearnerMemoryS.sectionL2Title,
-                      style: TextStyle(
-                        fontSize: tokens.titleSize - 2,
-                        fontWeight: tokens.titleWeight,
-                        color: tokens.ink,
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    Text(
-                      LearnerMemoryS.itemsCountLabel(_items.length),
-                      style: TextStyle(
-                        fontSize: tokens.metaSize,
-                        color: tokens.inkSoft,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              FilledButton.icon(
-                key: const Key('l2_add_button'),
-                style: FilledButton.styleFrom(
-                  backgroundColor: tokens.ctaBg,
-                  foregroundColor: tokens.ctaFg,
-                  visualDensity: VisualDensity.compact,
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(tokens.radiusS),
-                  ),
-                ),
-                onPressed: _openAddItemDialog,
-                icon: const Icon(Icons.add, size: 16),
-                label: const Text(LearnerMemoryS.addItem),
-              ),
-            ],
-          ),
-          const SizedBox(height: 10),
           Wrap(
             spacing: 6,
             runSpacing: 6,
             children: <Widget>[
-              _buildFilterChip(tokens, null, LearnerMemoryS.kindAll),
+              _buildFilterPill(tokens, null, LearnerMemoryS.kindAll),
               for (final String kind in LearnerMemoryKinds.all)
-                _buildFilterChip(tokens, kind, LearnerMemoryS.kindLabel(kind)),
+                _buildFilterPill(tokens, kind, LearnerMemoryS.kindLabel(kind)),
             ],
           ),
-          const SizedBox(height: 12),
+          const SizedBox(height: 14),
           if (_items.isEmpty)
-            Padding(
-              padding: const EdgeInsets.symmetric(vertical: 12),
-              child: Text(
-                LearnerMemoryS.emptyL2,
-                style: TextStyle(
-                  color: tokens.inkSoft,
-                  fontSize: tokens.bodySize,
-                ),
-              ),
+            const EmptyStateView(
+              icon: Icons.psychology_alt_outlined,
+              title: LearnerMemoryS.emptyL2Title,
+              subtitle: LearnerMemoryS.emptyL2,
             )
           else
             Column(
               children: <Widget>[
                 for (int i = 0; i < _items.length; i++) ...<Widget>[
-                  if (i > 0) const SizedBox(height: 8),
-                  _buildL2ItemCard(tokens, _items[i]),
+                  if (i > 0) Divider(height: 22, color: tokens.hairline),
+                  RepaintBoundary(
+                    child: _buildL2ItemRow(tokens, _items[i]),
+                  ),
                 ],
               ],
             ),
@@ -454,72 +466,77 @@ class _LearnerProfilePanelState extends State<LearnerProfilePanel> {
     );
   }
 
-  Widget _buildFilterChip(YunongTokens tokens, String? kind, String label) {
+  Widget _buildFilterPill(YunongTokens tokens, String? kind, String label) {
     final bool selected = _selectedKind == kind;
-    return ChoiceChip(
-      key: Key(kind == null ? 'l2_filter_all' : 'l2_filter_$kind'),
-      label: Text(
-        label,
-        style: TextStyle(
-          fontSize: tokens.metaSize + 1,
-          color: selected ? tokens.onAccent : tokens.ink,
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        key: Key(kind == null ? 'l2_filter_all' : 'l2_filter_$kind'),
+        borderRadius: BorderRadius.circular(999),
+        onTap: () {
+          _selectedKind = kind;
+          _loadAll(syncControllers: false);
+        },
+        child: AnimatedContainer(
+          duration: tokens.fast,
+          curve: tokens.ease,
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+          decoration: BoxDecoration(
+            color: selected ? tokens.accentWash : tokens.surfaceAlt,
+            borderRadius: BorderRadius.circular(999),
+            border: Border.all(
+              color: selected
+                  ? tokens.accent.withValues(alpha: 0.45)
+                  : Colors.transparent,
+              width: tokens.borderWidth,
+            ),
+          ),
+          child: Text(
+            label,
+            style: TextStyle(
+              fontSize: tokens.metaSize + 1,
+              fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+              color: selected ? tokens.accent : tokens.inkSoft,
+            ),
+          ),
         ),
       ),
-      selected: selected,
-      selectedColor: tokens.accent,
-      backgroundColor: tokens.surfaceAlt,
-      side: BorderSide(
-        color: selected ? tokens.accent : tokens.hairline,
-        width: tokens.borderWidth,
-      ),
-      visualDensity: VisualDensity.compact,
-      onSelected: (_) {
-        _selectedKind = kind;
-        _loadAll(syncControllers: false);
-      },
     );
   }
 
-  Widget _buildL2ItemCard(YunongTokens tokens, MemoryItemRecord item) {
-    final String titleText =
-        item.title.trim().isNotEmpty ? item.title.trim() : LearnerMemoryS.untitled;
+  StatusTone _kindTone(String kind) {
+    switch (kind) {
+      case LearnerMemoryKinds.weakness:
+      case LearnerMemoryKinds.mistake:
+        return StatusTone.warning;
+      case LearnerMemoryKinds.mastery:
+      case LearnerMemoryKinds.goal:
+        return StatusTone.accent;
+      default:
+        return StatusTone.neutral;
+    }
+  }
+
+  Widget _buildL2ItemRow(YunongTokens tokens, MemoryItemRecord item) {
+    final String titleText = item.title.trim().isNotEmpty
+        ? item.title.trim()
+        : LearnerMemoryS.untitled;
     final double conf = item.confidence.clamp(0.0, 1.0);
 
-    return Container(
+    return Padding(
       key: Key('l2_item_${item.id}'),
-      width: double.infinity,
-      padding: const EdgeInsets.all(12),
-      decoration: BoxDecoration(
-        color: tokens.canvas,
-        borderRadius: BorderRadius.circular(tokens.radiusS),
-        border: Border.all(color: tokens.hairline, width: tokens.borderWidth),
-      ),
+      padding: const EdgeInsets.symmetric(vertical: 2),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
           Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
+            crossAxisAlignment: CrossAxisAlignment.center,
             children: <Widget>[
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                decoration: BoxDecoration(
-                  color: tokens.surfaceAlt,
-                  borderRadius: BorderRadius.circular(tokens.radiusS),
-                  border: Border.all(
-                    color: tokens.hairline,
-                    width: tokens.borderWidth,
-                  ),
-                ),
-                child: Text(
-                  LearnerMemoryS.kindLabel(item.kind),
-                  style: TextStyle(
-                    fontSize: tokens.metaSize,
-                    fontWeight: FontWeight.w600,
-                    color: tokens.ink,
-                  ),
-                ),
+              StatusPill(
+                label: LearnerMemoryS.kindLabel(item.kind),
+                tone: _kindTone(item.kind),
               ),
-              const SizedBox(width: 8),
+              const SizedBox(width: 10),
               Expanded(
                 child: Text(
                   titleText,
@@ -543,16 +560,16 @@ class _LearnerProfilePanelState extends State<LearnerProfilePanel> {
               ),
             ],
           ),
-          const SizedBox(height: 4),
+          const SizedBox(height: 6),
           Text(
             item.content,
             style: TextStyle(
-              fontSize: tokens.bodySize - 1,
+              fontSize: tokens.bodySize - 0.5,
               color: tokens.bodyText,
-              height: 1.45,
+              height: 1.5,
             ),
           ),
-          const SizedBox(height: 8),
+          const SizedBox(height: 10),
           Row(
             children: <Widget>[
               Text(
@@ -563,20 +580,21 @@ class _LearnerProfilePanelState extends State<LearnerProfilePanel> {
                 ),
               ),
               const SizedBox(width: 8),
-              Expanded(
+              SizedBox(
+                width: 120,
                 child: ClipRRect(
                   borderRadius: BorderRadius.circular(4),
                   child: LinearProgressIndicator(
                     value: conf,
-                    minHeight: 5,
+                    minHeight: 4,
                     backgroundColor: tokens.surfaceAlt,
                     valueColor: AlwaysStoppedAnimation<Color>(tokens.accent),
                   ),
                 ),
               ),
               if (item.tags.trim().isNotEmpty) ...<Widget>[
-                const SizedBox(width: 10),
-                Flexible(
+                const SizedBox(width: 12),
+                Expanded(
                   child: Text(
                     item.tags,
                     maxLines: 1,
@@ -596,8 +614,8 @@ class _LearnerProfilePanelState extends State<LearnerProfilePanel> {
   }
 
   Widget _buildL1Section(YunongTokens tokens) {
-    return _PanelCard(
-      tokens: tokens,
+    return SurfaceSection(
+      padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 14),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
@@ -610,27 +628,37 @@ class _LearnerProfilePanelState extends State<LearnerProfilePanel> {
               child: Row(
                 children: <Widget>[
                   Expanded(
-                    child: Text(
-                      LearnerMemoryS.sectionL1Title,
-                      style: TextStyle(
-                        fontSize: tokens.titleSize - 2,
-                        fontWeight: tokens.titleWeight,
-                        color: tokens.ink,
-                      ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: <Widget>[
+                        Text(
+                          LearnerMemoryS.sectionL1Title,
+                          style: TextStyle(
+                            fontSize: tokens.bodySize,
+                            fontWeight: FontWeight.w600,
+                            color: tokens.ink,
+                          ),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          LearnerMemoryS.sectionL1Subtitle,
+                          style: TextStyle(
+                            fontSize: tokens.metaSize + 0.5,
+                            color: tokens.inkSoft,
+                          ),
+                        ),
+                      ],
                     ),
                   ),
-                  Text(
-                    LearnerMemoryS.eventsCountLabel(_events.length),
-                    style: TextStyle(
-                      fontSize: tokens.metaSize,
-                      color: tokens.inkSoft,
-                    ),
+                  const SizedBox(width: 8),
+                  StatusPill(
+                    label: LearnerMemoryS.eventsCountLabel(_events.length),
+                    tone: StatusTone.neutral,
+                    showDot: false,
                   ),
                   const SizedBox(width: 6),
                   Icon(
-                    _eventsExpanded
-                        ? Icons.expand_less
-                        : Icons.expand_more,
+                    _eventsExpanded ? Icons.expand_less : Icons.expand_more,
                     color: tokens.inkSoft,
                   ),
                 ],
@@ -638,23 +666,22 @@ class _LearnerProfilePanelState extends State<LearnerProfilePanel> {
             ),
           ),
           if (_eventsExpanded) ...<Widget>[
-            const SizedBox(height: 10),
+            const SizedBox(height: 12),
             Divider(height: 1, color: tokens.hairline),
-            const SizedBox(height: 10),
+            const SizedBox(height: 12),
             if (_events.isEmpty)
-              Text(
-                LearnerMemoryS.emptyL1,
-                style: TextStyle(
-                  color: tokens.inkSoft,
-                  fontSize: tokens.bodySize,
-                ),
+              const EmptyStateView(
+                icon: Icons.history_rounded,
+                title: LearnerMemoryS.emptyL1,
               )
             else
               Column(
                 children: <Widget>[
                   for (int i = 0; i < _events.length; i++) ...<Widget>[
-                    if (i > 0) Divider(height: 14, color: tokens.hairline),
-                    _buildEventRow(tokens, _events[i]),
+                    if (i > 0) Divider(height: 16, color: tokens.hairline),
+                    RepaintBoundary(
+                      child: _buildEventRow(tokens, _events[i]),
+                    ),
                   ],
                 ],
               ),
@@ -669,22 +696,12 @@ class _LearnerProfilePanelState extends State<LearnerProfilePanel> {
     return Row(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: <Widget>[
-        Container(
-          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-          decoration: BoxDecoration(
-            color: tokens.surfaceAlt,
-            borderRadius: BorderRadius.circular(tokens.radiusS),
-          ),
-          child: Text(
-            event.kind,
-            style: TextStyle(
-              fontSize: tokens.metaSize,
-              color: tokens.ink,
-              fontWeight: FontWeight.w500,
-            ),
-          ),
+        StatusPill(
+          label: event.kind,
+          tone: StatusTone.neutral,
+          showDot: false,
         ),
-        const SizedBox(width: 8),
+        const SizedBox(width: 10),
         Expanded(
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -696,6 +713,7 @@ class _LearnerProfilePanelState extends State<LearnerProfilePanel> {
                 style: TextStyle(
                   fontSize: tokens.metaSize + 1,
                   color: tokens.bodyText,
+                  height: 1.4,
                 ),
               ),
               const SizedBox(height: 2),
@@ -710,29 +728,6 @@ class _LearnerProfilePanelState extends State<LearnerProfilePanel> {
           ),
         ),
       ],
-    );
-  }
-}
-
-class _PanelCard extends StatelessWidget {
-  const _PanelCard({
-    required this.tokens,
-    required this.child,
-  });
-
-  final YunongTokens tokens;
-  final Widget child;
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: tokens.surface,
-        borderRadius: BorderRadius.circular(tokens.radiusM),
-        border: Border.all(color: tokens.hairline, width: tokens.borderWidth),
-      ),
-      child: child,
     );
   }
 }

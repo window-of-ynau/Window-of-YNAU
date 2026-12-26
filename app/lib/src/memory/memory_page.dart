@@ -13,6 +13,8 @@ import '../core/memory/learner_memory_engine.dart';
 import '../core/memory_service.dart';
 import '../core/secrets/secure_secret_backend.dart';
 import '../l10n/memory_kb_strings.dart';
+import '../theme/yunong_tokens.dart';
+import '../ui/workbench_chrome.dart';
 import 'kb_pack_panel.dart';
 import 'learner_profile_panel.dart';
 
@@ -41,10 +43,9 @@ class MemoryPage extends StatefulWidget {
   State<MemoryPage> createState() => _MemoryPageState();
 }
 
-class _MemoryPageState extends State<MemoryPage>
-    with SingleTickerProviderStateMixin {
+class _MemoryPageState extends State<MemoryPage> {
   late final MemoryService _service = widget.service ?? MemoryService();
-  late final TabController _tabController;
+  late int _activeTab;
 
   List<MemoryEntry> _entries = const <MemoryEntry>[];
   bool _loading = true;
@@ -63,13 +64,7 @@ class _MemoryPageState extends State<MemoryPage>
   @override
   void initState() {
     super.initState();
-    final int safeInitialTab = widget.initialTab.clamp(0, 2);
-    _tabController = TabController(
-      length: 3,
-      initialIndex: safeInitialTab,
-      vsync: this,
-    );
-    _tabController.addListener(_onTabChanged);
+    _activeTab = widget.initialTab.clamp(0, 2);
     _reload();
   }
 
@@ -94,19 +89,11 @@ class _MemoryPageState extends State<MemoryPage>
 
   @override
   void dispose() {
-    _tabController.removeListener(_onTabChanged);
-    _tabController.dispose();
     if (_ownsKbController) {
       _resolvedKbController?.dispose();
       _ownedKbEngine?.dispose();
     }
     super.dispose();
-  }
-
-  void _onTabChanged() {
-    if (mounted) {
-      setState(() {});
-    }
   }
 
   LearnerMemoryEngine? _ensureLearnerEngine() {
@@ -230,104 +217,182 @@ class _MemoryPageState extends State<MemoryPage>
     }
   }
 
-  Widget _buildMemoryListTab(ThemeData theme) {
-    return Column(
-      children: <Widget>[
-        Padding(
-          padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
-          child: Row(
-            children: <Widget>[
-              DropdownButton<MemoryKind?>(
-                value: _kindFilter,
-                hint: const Text('全部种类'),
-                items: <DropdownMenuItem<MemoryKind?>>[
-                  const DropdownMenuItem<MemoryKind?>(value: null, child: Text('全部种类')),
-                  for (final kind in MemoryKind.values)
-                    DropdownMenuItem<MemoryKind?>(value: kind, child: Text(kind.label)),
-                ],
-                onChanged: (MemoryKind? value) {
-                  setState(() => _kindFilter = value);
-                  _reload();
-                },
-              ),
-              const SizedBox(width: 12),
-              const Text('隐藏已到期'),
-              Switch(
-                value: _hideExpired,
-                onChanged: (bool value) {
-                  setState(() => _hideExpired = value);
-                  _reload();
-                },
-              ),
-            ],
-          ),
-        ),
-        if (_error != null)
-          Padding(
-            padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
-            child: Text(_error!, style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.error)),
-          ),
-        Expanded(
-          child: _loading
-              ? const Center(child: CircularProgressIndicator())
-              : _entries.isEmpty
-                  ? _EmptyState(onAdd: () => _edit())
-                  : ListView.separated(
-                      padding: const EdgeInsets.all(12),
-                      itemCount: _entries.length,
-                      separatorBuilder: (BuildContext context, int index) => const Divider(height: 1),
-                      itemBuilder: (BuildContext context, int index) {
-                        final entry = _entries[index];
-                        return ListTile(
-                          title: Row(
-                            children: <Widget>[
-                              Chip(
-                                label: Text(entry.kind.label),
-                                visualDensity: VisualDensity.compact,
-                              ),
-                              if (entry.expired) ...<Widget>[
-                                const SizedBox(width: 6),
-                                Chip(
-                                  label: Text('已到期', style: theme.textTheme.labelSmall),
-                                  visualDensity: VisualDensity.compact,
-                                  backgroundColor: theme.colorScheme.surfaceContainerHighest,
-                                ),
-                              ],
-                              const SizedBox(width: 8),
-                              Expanded(
-                                child: Text(entry.displayTitle, overflow: TextOverflow.ellipsis),
-                              ),
-                            ],
-                          ),
-                          subtitle: Text(entry.preview, maxLines: 2, overflow: TextOverflow.ellipsis),
-                          trailing: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: <Widget>[
-                              IconButton(
-                                tooltip: '编辑',
-                                onPressed: () => _edit(entry: entry),
-                                icon: const Icon(Icons.edit_outlined, size: 20),
-                              ),
-                              IconButton(
-                                tooltip: '删除',
-                                onPressed: () => _delete(entry),
-                                icon: const Icon(Icons.delete_outline, size: 20),
-                              ),
-                            ],
-                          ),
-                          onTap: () => _edit(entry: entry),
-                        );
+  Widget _buildMemoryListTab(ThemeData theme, YunongTokens tokens) {
+    return CenteredContentColumn(
+      maxWidth: 880,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          SurfaceSection(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+            child: Wrap(
+              spacing: 16,
+              runSpacing: 8,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: <Widget>[
+                DropdownButtonHideUnderline(
+                  child: DropdownButton<MemoryKind?>(
+                    value: _kindFilter,
+                    isDense: true,
+                    dropdownColor: tokens.surface,
+                    hint: const Text('全部种类'),
+                    items: <DropdownMenuItem<MemoryKind?>>[
+                      const DropdownMenuItem<MemoryKind?>(
+                        value: null,
+                        child: Text('全部种类'),
+                      ),
+                      for (final kind in MemoryKind.values)
+                        DropdownMenuItem<MemoryKind?>(
+                          value: kind,
+                          child: Text(kind.label),
+                        ),
+                    ],
+                    onChanged: (MemoryKind? value) {
+                      setState(() => _kindFilter = value);
+                      _reload();
+                    },
+                  ),
+                ),
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    Text(
+                      '隐藏已到期',
+                      style: TextStyle(
+                        color: tokens.inkSoft,
+                        fontSize: tokens.bodySize - 1,
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    Switch(
+                      value: _hideExpired,
+                      onChanged: (bool value) {
+                        setState(() => _hideExpired = value);
+                        _reload();
                       },
                     ),
-        ),
-      ],
+                  ],
+                ),
+              ],
+            ),
+          ),
+          if (_error != null)
+            Padding(
+              padding: const EdgeInsets.only(top: 10),
+              child: Text(
+                _error!,
+                style: theme.textTheme.bodySmall
+                    ?.copyWith(color: theme.colorScheme.error),
+              ),
+            ),
+          const SizedBox(height: 12),
+          Expanded(
+            child: _loading
+                ? const Center(child: CircularProgressIndicator(strokeWidth: 2))
+                : _entries.isEmpty
+                    ? _EmptyState(onAdd: () => _edit())
+                    : Material(
+                        color: tokens.surface,
+                        clipBehavior: Clip.antiAlias,
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(tokens.radiusM),
+                          side: BorderSide(
+                            color: tokens.hairline,
+                            width: tokens.borderWidth,
+                          ),
+                        ),
+                        child: ListView.separated(
+                          padding: const EdgeInsets.symmetric(vertical: 4),
+                          itemCount: _entries.length,
+                          separatorBuilder: (BuildContext context, int index) =>
+                              Divider(height: 1, color: tokens.hairline),
+                          itemBuilder: (BuildContext context, int index) {
+                            final entry = _entries[index];
+                            return RepaintBoundary(
+                              child: ListTile(
+                                contentPadding: const EdgeInsets.symmetric(
+                                  horizontal: 16,
+                                  vertical: 6,
+                                ),
+                                title: Row(
+                                  children: <Widget>[
+                                    StatusPill(
+                                      label: entry.kind.label,
+                                      tone: StatusTone.neutral,
+                                      showDot: false,
+                                    ),
+                                    if (entry.expired) ...<Widget>[
+                                      const SizedBox(width: 6),
+                                      const StatusPill(
+                                        label: '已到期',
+                                        tone: StatusTone.warning,
+                                        showDot: false,
+                                      ),
+                                    ],
+                                    const SizedBox(width: 10),
+                                    Expanded(
+                                      child: Text(
+                                        entry.displayTitle,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          color: tokens.ink,
+                                          fontWeight: FontWeight.w500,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                                subtitle: Padding(
+                                  padding: const EdgeInsets.only(top: 4),
+                                  child: Text(
+                                    entry.preview,
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(color: tokens.inkSoft),
+                                  ),
+                                ),
+                                trailing: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: <Widget>[
+                                    IconButton(
+                                      tooltip: '编辑',
+                                      onPressed: () => _edit(entry: entry),
+                                      icon: Icon(
+                                        Icons.edit_outlined,
+                                        size: 19,
+                                        color: tokens.inkSoft,
+                                      ),
+                                    ),
+                                    IconButton(
+                                      tooltip: '删除',
+                                      onPressed: () => _delete(entry),
+                                      icon: Icon(
+                                        Icons.delete_outline,
+                                        size: 19,
+                                        color: tokens.inkSoft,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                                onTap: () => _edit(entry: entry),
+                              ),
+                            );
+                          },
+                        ),
+                      ),
+          ),
+        ],
+      ),
     );
   }
 
   Widget _buildLearnerProfileTab() {
     final LearnerMemoryEngine? engine = _ensureLearnerEngine();
     if (engine == null) {
-      return const Center(child: Text(MemoryHubS.unavailableLearnerProfile));
+      return const EmptyStateView(
+        icon: Icons.person_off_outlined,
+        title: MemoryHubS.unavailableLearnerProfile,
+      );
     }
     return LearnerProfilePanel(engine: engine);
   }
@@ -335,7 +400,10 @@ class _MemoryPageState extends State<MemoryPage>
   Widget _buildKbPacksTab() {
     final KbPackController? controller = _ensureKbController();
     if (controller == null) {
-      return const Center(child: Text(MemoryHubS.unavailableKbPacks));
+      return const EmptyStateView(
+        icon: Icons.inventory_2_outlined,
+        title: MemoryHubS.unavailableKbPacks,
+      );
     }
     return KbPackPanel(controller: controller);
   }
@@ -343,42 +411,76 @@ class _MemoryPageState extends State<MemoryPage>
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final int activeTab = _tabController.index;
+    final YunongTokens tokens = context.tokens;
+    final Widget? leading = widget.statusLeading ??
+        (!widget.embedded && ModalRoute.of(context)?.canPop == true
+            ? BackButton(color: tokens.ink)
+            : null);
+
     return Scaffold(
-      appBar: AppBar(
-        automaticallyImplyLeading: !widget.embedded,
-        leading: widget.statusLeading,
-        title: const Text('记忆'),
-        actions: <Widget>[
-          if (activeTab == 0)
-            IconButton(
-              tooltip: '新增记忆',
-              onPressed: () => _edit(),
-              icon: const Icon(Icons.add),
-            ),
-          if (widget.statusTrailing != null) widget.statusTrailing!,
-        ],
-        bottom: TabBar(
-          controller: _tabController,
-          tabs: const <Tab>[
-            Tab(key: Key('memory_tab_items'), text: MemoryHubS.tabMemory),
-            Tab(key: Key('memory_tab_profile'), text: MemoryHubS.tabLearnerProfile),
-            Tab(key: Key('memory_tab_kb'), text: MemoryHubS.tabKbPacks),
-          ],
-        ),
-      ),
-      floatingActionButton: activeTab == 0
+      backgroundColor: tokens.canvas,
+      floatingActionButton: _activeTab == 0
           ? FloatingActionButton.extended(
               onPressed: () => _edit(),
               icon: const Icon(Icons.add),
               label: const Text('新增'),
             )
           : null,
-      body: switch (activeTab) {
-        1 => _buildLearnerProfileTab(),
-        2 => _buildKbPacksTab(),
-        _ => _buildMemoryListTab(theme),
-      },
+      body: SafeArea(
+        bottom: false,
+        child: Column(
+          children: <Widget>[
+            WorkbenchHeader(
+              title: '记忆',
+              leading: leading,
+              center: WorkbenchSegmentedTabs<int>(
+                selected: _activeTab,
+                onSelected: (int next) {
+                  if (_activeTab != next) {
+                    setState(() => _activeTab = next);
+                  }
+                },
+                items: const <SegmentedTabItem<int>>[
+                  SegmentedTabItem<int>(
+                    value: 0,
+                    label: MemoryHubS.tabMemory,
+                    icon: Icons.notes_outlined,
+                    itemKey: Key('memory_tab_items'),
+                  ),
+                  SegmentedTabItem<int>(
+                    value: 1,
+                    label: MemoryHubS.tabLearnerProfile,
+                    icon: Icons.person_outline,
+                    itemKey: Key('memory_tab_profile'),
+                  ),
+                  SegmentedTabItem<int>(
+                    value: 2,
+                    label: MemoryHubS.tabKbPacks,
+                    icon: Icons.inventory_2_outlined,
+                    itemKey: Key('memory_tab_kb'),
+                  ),
+                ],
+              ),
+              actions: <Widget>[
+                if (_activeTab == 0)
+                  IconButton(
+                    tooltip: '新增记忆',
+                    onPressed: () => _edit(),
+                    icon: Icon(Icons.add, color: tokens.inkSoft),
+                  ),
+              ],
+              trailing: widget.statusTrailing,
+            ),
+            Expanded(
+              child: switch (_activeTab) {
+                1 => _buildLearnerProfileTab(),
+                2 => _buildKbPacksTab(),
+                _ => _buildMemoryListTab(theme, tokens),
+              },
+            ),
+          ],
+        ),
+      ),
     );
   }
 }
@@ -391,23 +493,14 @@ class _EmptyState extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    return Center(
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: <Widget>[
-          const Icon(Icons.memory, size: 56),
-          const SizedBox(height: 12),
-          Text('还没有记忆', style: theme.textTheme.titleMedium),
-          const SizedBox(height: 6),
-          const Text('记下的内容只存在这台设备上，不会上传', textAlign: TextAlign.center),
-          const SizedBox(height: 16),
-          FilledButton.icon(
-            onPressed: onAdd,
-            icon: const Icon(Icons.add),
-            label: const Text('新增一条'),
-          ),
-        ],
+    return EmptyStateView(
+      icon: Icons.memory,
+      title: '还没有记忆',
+      subtitle: '记下的内容只存在这台设备上，不会上传',
+      action: FilledButton.icon(
+        onPressed: onAdd,
+        icon: const Icon(Icons.add, size: 18),
+        label: const Text('新增一条'),
       ),
     );
   }

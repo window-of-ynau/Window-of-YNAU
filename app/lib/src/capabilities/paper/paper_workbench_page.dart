@@ -8,6 +8,7 @@ import 'package:flutter/services.dart';
 
 import '../../l10n/paper_strings.dart';
 import '../../theme/yunong_tokens.dart';
+import '../../ui/workbench_chrome.dart';
 import 'academic_search_client.dart';
 import 'citation_engine.dart';
 import 'docx_exporter.dart';
@@ -43,7 +44,7 @@ class PaperWorkbenchPage extends StatefulWidget {
   /// Optional base directory used when [pickExportPath] is omitted.
   final Directory? defaultExportDir;
 
-  static const double kTopBarHeight = 44;
+  static const double kTopBarHeight = 52;
 
   @override
   State<PaperWorkbenchPage> createState() => _PaperWorkbenchPageState();
@@ -579,6 +580,21 @@ class _PaperWorkbenchPageState extends State<PaperWorkbenchPage> {
   // Build
   // ---------------------------------------------------------------------------
 
+  void _selectTab(_WorkbenchTab tab) {
+    if (_activeTab == tab) {
+      return;
+    }
+    ScaffoldMessenger.maybeOf(context)?.hideCurrentSnackBar();
+    setState(() {
+      _activeTab = tab;
+    });
+    if (tab == _WorkbenchTab.library) {
+      _reloadLibrary();
+    } else if (tab == _WorkbenchTab.writing) {
+      _reloadProjects();
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final YunongTokens tokens = context.tokens;
@@ -587,8 +603,36 @@ class _PaperWorkbenchPageState extends State<PaperWorkbenchPage> {
       color: tokens.canvas,
       child: Column(
         children: <Widget>[
-          _buildTopBar(tokens),
-          Divider(height: tokens.borderWidth, color: tokens.hairline),
+          WorkbenchHeader(
+            title: PaperS.workbenchTitle,
+            leading: widget.statusLeading,
+            trailing: widget.statusTrailing,
+            height: PaperWorkbenchPage.kTopBarHeight,
+            center: WorkbenchSegmentedTabs<_WorkbenchTab>(
+              selected: _activeTab,
+              onSelected: _selectTab,
+              items: const <SegmentedTabItem<_WorkbenchTab>>[
+                SegmentedTabItem<_WorkbenchTab>(
+                  value: _WorkbenchTab.search,
+                  label: PaperS.tabSearch,
+                  icon: Icons.search,
+                  itemKey: Key('paper-tab-search'),
+                ),
+                SegmentedTabItem<_WorkbenchTab>(
+                  value: _WorkbenchTab.library,
+                  label: PaperS.tabLibrary,
+                  icon: Icons.library_books_outlined,
+                  itemKey: Key('paper-tab-library'),
+                ),
+                SegmentedTabItem<_WorkbenchTab>(
+                  value: _WorkbenchTab.writing,
+                  label: PaperS.tabWriting,
+                  icon: Icons.edit_note,
+                  itemKey: Key('paper-tab-writing'),
+                ),
+              ],
+            ),
+          ),
           Expanded(
             child: switch (_activeTab) {
               _WorkbenchTab.search => _buildSearchTab(tokens),
@@ -597,140 +641,6 @@ class _PaperWorkbenchPageState extends State<PaperWorkbenchPage> {
             },
           ),
         ],
-      ),
-    );
-  }
-
-  Widget _buildTopBar(YunongTokens tokens) {
-    return SizedBox(
-      height: PaperWorkbenchPage.kTopBarHeight,
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 12),
-        child: Row(
-          children: <Widget>[
-            if (widget.statusLeading != null) ...<Widget>[
-              widget.statusLeading!,
-              const SizedBox(width: 6),
-            ],
-            Text(
-              PaperS.workbenchTitle,
-              style: TextStyle(
-                color: tokens.ink,
-                fontSize: tokens.bodySize + 1,
-                fontWeight: tokens.titleWeight,
-                fontFamily: tokens.displayFontFamily,
-              ),
-            ),
-            const SizedBox(width: 16),
-            Expanded(
-              child: Align(
-                alignment: Alignment.centerLeft,
-                child: SingleChildScrollView(
-                  scrollDirection: Axis.horizontal,
-                  child: _buildTabSwitcher(tokens),
-                ),
-              ),
-            ),
-            if (widget.statusTrailing != null) ...<Widget>[
-              const SizedBox(width: 6),
-              widget.statusTrailing!,
-            ],
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildTabSwitcher(YunongTokens tokens) {
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        color: tokens.surface,
-        borderRadius: BorderRadius.circular(tokens.radiusS),
-        border: Border.all(color: tokens.hairline, width: tokens.borderWidth),
-      ),
-      child: Padding(
-        padding: const EdgeInsets.all(2),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: <Widget>[
-            _tabPill(
-              tokens: tokens,
-              key: const Key('paper-tab-search'),
-              tab: _WorkbenchTab.search,
-              label: PaperS.tabSearch,
-              icon: Icons.search,
-            ),
-            _tabPill(
-              tokens: tokens,
-              key: const Key('paper-tab-library'),
-              tab: _WorkbenchTab.library,
-              label: PaperS.tabLibrary,
-              icon: Icons.library_books_outlined,
-            ),
-            _tabPill(
-              tokens: tokens,
-              key: const Key('paper-tab-writing'),
-              tab: _WorkbenchTab.writing,
-              label: PaperS.tabWriting,
-              icon: Icons.edit_note,
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _tabPill({
-    required YunongTokens tokens,
-    required Key key,
-    required _WorkbenchTab tab,
-    required String label,
-    required IconData icon,
-  }) {
-    final bool selected = _activeTab == tab;
-    return InkWell(
-      key: key,
-      borderRadius: BorderRadius.circular(tokens.radiusS),
-      onTap: () {
-        if (_activeTab == tab) {
-          return;
-        }
-        setState(() {
-          _activeTab = tab;
-        });
-        if (tab == _WorkbenchTab.library) {
-          _reloadLibrary();
-        } else if (tab == _WorkbenchTab.writing) {
-          _reloadProjects();
-        }
-      },
-      child: AnimatedContainer(
-        duration: tokens.fast,
-        curve: tokens.ease,
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-        decoration: BoxDecoration(
-          color: selected ? tokens.ctaBg : Colors.transparent,
-          borderRadius: BorderRadius.circular(tokens.radiusS),
-        ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: <Widget>[
-            Icon(
-              icon,
-              size: 15,
-              color: selected ? tokens.ctaFg : tokens.inkSoft,
-            ),
-            const SizedBox(width: 5),
-            Text(
-              label,
-              style: TextStyle(
-                color: selected ? tokens.ctaFg : tokens.inkSoft,
-                fontSize: tokens.metaSize + 1,
-                fontWeight: selected ? tokens.strongWeight : FontWeight.w500,
-              ),
-            ),
-          ],
-        ),
       ),
     );
   }
@@ -745,8 +655,9 @@ class _PaperWorkbenchPageState extends State<PaperWorkbenchPage> {
     final Map<AcademicSource, String> sourceErrors =
         result?.sourceErrors ?? const <AcademicSource, String>{};
 
-    return Padding(
-      padding: const EdgeInsets.all(16),
+    return CenteredContentColumn(
+      maxWidth: 920,
+      padding: const EdgeInsets.fromLTRB(24, 24, 24, 16),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
@@ -763,9 +674,14 @@ class _PaperWorkbenchPageState extends State<PaperWorkbenchPage> {
                   decoration: _inputDecoration(
                     tokens,
                     hintText: PaperS.searchHint,
+                    radius: tokens.radiusM,
+                    contentPadding: const EdgeInsets.symmetric(
+                      horizontal: 14,
+                      vertical: 13,
+                    ),
                     prefixIcon: Icon(
                       Icons.search,
-                      size: 18,
+                      size: 19,
                       color: tokens.inkSoft,
                     ),
                   ),
@@ -779,11 +695,11 @@ class _PaperWorkbenchPageState extends State<PaperWorkbenchPage> {
                   backgroundColor: tokens.ctaBg,
                   foregroundColor: tokens.ctaFg,
                   padding: const EdgeInsets.symmetric(
-                    horizontal: 18,
-                    vertical: 14,
+                    horizontal: 20,
+                    vertical: 15,
                   ),
                   shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(tokens.radiusS),
+                    borderRadius: BorderRadius.circular(tokens.radiusM),
                   ),
                 ),
                 onPressed: _searching ? null : _runSearch,
@@ -791,30 +707,47 @@ class _PaperWorkbenchPageState extends State<PaperWorkbenchPage> {
               ),
             ],
           ),
-          const SizedBox(height: 10),
-          Wrap(
-            spacing: 8,
-            runSpacing: 6,
-            crossAxisAlignment: WrapCrossAlignment.center,
+          const SizedBox(height: 12),
+          Row(
             children: <Widget>[
-              _sourceChip(tokens, AcademicSource.openAlex, PaperS.sourceOpenAlex),
-              _sourceChip(tokens, AcademicSource.crossref, PaperS.sourceCrossref),
-              _sourceChip(tokens, AcademicSource.arxiv, PaperS.sourceArxiv),
-              if (_hasSearched && !_searching && result != null)
-                Padding(
-                  padding: const EdgeInsets.only(left: 6),
-                  child: Text(
-                    PaperS.searchHitCount(hits.length),
-                    style: TextStyle(
-                      color: tokens.inkSoft,
-                      fontSize: tokens.metaSize + 1,
+              Expanded(
+                child: Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: <Widget>[
+                    _sourceChip(
+                      tokens,
+                      AcademicSource.openAlex,
+                      PaperS.sourceOpenAlex,
                     ),
+                    _sourceChip(
+                      tokens,
+                      AcademicSource.crossref,
+                      PaperS.sourceCrossref,
+                    ),
+                    _sourceChip(
+                      tokens,
+                      AcademicSource.arxiv,
+                      PaperS.sourceArxiv,
+                    ),
+                  ],
+                ),
+              ),
+              if (_hasSearched && !_searching && result != null) ...<Widget>[
+                const SizedBox(width: 12),
+                Text(
+                  PaperS.searchHitCount(hits.length),
+                  style: TextStyle(
+                    color: tokens.inkSoft,
+                    fontSize: tokens.metaSize + 1,
                   ),
                 ),
+              ],
             ],
           ),
           if (sourceErrors.isNotEmpty) ...<Widget>[
-            const SizedBox(height: 10),
+            const SizedBox(height: 12),
             _buildWarnBanner(
               tokens,
               PaperS.sourcePartialError(
@@ -824,7 +757,7 @@ class _PaperWorkbenchPageState extends State<PaperWorkbenchPage> {
               ),
             ),
           ],
-          const SizedBox(height: 12),
+          const SizedBox(height: 16),
           Expanded(
             child: _searching
                 ? Center(
@@ -835,7 +768,7 @@ class _PaperWorkbenchPageState extends State<PaperWorkbenchPage> {
                           strokeWidth: 2,
                           color: tokens.accent,
                         ),
-                        const SizedBox(height: 10),
+                        const SizedBox(height: 12),
                         Text(
                           PaperS.searching,
                           style: TextStyle(
@@ -847,31 +780,26 @@ class _PaperWorkbenchPageState extends State<PaperWorkbenchPage> {
                     ),
                   )
                 : !_hasSearched
-                    ? Center(
-                        child: Text(
-                          PaperS.searchEmptyPrompt,
-                          style: TextStyle(
-                            color: tokens.inkSoft,
-                            fontSize: tokens.bodySize,
-                          ),
-                        ),
+                    ? const EmptyStateView(
+                        icon: Icons.manage_search_rounded,
+                        title: PaperS.searchEmptyTitle,
+                        subtitle: PaperS.searchEmptyPrompt,
                       )
                     : hits.isEmpty
-                        ? Center(
-                            child: Text(
-                              PaperS.searchNoResults,
-                              style: TextStyle(
-                                color: tokens.inkSoft,
-                                fontSize: tokens.bodySize,
-                              ),
-                            ),
+                        ? const EmptyStateView(
+                            icon: Icons.search_off_rounded,
+                            title: PaperS.searchNoResultsTitle,
+                            subtitle: PaperS.searchNoResults,
                           )
                         : ListView.separated(
+                            padding: const EdgeInsets.only(bottom: 16),
                             itemCount: hits.length,
                             separatorBuilder: (_, __) =>
-                                const SizedBox(height: 10),
+                                const SizedBox(height: 12),
                             itemBuilder: (BuildContext ctx, int index) {
-                              return _buildSearchHitCard(tokens, hits[index]);
+                              return RepaintBoundary(
+                                child: _buildSearchHitCard(tokens, hits[index]),
+                              );
                             },
                           ),
           ),
@@ -886,42 +814,57 @@ class _PaperWorkbenchPageState extends State<PaperWorkbenchPage> {
     String label,
   ) {
     final bool selected = _enabledSources.contains(source);
-    return FilterChip(
+    return InkWell(
       key: Key('paper-source-${source.wireValue}'),
-      label: Text(
-        label,
-        style: TextStyle(
-          color: selected ? tokens.ink : tokens.inkSoft,
-          fontSize: tokens.metaSize + 1,
-        ),
-      ),
-      selected: selected,
-      selectedColor: tokens.accentWash,
-      backgroundColor: tokens.surface,
-      checkmarkColor: tokens.accent,
-      side: BorderSide(
-        color: selected ? tokens.accent : tokens.hairline,
-        width: tokens.borderWidth,
-      ),
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(tokens.radiusS),
-      ),
-      onSelected: (bool next) {
+      borderRadius: BorderRadius.circular(999),
+      onTap: () {
         setState(() {
-          if (next) {
+          if (!selected) {
             _enabledSources.add(source);
           } else if (_enabledSources.length > 1) {
             _enabledSources.remove(source);
           }
         });
       },
+      child: AnimatedContainer(
+        duration: tokens.fast,
+        curve: tokens.ease,
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+        decoration: BoxDecoration(
+          color: selected ? tokens.accentWash : tokens.surface,
+          borderRadius: BorderRadius.circular(999),
+          border: Border.all(
+            color: selected ? tokens.accent.withValues(alpha: 0.4) : tokens.hairline,
+            width: tokens.borderWidth,
+          ),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            if (selected) ...<Widget>[
+              Icon(Icons.check, size: 13, color: tokens.accent),
+              const SizedBox(width: 5),
+            ],
+            Text(
+              label,
+              style: TextStyle(
+                color: selected ? tokens.accent : tokens.inkSoft,
+                fontSize: tokens.metaSize + 1,
+                fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+              ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 
   Widget _buildSearchHitCard(YunongTokens tokens, PaperRecord hit) {
     final bool saved = _isPaperSaved(hit);
+    final String authorsText =
+        hit.authors.isNotEmpty ? hit.authors.join(', ') : PaperS.authorsUnknown;
     final List<String> metaParts = <String>[
-      hit.sourceLabel,
+      authorsText,
       if (hit.year != null) '${hit.year}',
       if (hit.venue.isNotEmpty) hit.venue,
       if (hit.normalizedDoi.isNotEmpty) 'DOI: ${hit.normalizedDoi}',
@@ -933,10 +876,9 @@ class _PaperWorkbenchPageState extends State<PaperWorkbenchPage> {
         color: tokens.surface,
         borderRadius: BorderRadius.circular(tokens.radiusM),
         border: Border.all(color: tokens.hairline, width: tokens.borderWidth),
-        boxShadow: tokens.shadowPanel,
       ),
       child: Padding(
-        padding: const EdgeInsets.all(14),
+        padding: const EdgeInsets.all(18),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: <Widget>[
@@ -948,75 +890,87 @@ class _PaperWorkbenchPageState extends State<PaperWorkbenchPage> {
                     hit.title,
                     style: TextStyle(
                       color: tokens.ink,
-                      fontSize: tokens.bodySize + 1,
+                      fontSize: tokens.bodySize + 1.5,
                       fontWeight: tokens.titleWeight,
-                      height: 1.35,
+                      height: 1.38,
                     ),
                   ),
                 ),
                 const SizedBox(width: 12),
-                saved
-                    ? _statusPill(
-                        tokens: tokens,
-                        label: PaperS.savedInLibrary,
-                        icon: Icons.check_circle_outline,
-                        bg: tokens.accentWash,
-                        fg: tokens.ink,
-                        border: tokens.controlBorder,
-                      )
-                    : OutlinedButton.icon(
-                        key: Key('paper-save-${hit.id}'),
-                        style: OutlinedButton.styleFrom(
-                          foregroundColor: tokens.ink,
-                          side: BorderSide(
-                            color: tokens.controlBorder,
-                            width: tokens.borderWidth,
-                          ),
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(tokens.radiusS),
-                          ),
-                        ),
-                        onPressed: () => _saveSearchHit(hit),
-                        icon: const Icon(Icons.bookmark_add_outlined, size: 16),
-                        label: const Text(PaperS.saveToLibrary),
-                      ),
+                StatusPill(
+                  label: hit.sourceLabel,
+                  tone: StatusTone.neutral,
+                  showDot: false,
+                ),
               ],
             ),
             const SizedBox(height: 6),
-            Text(
-              hit.authors.isNotEmpty
-                  ? hit.authors.join(', ')
-                  : PaperS.authorsUnknown,
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                color: tokens.inkSoft,
-                fontSize: tokens.metaSize + 1,
-              ),
-            ),
-            const SizedBox(height: 4),
             Text(
               metaParts.join(' · '),
               maxLines: 2,
               overflow: TextOverflow.ellipsis,
               style: TextStyle(
-                color: tokens.inkFaint,
-                fontSize: tokens.metaSize,
+                color: tokens.inkSoft,
+                fontSize: tokens.metaSize + 1,
+                height: 1.4,
               ),
             ),
             if (hit.abstractText.isNotEmpty) ...<Widget>[
-              const SizedBox(height: 8),
+              const SizedBox(height: 10),
               Text(
                 hit.abstractText,
                 maxLines: 3,
                 overflow: TextOverflow.ellipsis,
                 style: TextStyle(
                   color: tokens.bodyText,
-                  fontSize: tokens.bodySize - 1,
-                  height: 1.5,
+                  fontSize: tokens.bodySize - 0.5,
+                  height: 1.55,
                 ),
               ),
             ],
+            const SizedBox(height: 14),
+            Row(
+              children: <Widget>[
+                if (saved)
+                  const StatusPill(
+                    label: PaperS.savedInLibrary,
+                    tone: StatusTone.accent,
+                  )
+                else
+                  OutlinedButton.icon(
+                    key: Key('paper-save-${hit.id}'),
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: tokens.ink,
+                      side: BorderSide(
+                        color: tokens.controlBorder,
+                        width: tokens.borderWidth,
+                      ),
+                      visualDensity: VisualDensity.compact,
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(tokens.radiusS),
+                      ),
+                    ),
+                    onPressed: () => _saveSearchHit(hit),
+                    icon: const Icon(Icons.bookmark_add_outlined, size: 15),
+                    label: const Text(PaperS.saveToLibrary),
+                  ),
+                const SizedBox(width: 8),
+                TextButton.icon(
+                  style: TextButton.styleFrom(
+                    foregroundColor: tokens.inkSoft,
+                    visualDensity: VisualDensity.compact,
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(tokens.radiusS),
+                    ),
+                  ),
+                  onPressed: () => _copyText(
+                    CitationFormatter.formatGbT7714(hit, index: 1),
+                  ),
+                  icon: const Icon(Icons.copy_outlined, size: 15),
+                  label: const Text(PaperS.copyCitation),
+                ),
+              ],
+            ),
           ],
         ),
       ),
@@ -1045,16 +999,42 @@ class _PaperWorkbenchPageState extends State<PaperWorkbenchPage> {
         if (wide) {
           return Row(
             children: <Widget>[
-              SizedBox(width: 330, child: listPane),
-              VerticalDivider(width: tokens.borderWidth, color: tokens.hairline),
+              SizedBox(
+                width: 320,
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    color: tokens.surface,
+                    border: Border(
+                      right: BorderSide(
+                        color: tokens.hairline,
+                        width: tokens.borderWidth,
+                      ),
+                    ),
+                  ),
+                  child: listPane,
+                ),
+              ),
               Expanded(child: detailPane),
             ],
           );
         }
         return Column(
           children: <Widget>[
-            SizedBox(height: 240, child: listPane),
-            Divider(height: tokens.borderWidth, color: tokens.hairline),
+            SizedBox(
+              height: 240,
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  color: tokens.surface,
+                  border: Border(
+                    bottom: BorderSide(
+                      color: tokens.hairline,
+                      width: tokens.borderWidth,
+                    ),
+                  ),
+                ),
+                child: listPane,
+              ),
+            ),
             Expanded(child: detailPane),
           ],
         );
@@ -1064,97 +1044,110 @@ class _PaperWorkbenchPageState extends State<PaperWorkbenchPage> {
 
   Widget _buildLibraryListPane(YunongTokens tokens) {
     return Padding(
-      padding: const EdgeInsets.all(12),
+      padding: const EdgeInsets.fromLTRB(14, 14, 14, 10),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
           TextField(
             key: const Key('paper-library-filter'),
             controller: _libraryFilterController,
-            style: TextStyle(color: tokens.ink, fontSize: tokens.bodySize),
+            style: TextStyle(color: tokens.ink, fontSize: tokens.bodySize - 0.5),
             decoration: _inputDecoration(
               tokens,
               hintText: PaperS.libraryFilterHint,
+              fillColor: tokens.canvas,
               prefixIcon: Icon(
-                Icons.filter_list,
-                size: 18,
+                Icons.search,
+                size: 17,
                 color: tokens.inkSoft,
               ),
             ),
             onChanged: (_) => _reloadLibrary(),
           ),
-          const SizedBox(height: 8),
-          Text(
-            PaperS.libraryPaperCount(_libraryPapers.length),
-            style: TextStyle(
-              color: tokens.inkFaint,
-              fontSize: tokens.metaSize,
+          const SizedBox(height: 10),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 4),
+            child: Text(
+              PaperS.libraryPaperCount(_libraryPapers.length),
+              style: TextStyle(
+                color: tokens.inkFaint,
+                fontSize: tokens.metaSize,
+              ),
             ),
           ),
           const SizedBox(height: 8),
           Expanded(
             child: _libraryPapers.isEmpty
-                ? Center(
-                    child: Text(
-                      _libraryFilterController.text.trim().isEmpty
-                          ? PaperS.libraryEmpty
-                          : PaperS.libraryNoMatch,
-                      textAlign: TextAlign.center,
-                      style: TextStyle(
-                        color: tokens.inkSoft,
-                        fontSize: tokens.bodySize - 1,
-                      ),
-                    ),
+                ? EmptyStateView(
+                    icon: Icons.library_books_outlined,
+                    title: _libraryFilterController.text.trim().isEmpty
+                        ? PaperS.libraryEmptyTitle
+                        : PaperS.libraryNoMatchTitle,
+                    subtitle: _libraryFilterController.text.trim().isEmpty
+                        ? PaperS.libraryEmpty
+                        : PaperS.libraryNoMatch,
                   )
                 : ListView.separated(
                     itemCount: _libraryPapers.length,
-                    separatorBuilder: (_, __) => const SizedBox(height: 6),
+                    separatorBuilder: (_, __) => const SizedBox(height: 4),
                     itemBuilder: (BuildContext ctx, int index) {
                       final PaperRecord paper = _libraryPapers[index];
                       final bool selected = paper.id == _selectedPaperId;
-                      return InkWell(
-                        key: Key('paper-lib-item-${paper.id}'),
-                        borderRadius: BorderRadius.circular(tokens.radiusS),
-                        onTap: () => _selectPaper(paper.id),
-                        child: DecoratedBox(
-                          decoration: BoxDecoration(
-                            color: selected ? tokens.accentWash : tokens.surface,
+                      final String meta =
+                          '${paper.authors.isNotEmpty ? paper.authors.first : PaperS.authorsUnknown}'
+                          '${paper.year != null ? ' · ${paper.year}' : ''}'
+                          '${paper.venue.isNotEmpty ? ' · ${paper.venue}' : ''}';
+                      return RepaintBoundary(
+                        child: Material(
+                          color: Colors.transparent,
+                          child: InkWell(
+                            key: Key('paper-lib-item-${paper.id}'),
                             borderRadius: BorderRadius.circular(tokens.radiusS),
-                            border: Border.all(
-                              color: selected ? tokens.accent : tokens.hairline,
-                              width: tokens.borderWidth,
-                            ),
-                          ),
-                          child: Padding(
-                            padding: const EdgeInsets.all(10),
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: <Widget>[
-                                Text(
-                                  paper.title,
-                                  maxLines: 2,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    color: tokens.ink,
-                                    fontSize: tokens.bodySize - 0.5,
-                                    fontWeight: selected
-                                        ? tokens.strongWeight
-                                        : FontWeight.w500,
+                            onTap: () => _selectPaper(paper.id),
+                            child: AnimatedContainer(
+                              duration: tokens.fast,
+                              curve: tokens.ease,
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 12,
+                                vertical: 10,
+                              ),
+                              decoration: BoxDecoration(
+                                color: selected
+                                    ? tokens.accentWash
+                                    : Colors.transparent,
+                                borderRadius:
+                                    BorderRadius.circular(tokens.radiusS),
+                              ),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: <Widget>[
+                                  Text(
+                                    paper.title,
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      color: selected
+                                          ? tokens.accent
+                                          : tokens.ink,
+                                      fontSize: tokens.bodySize - 0.5,
+                                      fontWeight: selected
+                                          ? tokens.strongWeight
+                                          : FontWeight.w500,
+                                      height: 1.35,
+                                    ),
                                   ),
-                                ),
-                                const SizedBox(height: 4),
-                                Text(
-                                  '${paper.authors.isNotEmpty ? paper.authors.first : PaperS.authorsUnknown}'
-                                  '${paper.year != null ? ' · ${paper.year}' : ''}'
-                                  '${paper.venue.isNotEmpty ? ' · ${paper.venue}' : ''}',
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    color: tokens.inkSoft,
-                                    fontSize: tokens.metaSize,
+                                  const SizedBox(height: 4),
+                                  Text(
+                                    meta,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      color: tokens.inkSoft,
+                                      fontSize: tokens.metaSize,
+                                    ),
                                   ),
-                                ),
-                              ],
+                                ],
+                              ),
                             ),
                           ),
                         ),
@@ -1169,342 +1162,364 @@ class _PaperWorkbenchPageState extends State<PaperWorkbenchPage> {
 
   Widget _buildLibraryDetailPane(YunongTokens tokens, PaperRecord? paper) {
     if (paper == null) {
-      return Center(
-        child: Text(
-          PaperS.selectPaperHint,
-          style: TextStyle(color: tokens.inkSoft, fontSize: tokens.bodySize),
-        ),
+      return const EmptyStateView(
+        icon: Icons.menu_book_outlined,
+        title: PaperS.selectPaperTitle,
+        subtitle: PaperS.selectPaperHint,
       );
     }
 
     final String gbCitation = CitationFormatter.formatGbT7714(paper, index: 1);
     final String apaCitation = CitationFormatter.formatApa7(paper);
+    final List<String> metaParts = <String>[
+      if (paper.year != null) '${paper.year}',
+      if (paper.venue.isNotEmpty) paper.venue,
+      if (paper.normalizedDoi.isNotEmpty) 'DOI: ${paper.normalizedDoi}',
+      if (paper.normalizedArxivId.isNotEmpty) 'arXiv:${paper.normalizedArxivId}',
+    ];
 
     return SingleChildScrollView(
-      padding: const EdgeInsets.all(16),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: <Widget>[
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: <Widget>[
-              Expanded(
-                child: Text(
-                  paper.title,
-                  style: TextStyle(
-                    color: tokens.ink,
-                    fontSize: tokens.titleSize,
-                    fontWeight: tokens.titleWeight,
-                    fontFamily: tokens.displayFontFamily,
+      child: CenteredContentColumn(
+        maxWidth: 740,
+        padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 18),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Expanded(
+                  child: Text(
+                    paper.title,
+                    style: TextStyle(
+                      color: tokens.ink,
+                      fontSize: tokens.titleSize + 1,
+                      fontWeight: tokens.titleWeight,
+                      fontFamily: tokens.displayFontFamily,
+                      height: 1.32,
+                    ),
                   ),
                 ),
-              ),
-              const SizedBox(width: 8),
-              IconButton(
-                key: const Key('paper-delete-selected'),
-                tooltip: PaperS.deletePaper,
-                onPressed: () => _deleteSelectedPaper(paper),
-                icon: Icon(
-                  Icons.delete_outline,
-                  color: tokens.inkSoft,
-                  size: 20,
+                const SizedBox(width: 8),
+                IconButton(
+                  key: const Key('paper-delete-selected'),
+                  tooltip: PaperS.deletePaper,
+                  visualDensity: VisualDensity.compact,
+                  onPressed: () => _deleteSelectedPaper(paper),
+                  icon: Icon(
+                    Icons.delete_outline,
+                    color: tokens.inkSoft,
+                    size: 20,
+                  ),
                 ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 6),
-          Text(
-            paper.authors.isNotEmpty
-                ? paper.authors.join(', ')
-                : PaperS.authorsUnknown,
-            style: TextStyle(
-              color: tokens.inkSoft,
-              fontSize: tokens.bodySize - 0.5,
+              ],
             ),
-          ),
-          const SizedBox(height: 4),
-          Wrap(
-            spacing: 10,
-            runSpacing: 4,
-            children: <Widget>[
-              if (paper.year != null)
-                Text(
-                  '${paper.year}',
-                  style: TextStyle(
-                    color: tokens.inkFaint,
-                    fontSize: tokens.metaSize + 1,
-                  ),
+            const SizedBox(height: 6),
+            Text(
+              paper.authors.isNotEmpty
+                  ? paper.authors.join(', ')
+                  : PaperS.authorsUnknown,
+              style: TextStyle(
+                color: tokens.inkSoft,
+                fontSize: tokens.bodySize - 0.5,
+                height: 1.4,
+              ),
+            ),
+            const SizedBox(height: 6),
+            Wrap(
+              spacing: 10,
+              runSpacing: 6,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: <Widget>[
+                StatusPill(
+                  label: paper.sourceLabel,
+                  tone: StatusTone.neutral,
+                  showDot: false,
                 ),
-              if (paper.venue.isNotEmpty)
-                Text(
-                  paper.venue,
-                  style: TextStyle(
-                    color: tokens.inkFaint,
-                    fontSize: tokens.metaSize + 1,
+                if (metaParts.isNotEmpty)
+                  Text(
+                    metaParts.join(' · '),
+                    style: TextStyle(
+                      color: tokens.inkFaint,
+                      fontSize: tokens.metaSize + 1,
+                    ),
                   ),
+              ],
+            ),
+            if (paper.abstractText.isNotEmpty) ...<Widget>[
+              const SizedBox(height: 16),
+              Text(
+                PaperS.abstractTitle,
+                style: TextStyle(
+                  color: tokens.inkSoft,
+                  fontSize: tokens.metaSize + 1,
+                  fontWeight: tokens.strongWeight,
                 ),
-              if (paper.normalizedDoi.isNotEmpty)
-                Text(
-                  'DOI: ${paper.normalizedDoi}',
-                  style: TextStyle(
-                    color: tokens.inkFaint,
-                    fontSize: tokens.metaSize + 1,
-                  ),
+              ),
+              const SizedBox(height: 6),
+              SelectableText(
+                paper.abstractText,
+                style: TextStyle(
+                  color: tokens.bodyText,
+                  fontSize: tokens.bodySize - 0.5,
+                  height: 1.55,
                 ),
-              if (paper.normalizedArxivId.isNotEmpty)
-                Text(
-                  'arXiv:${paper.normalizedArxivId}',
-                  style: TextStyle(
-                    color: tokens.inkFaint,
-                    fontSize: tokens.metaSize + 1,
-                  ),
-                ),
+              ),
             ],
-          ),
-          if (paper.abstractText.isNotEmpty) ...<Widget>[
+            const SizedBox(height: 16),
+            Divider(height: 1, color: tokens.hairline),
             const SizedBox(height: 14),
             Text(
-              PaperS.abstractTitle,
+              PaperS.citationPreviewTitle,
               style: TextStyle(
                 color: tokens.inkSoft,
                 fontSize: tokens.metaSize + 1,
                 fontWeight: tokens.strongWeight,
               ),
             ),
-            const SizedBox(height: 4),
-            SelectableText(
-              paper.abstractText,
+            const SizedBox(height: 8),
+            DecoratedBox(
+              decoration: BoxDecoration(
+                color: tokens.surface,
+                borderRadius: BorderRadius.circular(tokens.radiusM),
+                border: Border.all(
+                  color: tokens.hairline,
+                  width: tokens.borderWidth,
+                ),
+              ),
+              child: Column(
+                children: <Widget>[
+                  _buildCitationRow(
+                    tokens: tokens,
+                    label: PaperS.citationStyleGbT7714,
+                    citationText: gbCitation,
+                  ),
+                  Divider(height: 1, color: tokens.hairline),
+                  _buildCitationRow(
+                    tokens: tokens,
+                    label: PaperS.citationStyleApa7,
+                    citationText: apaCitation,
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 18),
+            Text(
+              PaperS.notesTitle,
               style: TextStyle(
-                color: tokens.bodyText,
-                fontSize: tokens.bodySize,
-                height: tokens.bodyHeight,
+                color: tokens.inkSoft,
+                fontSize: tokens.metaSize + 1,
+                fontWeight: tokens.strongWeight,
+              ),
+            ),
+            const SizedBox(height: 8),
+            if (_selectedPaperNotes.isEmpty)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 10),
+                child: Text(
+                  PaperS.notesEmpty,
+                  style: TextStyle(
+                    color: tokens.inkFaint,
+                    fontSize: tokens.bodySize - 0.5,
+                  ),
+                ),
+              )
+            else
+              Column(
+                children: <Widget>[
+                  for (int i = 0; i < _selectedPaperNotes.length; i++) ...<Widget>[
+                    if (i > 0) Divider(height: 18, color: tokens.hairline),
+                    RepaintBoundary(
+                      child: _buildNoteRow(
+                        tokens,
+                        paper.id,
+                        _selectedPaperNotes[i],
+                      ),
+                    ),
+                  ],
+                  const SizedBox(height: 12),
+                ],
+              ),
+            SurfaceSection(
+              padding: const EdgeInsets.all(12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: <Widget>[
+                  Row(
+                    children: <Widget>[
+                      Expanded(
+                        flex: 2,
+                        child: TextField(
+                          key: const Key('paper-note-section-input'),
+                          controller: _noteSectionController,
+                          style: TextStyle(
+                            color: tokens.ink,
+                            fontSize: tokens.bodySize - 1,
+                          ),
+                          decoration: _inputDecoration(
+                            tokens,
+                            hintText: PaperS.noteSectionHint,
+                            fillColor: tokens.canvas,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: TextField(
+                          key: const Key('paper-note-page-input'),
+                          controller: _notePageController,
+                          style: TextStyle(
+                            color: tokens.ink,
+                            fontSize: tokens.bodySize - 1,
+                          ),
+                          decoration: _inputDecoration(
+                            tokens,
+                            hintText: PaperS.notePageHint,
+                            fillColor: tokens.canvas,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  TextField(
+                    key: const Key('paper-note-content-input'),
+                    controller: _noteContentController,
+                    minLines: 2,
+                    maxLines: 4,
+                    style: TextStyle(
+                      color: tokens.ink,
+                      fontSize: tokens.bodySize,
+                    ),
+                    decoration: _inputDecoration(
+                      tokens,
+                      hintText: PaperS.noteContentHint,
+                      fillColor: tokens.canvas,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Align(
+                    alignment: Alignment.centerRight,
+                    child: FilledButton.icon(
+                      key: const Key('paper-note-add-btn'),
+                      style: FilledButton.styleFrom(
+                        backgroundColor: tokens.ctaBg,
+                        foregroundColor: tokens.ctaFg,
+                        visualDensity: VisualDensity.compact,
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(tokens.radiusS),
+                        ),
+                      ),
+                      onPressed: () => _addNote(paper.id),
+                      icon: const Icon(Icons.add, size: 16),
+                      label: const Text(PaperS.addNote),
+                    ),
+                  ),
+                ],
               ),
             ),
           ],
-          const SizedBox(height: 16),
-          Text(
-            PaperS.citationPreviewTitle,
-            style: TextStyle(
-              color: tokens.inkSoft,
-              fontSize: tokens.metaSize + 1,
-              fontWeight: tokens.strongWeight,
-            ),
-          ),
-          const SizedBox(height: 8),
-          _buildCitationCopyBox(
-            tokens: tokens,
-            label: PaperS.citationStyleGbT7714,
-            citationText: gbCitation,
-          ),
-          const SizedBox(height: 8),
-          _buildCitationCopyBox(
-            tokens: tokens,
-            label: PaperS.citationStyleApa7,
-            citationText: apaCitation,
-          ),
-          const SizedBox(height: 20),
-          Text(
-            PaperS.notesTitle,
-            style: TextStyle(
-              color: tokens.inkSoft,
-              fontSize: tokens.metaSize + 1,
-              fontWeight: tokens.strongWeight,
-            ),
-          ),
-          const SizedBox(height: 8),
-          if (_selectedPaperNotes.isEmpty)
-            Text(
-              PaperS.notesEmpty,
-              style: TextStyle(
-                color: tokens.inkFaint,
-                fontSize: tokens.bodySize - 1,
-              ),
-            )
-          else
-            Column(
-              children: _selectedPaperNotes.map((PaperNoteRecord note) {
-                return Padding(
-                  padding: const EdgeInsets.only(bottom: 8),
-                  child: DecoratedBox(
-                    decoration: BoxDecoration(
-                      color: tokens.surface,
-                      borderRadius: BorderRadius.circular(tokens.radiusS),
-                      border: Border.all(
-                        color: tokens.hairline,
-                        width: tokens.borderWidth,
-                      ),
-                    ),
-                    child: Padding(
-                      padding: const EdgeInsets.all(10),
-                      child: Row(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: <Widget>[
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: <Widget>[
-                                if (note.section.isNotEmpty ||
-                                    note.pageRef.isNotEmpty)
-                                  Padding(
-                                    padding: const EdgeInsets.only(bottom: 4),
-                                    child: Text(
-                                      <String>[
-                                        if (note.section.isNotEmpty)
-                                          note.section,
-                                        if (note.pageRef.isNotEmpty)
-                                          note.pageRef,
-                                      ].join(' · '),
-                                      style: TextStyle(
-                                        color: tokens.inkSoft,
-                                        fontSize: tokens.metaSize,
-                                        fontWeight: tokens.strongWeight,
-                                      ),
-                                    ),
-                                  ),
-                                SelectableText(
-                                  note.content,
-                                  style: TextStyle(
-                                    color: tokens.bodyText,
-                                    fontSize: tokens.bodySize - 0.5,
-                                    height: 1.5,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                          IconButton(
-                            tooltip: PaperS.deleteNote,
-                            iconSize: 18,
-                            onPressed: () => _deleteNote(paper.id, note.id),
-                            icon: Icon(
-                              Icons.close,
-                              color: tokens.inkFaint,
-                            ),
-                          ),
-                        ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildNoteRow(
+    YunongTokens tokens,
+    String paperId,
+    PaperNoteRecord note,
+  ) {
+    final List<String> locParts = <String>[
+      if (note.section.isNotEmpty) note.section,
+      if (note.pageRef.isNotEmpty) note.pageRef,
+    ];
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 4),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                if (locParts.isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 4),
+                    child: Text(
+                      locParts.join(' · '),
+                      style: TextStyle(
+                        color: tokens.accent,
+                        fontSize: tokens.metaSize,
+                        fontWeight: tokens.strongWeight,
                       ),
                     ),
                   ),
-                );
-              }).toList(growable: false),
-            ),
-          const SizedBox(height: 10),
-          Row(
-            children: <Widget>[
-              Expanded(
-                flex: 2,
-                child: TextField(
-                  key: const Key('paper-note-section-input'),
-                  controller: _noteSectionController,
+                SelectableText(
+                  note.content,
                   style: TextStyle(
-                    color: tokens.ink,
-                    fontSize: tokens.bodySize - 1,
-                  ),
-                  decoration: _inputDecoration(
-                    tokens,
-                    hintText: PaperS.noteSectionHint,
+                    color: tokens.bodyText,
+                    fontSize: tokens.bodySize - 0.5,
+                    height: 1.55,
                   ),
                 ),
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: TextField(
-                  key: const Key('paper-note-page-input'),
-                  controller: _notePageController,
-                  style: TextStyle(
-                    color: tokens.ink,
-                    fontSize: tokens.bodySize - 1,
-                  ),
-                  decoration: _inputDecoration(
-                    tokens,
-                    hintText: PaperS.notePageHint,
-                  ),
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 8),
-          TextField(
-            key: const Key('paper-note-content-input'),
-            controller: _noteContentController,
-            minLines: 2,
-            maxLines: 4,
-            style: TextStyle(color: tokens.ink, fontSize: tokens.bodySize),
-            decoration: _inputDecoration(
-              tokens,
-              hintText: PaperS.noteContentHint,
+              ],
             ),
           ),
-          const SizedBox(height: 8),
-          Align(
-            alignment: Alignment.centerRight,
-            child: FilledButton.icon(
-              key: const Key('paper-note-add-btn'),
-              style: FilledButton.styleFrom(
-                backgroundColor: tokens.ctaBg,
-                foregroundColor: tokens.ctaFg,
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(tokens.radiusS),
-                ),
-              ),
-              onPressed: () => _addNote(paper.id),
-              icon: const Icon(Icons.add, size: 16),
-              label: const Text(PaperS.addNote),
-            ),
+          IconButton(
+            tooltip: PaperS.deleteNote,
+            iconSize: 17,
+            visualDensity: VisualDensity.compact,
+            onPressed: () => _deleteNote(paperId, note.id),
+            icon: Icon(Icons.close, color: tokens.inkFaint),
           ),
         ],
       ),
     );
   }
 
-  Widget _buildCitationCopyBox({
+  Widget _buildCitationRow({
     required YunongTokens tokens,
     required String label,
     required String citationText,
   }) {
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        color: tokens.surface,
-        borderRadius: BorderRadius.circular(tokens.radiusS),
-        border: Border.all(color: tokens.hairline, width: tokens.borderWidth),
-      ),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: <Widget>[
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: <Widget>[
-                  Text(
-                    label,
-                    style: TextStyle(
-                      color: tokens.inkFaint,
-                      fontSize: tokens.metaSize,
-                      fontWeight: tokens.strongWeight,
-                    ),
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Text(
+                  label,
+                  style: TextStyle(
+                    color: tokens.inkFaint,
+                    fontSize: tokens.metaSize,
+                    fontWeight: tokens.strongWeight,
                   ),
-                  const SizedBox(height: 4),
-                  SelectableText(
-                    citationText,
-                    style: TextStyle(
-                      color: tokens.bodyText,
-                      fontSize: tokens.bodySize - 1,
-                      height: 1.45,
-                    ),
+                ),
+                const SizedBox(height: 4),
+                SelectableText(
+                  citationText,
+                  style: TextStyle(
+                    color: tokens.bodyText,
+                    fontSize: tokens.bodySize - 1,
+                    height: 1.5,
                   ),
-                ],
-              ),
+                ),
+              ],
             ),
-            IconButton(
-              tooltip: PaperS.copyCitation,
-              iconSize: 18,
-              onPressed: () => _copyText(citationText),
-              icon: Icon(Icons.copy_outlined, color: tokens.inkSoft),
-            ),
-          ],
-        ),
+          ),
+          const SizedBox(width: 8),
+          IconButton(
+            tooltip: PaperS.copyCitation,
+            iconSize: 18,
+            visualDensity: VisualDensity.compact,
+            onPressed: () => _copyText(citationText),
+            icon: Icon(Icons.copy_outlined, color: tokens.inkSoft),
+          ),
+        ],
       ),
     );
   }
@@ -1523,84 +1538,110 @@ class _PaperWorkbenchPageState extends State<PaperWorkbenchPage> {
     final CitationValidationReport? validation =
         active != null ? _computeValidation(active, boundPapersMap) : null;
 
-    return Padding(
-      padding: const EdgeInsets.all(14),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: <Widget>[
-          _buildWritingToolbar(tokens, active, validation),
-          const SizedBox(height: 12),
-          if (active == null)
-            Expanded(
-              child: Center(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: <Widget>[
-                    Text(
-                      PaperS.noProjects,
-                      style: TextStyle(
-                        color: tokens.inkSoft,
-                        fontSize: tokens.bodySize,
-                      ),
-                    ),
-                    const SizedBox(height: 12),
-                    FilledButton.icon(
-                      key: const Key('paper-empty-new-project'),
-                      style: FilledButton.styleFrom(
-                        backgroundColor: tokens.ctaBg,
-                        foregroundColor: tokens.ctaFg,
-                      ),
-                      onPressed: _openCreateProjectDialog,
-                      icon: const Icon(Icons.add, size: 18),
-                      label: const Text(PaperS.newProject),
-                    ),
-                  ],
-                ),
-              ),
-            )
-          else
-            Expanded(
-              child: LayoutBuilder(
-                builder: (BuildContext ctx, BoxConstraints constraints) {
-                  final bool wide = constraints.maxWidth >= 760;
-                  final Widget editors = _buildEditorsPane(tokens);
-                  final Widget citationsPanel = _buildCitationsPane(
-                    tokens,
-                    boundPapersMap,
-                    validation!,
-                  );
-                  if (wide) {
-                    return Row(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: <Widget>[
-                        Expanded(child: editors),
-                        const SizedBox(width: 14),
-                        SizedBox(width: 310, child: citationsPanel),
-                      ],
-                    );
-                  }
-                  return Column(
-                    children: <Widget>[
-                      Expanded(flex: 3, child: editors),
-                      const SizedBox(height: 10),
-                      Expanded(flex: 2, child: citationsPanel),
-                    ],
-                  );
-                },
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        DecoratedBox(
+          decoration: BoxDecoration(
+            color: tokens.surface,
+            border: Border(
+              bottom: BorderSide(
+                color: tokens.hairline,
+                width: tokens.borderWidth,
               ),
             ),
-        ],
-      ),
+          ),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+            child: _buildWritingToolbar(tokens, active),
+          ),
+        ),
+        if (active == null)
+          Expanded(
+            child: EmptyStateView(
+              icon: Icons.edit_note_rounded,
+              title: PaperS.noProjectsTitle,
+              subtitle: PaperS.noProjects,
+              action: FilledButton.icon(
+                key: const Key('paper-empty-new-project'),
+                style: FilledButton.styleFrom(
+                  backgroundColor: tokens.ctaBg,
+                  foregroundColor: tokens.ctaFg,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(tokens.radiusS),
+                  ),
+                ),
+                onPressed: _openCreateProjectDialog,
+                icon: const Icon(Icons.add, size: 18),
+                label: const Text(PaperS.newProject),
+              ),
+            ),
+          )
+        else
+          Expanded(
+            child: LayoutBuilder(
+              builder: (BuildContext ctx, BoxConstraints constraints) {
+                final bool wide = constraints.maxWidth >= 760;
+                final Widget editors = _buildEditorsPane(tokens);
+                final Widget citationsPanel = _buildCitationsPane(
+                  tokens,
+                  boundPapersMap,
+                  validation!,
+                );
+                if (wide) {
+                  return Row(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: <Widget>[
+                      Expanded(child: editors),
+                      SizedBox(
+                        width: 340,
+                        child: DecoratedBox(
+                          decoration: BoxDecoration(
+                            color: tokens.surface,
+                            border: Border(
+                              left: BorderSide(
+                                color: tokens.hairline,
+                                width: tokens.borderWidth,
+                              ),
+                            ),
+                          ),
+                          child: citationsPanel,
+                        ),
+                      ),
+                    ],
+                  );
+                }
+                return Column(
+                  children: <Widget>[
+                    Expanded(flex: 3, child: editors),
+                    Expanded(
+                      flex: 2,
+                      child: DecoratedBox(
+                        decoration: BoxDecoration(
+                          color: tokens.surface,
+                          border: Border(
+                            top: BorderSide(
+                              color: tokens.hairline,
+                              width: tokens.borderWidth,
+                            ),
+                          ),
+                        ),
+                        child: citationsPanel,
+                      ),
+                    ),
+                  ],
+                );
+              },
+            ),
+          ),
+      ],
     );
   }
 
   Widget _buildWritingToolbar(
     YunongTokens tokens,
     WritingProjectRecord? active,
-    CitationValidationReport? validation,
   ) {
-    final ColorScheme scheme = Theme.of(context).colorScheme;
-
     return Wrap(
       spacing: 8,
       runSpacing: 8,
@@ -1610,7 +1651,7 @@ class _PaperWorkbenchPageState extends State<PaperWorkbenchPage> {
           DropdownButtonHideUnderline(
             child: DecoratedBox(
               decoration: BoxDecoration(
-                color: tokens.surface,
+                color: tokens.canvas,
                 borderRadius: BorderRadius.circular(tokens.radiusS),
                 border: Border.all(
                   color: tokens.controlBorder,
@@ -1618,7 +1659,7 @@ class _PaperWorkbenchPageState extends State<PaperWorkbenchPage> {
                 ),
               ),
               child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 10),
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
                 child: DropdownButton<String>(
                   key: const Key('paper-project-selector'),
                   value: active.id,
@@ -1627,6 +1668,7 @@ class _PaperWorkbenchPageState extends State<PaperWorkbenchPage> {
                   style: TextStyle(
                     color: tokens.ink,
                     fontSize: tokens.bodySize - 0.5,
+                    fontWeight: FontWeight.w500,
                   ),
                   items: _projects
                       .map(
@@ -1653,6 +1695,7 @@ class _PaperWorkbenchPageState extends State<PaperWorkbenchPage> {
               color: tokens.controlBorder,
               width: tokens.borderWidth,
             ),
+            visualDensity: VisualDensity.compact,
             shape: RoundedRectangleBorder(
               borderRadius: BorderRadius.circular(tokens.radiusS),
             ),
@@ -1662,37 +1705,22 @@ class _PaperWorkbenchPageState extends State<PaperWorkbenchPage> {
           label: const Text(PaperS.newProject),
         ),
         if (active != null) ...<Widget>[
-          SegmentedButton<CitationStyle>(
+          WorkbenchSegmentedTabs<CitationStyle>(
             key: const Key('paper-style-switcher'),
-            showSelectedIcon: false,
-            style: ButtonStyle(
-              visualDensity: VisualDensity.compact,
-              side: WidgetStatePropertyAll<BorderSide>(
-                BorderSide(
-                  color: tokens.controlBorder,
-                  width: tokens.borderWidth,
-                ),
-              ),
-            ),
-            segments: const <ButtonSegment<CitationStyle>>[
-              ButtonSegment<CitationStyle>(
+            compact: true,
+            selected: active.citationStyle,
+            onSelected: _updateCitationStyle,
+            items: const <SegmentedTabItem<CitationStyle>>[
+              SegmentedTabItem<CitationStyle>(
                 value: CitationStyle.gbT7714,
-                label: Text(PaperS.citationStyleGbT7714),
+                label: PaperS.citationStyleGbT7714,
               ),
-              ButtonSegment<CitationStyle>(
+              SegmentedTabItem<CitationStyle>(
                 value: CitationStyle.apa7,
-                label: Text(PaperS.citationStyleApa7),
+                label: PaperS.citationStyleApa7,
               ),
             ],
-            selected: <CitationStyle>{active.citationStyle},
-            onSelectionChanged: (Set<CitationStyle> next) {
-              if (next.isNotEmpty) {
-                _updateCitationStyle(next.first);
-              }
-            },
           ),
-          if (validation != null)
-            _buildValidatorChip(tokens, scheme, validation),
           OutlinedButton.icon(
             key: const Key('paper-save-draft-btn'),
             style: OutlinedButton.styleFrom(
@@ -1701,12 +1729,13 @@ class _PaperWorkbenchPageState extends State<PaperWorkbenchPage> {
                 color: tokens.controlBorder,
                 width: tokens.borderWidth,
               ),
+              visualDensity: VisualDensity.compact,
               shape: RoundedRectangleBorder(
                 borderRadius: BorderRadius.circular(tokens.radiusS),
               ),
             ),
             onPressed: _saveActiveDraft,
-            icon: const Icon(Icons.save_outlined, size: 16),
+            icon: const Icon(Icons.save_outlined, size: 15),
             label: const Text(PaperS.saveDraft),
           ),
           OutlinedButton.icon(
@@ -1717,12 +1746,13 @@ class _PaperWorkbenchPageState extends State<PaperWorkbenchPage> {
                 color: tokens.controlBorder,
                 width: tokens.borderWidth,
               ),
+              visualDensity: VisualDensity.compact,
               shape: RoundedRectangleBorder(
                 borderRadius: BorderRadius.circular(tokens.radiusS),
               ),
             ),
             onPressed: _exporting ? null : () => _exportProject(asDocx: false),
-            icon: const Icon(Icons.description_outlined, size: 16),
+            icon: const Icon(Icons.description_outlined, size: 15),
             label: const Text(PaperS.exportMarkdown),
           ),
           FilledButton.icon(
@@ -1730,18 +1760,20 @@ class _PaperWorkbenchPageState extends State<PaperWorkbenchPage> {
             style: FilledButton.styleFrom(
               backgroundColor: tokens.ctaBg,
               foregroundColor: tokens.ctaFg,
+              visualDensity: VisualDensity.compact,
               shape: RoundedRectangleBorder(
                 borderRadius: BorderRadius.circular(tokens.radiusS),
               ),
             ),
             onPressed: _exporting ? null : () => _exportProject(asDocx: true),
-            icon: const Icon(Icons.article_outlined, size: 16),
+            icon: const Icon(Icons.article_outlined, size: 15),
             label: const Text(PaperS.exportDocx),
           ),
           IconButton(
             key: const Key('paper-delete-project-btn'),
             tooltip: PaperS.deleteProject,
             iconSize: 18,
+            visualDensity: VisualDensity.compact,
             onPressed: _deleteActiveProject,
             icon: Icon(Icons.delete_outline, color: tokens.inkSoft),
           ),
@@ -1750,11 +1782,7 @@ class _PaperWorkbenchPageState extends State<PaperWorkbenchPage> {
     );
   }
 
-  Widget _buildValidatorChip(
-    YunongTokens tokens,
-    ColorScheme scheme,
-    CitationValidationReport report,
-  ) {
+  Widget _buildValidatorPill(CitationValidationReport report) {
     if (report.valid) {
       final int verifiedCount = report.orderedReferences.length;
       final String label = verifiedCount > 0
@@ -1762,13 +1790,9 @@ class _PaperWorkbenchPageState extends State<PaperWorkbenchPage> {
           : PaperS.validatorCleanNoCitations;
       return KeyedSubtree(
         key: const Key('paper-validator-chip'),
-        child: _statusPill(
-          tokens: tokens,
+        child: StatusPill(
           label: label,
-          icon: Icons.verified_outlined,
-          bg: tokens.accentWash,
-          fg: tokens.ink,
-          border: tokens.controlBorder,
+          tone: verifiedCount > 0 ? StatusTone.accent : StatusTone.neutral,
         ),
       );
     }
@@ -1776,73 +1800,84 @@ class _PaperWorkbenchPageState extends State<PaperWorkbenchPage> {
         report.unboundKeys.length + report.missingPaperIds.length;
     return KeyedSubtree(
       key: const Key('paper-validator-chip'),
-      child: _statusPill(
-        tokens: tokens,
+      child: StatusPill(
         label: PaperS.validatorUnverified(badCount),
-        icon: Icons.error_outline,
-        bg: scheme.errorContainer,
-        fg: scheme.onErrorContainer,
-        border: scheme.error,
+        tone: StatusTone.danger,
       ),
     );
   }
 
   Widget _buildEditorsPane(YunongTokens tokens) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: <Widget>[
-        Text(
-          PaperS.outlineLabel,
-          style: TextStyle(
-            color: tokens.inkSoft,
-            fontSize: tokens.metaSize + 1,
-            fontWeight: tokens.strongWeight,
-          ),
-        ),
-        const SizedBox(height: 6),
-        Expanded(
-          flex: 2,
-          child: TextField(
-            key: const Key('paper-outline-editor'),
-            controller: _outlineController,
-            expands: true,
-            maxLines: null,
-            textAlignVertical: TextAlignVertical.top,
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(24, 18, 24, 20),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Text(
+            PaperS.outlineLabel,
             style: TextStyle(
-              color: tokens.bodyText,
-              fontSize: tokens.bodySize,
-              height: 1.5,
+              color: tokens.inkSoft,
+              fontSize: tokens.metaSize + 1,
+              fontWeight: tokens.strongWeight,
             ),
-            decoration: _inputDecoration(tokens, hintText: PaperS.outlineHint),
           ),
-        ),
-        const SizedBox(height: 12),
-        Text(
-          PaperS.draftLabel,
-          style: TextStyle(
-            color: tokens.inkSoft,
-            fontSize: tokens.metaSize + 1,
-            fontWeight: tokens.strongWeight,
+          const SizedBox(height: 8),
+          Expanded(
+            flex: 2,
+            child: TextField(
+              key: const Key('paper-outline-editor'),
+              controller: _outlineController,
+              expands: true,
+              maxLines: null,
+              textAlignVertical: TextAlignVertical.top,
+              style: TextStyle(
+                color: tokens.bodyText,
+                fontSize: tokens.bodySize,
+                height: 1.55,
+              ),
+              decoration: _inputDecoration(
+                tokens,
+                hintText: PaperS.outlineHint,
+                radius: tokens.radiusM,
+                borderColor: tokens.hairline,
+                contentPadding: const EdgeInsets.all(14),
+              ),
+            ),
           ),
-        ),
-        const SizedBox(height: 6),
-        Expanded(
-          flex: 4,
-          child: TextField(
-            key: const Key('paper-draft-editor'),
-            controller: _draftController,
-            expands: true,
-            maxLines: null,
-            textAlignVertical: TextAlignVertical.top,
+          const SizedBox(height: 16),
+          Text(
+            PaperS.draftLabel,
             style: TextStyle(
-              color: tokens.bodyText,
-              fontSize: tokens.bodySize,
-              height: tokens.bodyHeight,
+              color: tokens.inkSoft,
+              fontSize: tokens.metaSize + 1,
+              fontWeight: tokens.strongWeight,
             ),
-            decoration: _inputDecoration(tokens, hintText: PaperS.draftHint),
           ),
-        ),
-      ],
+          const SizedBox(height: 8),
+          Expanded(
+            flex: 4,
+            child: TextField(
+              key: const Key('paper-draft-editor'),
+              controller: _draftController,
+              expands: true,
+              maxLines: null,
+              textAlignVertical: TextAlignVertical.top,
+              style: TextStyle(
+                color: tokens.bodyText,
+                fontSize: tokens.bodySize,
+                height: tokens.bodyHeight,
+              ),
+              decoration: _inputDecoration(
+                tokens,
+                hintText: PaperS.draftHint,
+                radius: tokens.radiusM,
+                borderColor: tokens.hairline,
+                contentPadding: const EdgeInsets.all(16),
+              ),
+            ),
+          ),
+        ],
+      ),
     );
   }
 
@@ -1853,174 +1888,201 @@ class _PaperWorkbenchPageState extends State<PaperWorkbenchPage> {
   ) {
     final ColorScheme scheme = Theme.of(context).colorScheme;
 
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        color: tokens.surface,
-        borderRadius: BorderRadius.circular(tokens.radiusM),
-        border: Border.all(color: tokens.hairline, width: tokens.borderWidth),
-      ),
-      child: Padding(
-        padding: const EdgeInsets.all(12),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: <Widget>[
-            Row(
-              children: <Widget>[
-                Expanded(
-                  child: Text(
-                    PaperS.boundCitationsTitle,
-                    style: TextStyle(
-                      color: tokens.ink,
-                      fontSize: tokens.bodySize,
-                      fontWeight: tokens.strongWeight,
-                    ),
-                  ),
+    return Padding(
+      padding: const EdgeInsets.all(16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              Expanded(child: _buildValidatorPill(validation)),
+            ],
+          ),
+          if (!validation.valid) ...<Widget>[
+            const SizedBox(height: 10),
+            DecoratedBox(
+              decoration: BoxDecoration(
+                color: scheme.error.withValues(alpha: 0.08),
+                borderRadius: BorderRadius.circular(tokens.radiusS),
+                border: Border.all(
+                  color: scheme.error.withValues(alpha: 0.35),
+                  width: tokens.borderWidth,
                 ),
-                TextButton.icon(
-                  key: const Key('paper-bind-citation-btn'),
-                  onPressed: _openBindPaperDialog,
-                  icon: const Icon(Icons.add_link, size: 16),
-                  label: const Text(PaperS.bindFromLibrary),
+              ),
+              child: Padding(
+                padding: const EdgeInsets.all(10),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    if (validation.unboundKeys.isNotEmpty)
+                      Text(
+                        PaperS.validatorUnboundDetail(
+                          validation.unboundKeys.join(', '),
+                        ),
+                        style: TextStyle(
+                          color: scheme.error,
+                          fontSize: tokens.metaSize + 0.5,
+                          height: 1.4,
+                        ),
+                      ),
+                    if (validation.missingPaperIds.isNotEmpty)
+                      Text(
+                        PaperS.validatorMissingPapersDetail(
+                          validation.missingPaperIds.join(', '),
+                        ),
+                        style: TextStyle(
+                          color: scheme.error,
+                          fontSize: tokens.metaSize + 0.5,
+                          height: 1.4,
+                        ),
+                      ),
+                  ],
                 ),
-              ],
+              ),
             ),
-            if (!validation.valid) ...<Widget>[
-              const SizedBox(height: 6),
-              DecoratedBox(
-                decoration: BoxDecoration(
-                  color: scheme.errorContainer,
-                  borderRadius: BorderRadius.circular(tokens.radiusS),
-                  border: Border.all(
-                    color: scheme.error,
-                    width: tokens.borderWidth,
-                  ),
-                ),
-                child: Padding(
-                  padding: const EdgeInsets.all(8),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: <Widget>[
-                      if (validation.unboundKeys.isNotEmpty)
-                        Text(
-                          PaperS.validatorUnboundDetail(
-                            validation.unboundKeys.join(', '),
-                          ),
-                          style: TextStyle(
-                            color: scheme.onErrorContainer,
-                            fontSize: tokens.metaSize + 0.5,
-                          ),
-                        ),
-                      if (validation.missingPaperIds.isNotEmpty)
-                        Text(
-                          PaperS.validatorMissingPapersDetail(
-                            validation.missingPaperIds.join(', '),
-                          ),
-                          style: TextStyle(
-                            color: scheme.onErrorContainer,
-                            fontSize: tokens.metaSize + 0.5,
-                          ),
-                        ),
-                    ],
+          ],
+          const SizedBox(height: 14),
+          Divider(height: 1, color: tokens.hairline),
+          const SizedBox(height: 10),
+          Row(
+            children: <Widget>[
+              Expanded(
+                child: Text(
+                  PaperS.boundCitationsTitle,
+                  style: TextStyle(
+                    color: tokens.ink,
+                    fontSize: tokens.bodySize - 0.5,
+                    fontWeight: tokens.strongWeight,
                   ),
                 ),
               ),
+              TextButton.icon(
+                key: const Key('paper-bind-citation-btn'),
+                style: TextButton.styleFrom(
+                  foregroundColor: tokens.accent,
+                  visualDensity: VisualDensity.compact,
+                ),
+                onPressed: _openBindPaperDialog,
+                icon: const Icon(Icons.add_link, size: 16),
+                label: const Text(PaperS.bindFromLibrary),
+              ),
             ],
-            const SizedBox(height: 8),
-            Expanded(
-              child: _projectCitations.isEmpty
-                  ? Center(
-                      child: Text(
-                        PaperS.boundCitationsEmpty,
-                        textAlign: TextAlign.center,
+          ),
+          const SizedBox(height: 6),
+          Expanded(
+            child: ListView(
+              children: <Widget>[
+                if (_projectCitations.isEmpty)
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 16),
+                    child: Text(
+                      PaperS.boundCitationsEmpty,
+                      style: TextStyle(
+                        color: tokens.inkFaint,
+                        fontSize: tokens.bodySize - 1,
+                        height: 1.55,
+                      ),
+                    ),
+                  )
+                else
+                  for (int i = 0; i < _projectCitations.length; i++) ...<Widget>[
+                    if (i > 0) Divider(height: 14, color: tokens.hairline),
+                    RepaintBoundary(
+                      child: _buildBoundCitationRow(
+                        tokens,
+                        _projectCitations[i],
+                        boundPapersMap[_projectCitations[i].paperId],
+                      ),
+                    ),
+                  ],
+                if (validation.orderedReferences.isNotEmpty) ...<Widget>[
+                  const SizedBox(height: 18),
+                  Divider(height: 1, color: tokens.hairline),
+                  const SizedBox(height: 14),
+                  Text(
+                    PaperS.bibliographyPreviewTitle,
+                    style: TextStyle(
+                      color: tokens.inkSoft,
+                      fontSize: tokens.metaSize + 1,
+                      fontWeight: tokens.strongWeight,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  for (final ResolvedCitation ref
+                      in validation.orderedReferences) ...<Widget>[
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 8),
+                      child: SelectableText(
+                        ref.formattedReference,
                         style: TextStyle(
-                          color: tokens.inkFaint,
-                          fontSize: tokens.bodySize - 1,
+                          color: tokens.bodyText,
+                          fontSize: tokens.metaSize + 0.5,
                           height: 1.5,
                         ),
                       ),
-                    )
-                  : ListView.separated(
-                      itemCount: _projectCitations.length,
-                      separatorBuilder: (_, __) => const SizedBox(height: 8),
-                      itemBuilder: (BuildContext ctx, int index) {
-                        final WritingCitationRecord binding =
-                            _projectCitations[index];
-                        final PaperRecord? paper =
-                            boundPapersMap[binding.paperId];
-                        return DecoratedBox(
-                          decoration: BoxDecoration(
-                            color: tokens.canvas,
-                            borderRadius:
-                                BorderRadius.circular(tokens.radiusS),
-                            border: Border.all(
-                              color: tokens.hairline,
-                              width: tokens.borderWidth,
-                            ),
-                          ),
-                          child: Padding(
-                            padding: const EdgeInsets.all(8),
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: <Widget>[
-                                Row(
-                                  children: <Widget>[
-                                    Expanded(
-                                      child: Text(
-                                        '[@${binding.citeKey}]',
-                                        style: TextStyle(
-                                          color: tokens.accent,
-                                          fontSize: tokens.metaSize + 1,
-                                          fontWeight: tokens.strongWeight,
-                                        ),
-                                      ),
-                                    ),
-                                    TextButton(
-                                      key: Key(
-                                        'paper-insert-cite-${binding.citeKey}',
-                                      ),
-                                      style: TextButton.styleFrom(
-                                        visualDensity: VisualDensity.compact,
-                                        padding: const EdgeInsets.symmetric(
-                                          horizontal: 8,
-                                        ),
-                                      ),
-                                      onPressed: () =>
-                                          _insertCiteKeyAtCursor(
-                                        binding.citeKey,
-                                      ),
-                                      child: const Text(PaperS.insertCiteKey),
-                                    ),
-                                    IconButton(
-                                      tooltip: PaperS.unbindCitation,
-                                      iconSize: 16,
-                                      visualDensity: VisualDensity.compact,
-                                      onPressed: () =>
-                                          _unbindCitation(binding.paperId),
-                                      icon: Icon(
-                                        Icons.link_off,
-                                        color: tokens.inkFaint,
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                                Text(
-                                  paper?.title ?? binding.paperId,
-                                  maxLines: 2,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    color: tokens.inkSoft,
-                                    fontSize: tokens.metaSize + 0.5,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        );
-                      },
                     ),
+                  ],
+                ],
+              ],
             ),
-          ],
-        ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildBoundCitationRow(
+    YunongTokens tokens,
+    WritingCitationRecord binding,
+    PaperRecord? paper,
+  ) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 2),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              Expanded(
+                child: Text(
+                  '[@${binding.citeKey}]',
+                  style: TextStyle(
+                    color: tokens.accent,
+                    fontSize: tokens.metaSize + 1,
+                    fontWeight: tokens.strongWeight,
+                  ),
+                ),
+              ),
+              TextButton(
+                key: Key('paper-insert-cite-${binding.citeKey}'),
+                style: TextButton.styleFrom(
+                  foregroundColor: tokens.ink,
+                  visualDensity: VisualDensity.compact,
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                ),
+                onPressed: () => _insertCiteKeyAtCursor(binding.citeKey),
+                child: const Text(PaperS.insertCiteKey),
+              ),
+              IconButton(
+                tooltip: PaperS.unbindCitation,
+                iconSize: 16,
+                visualDensity: VisualDensity.compact,
+                onPressed: () => _unbindCitation(binding.paperId),
+                icon: Icon(Icons.link_off, color: tokens.inkFaint),
+              ),
+            ],
+          ),
+          Text(
+            paper?.title ?? binding.paperId,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              color: tokens.inkSoft,
+              fontSize: tokens.metaSize + 0.5,
+              height: 1.4,
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -2033,11 +2095,17 @@ class _PaperWorkbenchPageState extends State<PaperWorkbenchPage> {
     YunongTokens tokens, {
     required String hintText,
     Widget? prefixIcon,
+    double? radius,
+    Color? fillColor,
+    Color? borderColor,
+    EdgeInsetsGeometry contentPadding =
+        const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
   }) {
+    final double r = radius ?? tokens.radiusS;
     final OutlineInputBorder border = OutlineInputBorder(
-      borderRadius: BorderRadius.circular(tokens.radiusS),
+      borderRadius: BorderRadius.circular(r),
       borderSide: BorderSide(
-        color: tokens.controlBorder,
+        color: borderColor ?? tokens.controlBorder,
         width: tokens.borderWidth,
       ),
     );
@@ -2049,13 +2117,13 @@ class _PaperWorkbenchPageState extends State<PaperWorkbenchPage> {
       ),
       prefixIcon: prefixIcon,
       filled: true,
-      fillColor: tokens.surface,
+      fillColor: fillColor ?? tokens.surface,
       isDense: true,
-      contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      contentPadding: contentPadding,
       border: border,
       enabledBorder: border,
       focusedBorder: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(tokens.radiusS),
+        borderRadius: BorderRadius.circular(r),
         borderSide: BorderSide(
           color: tokens.focusRing,
           width: tokens.borderWidth,
@@ -2072,7 +2140,7 @@ class _PaperWorkbenchPageState extends State<PaperWorkbenchPage> {
         border: Border.all(color: tokens.warnLine, width: tokens.borderWidth),
       ),
       child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
         child: Row(
           children: <Widget>[
             Icon(Icons.warning_amber_rounded, size: 16, color: tokens.warnFg),
@@ -2084,41 +2152,6 @@ class _PaperWorkbenchPageState extends State<PaperWorkbenchPage> {
                   color: tokens.warnFg,
                   fontSize: tokens.metaSize + 1,
                 ),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _statusPill({
-    required YunongTokens tokens,
-    required String label,
-    required IconData icon,
-    required Color bg,
-    required Color fg,
-    required Color border,
-  }) {
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        color: bg,
-        borderRadius: BorderRadius.circular(tokens.radiusS),
-        border: Border.all(color: border, width: tokens.borderWidth),
-      ),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: <Widget>[
-            Icon(icon, size: 15, color: fg),
-            const SizedBox(width: 6),
-            Text(
-              label,
-              style: TextStyle(
-                color: fg,
-                fontSize: tokens.metaSize + 1,
-                fontWeight: FontWeight.w500,
               ),
             ),
           ],
