@@ -1,11 +1,59 @@
 // #69：用户可见字符串的单一来源（zh-CN，默认且当前唯一语言）。
 //
 // 增量策略（不引入 gen-l10n / ARB）：
-// - 本轮先迁移 chat_top_bar / campus_entries / provider_card 等 UI 面；
-// - 其余文件在 `test/t7_i18n_strings_test.dart` 的 pending 白名单里登记（只许缩小，不许新增）；
-// - 将来接 `AppLocalizations.of(context)` 时，把调用点从 `ChatS.x` 换成 `l10n.chat.x` 即可，文案不变。
-//
-// 注意：本文件与注释是扫描测试唯一的「字符串白名单」。
+// - 所有新增与重构 UI 文案统一收口在 `lib/src/l10n/**`；
+// - 其余旧文件在 `test/t7_i18n_strings_test.dart` 的 pending 白名单里登记（只许缩小，不许新增）。
+
+class ThemeS {
+  const ThemeS._();
+
+  static const String studioLabel = '澄明现代';
+  static const String studioHint = '柔和中性灰 + 静谧青绿';
+  static const String deepSlateLabel = '深海夜幕';
+  static const String deepSlateHint = '冷冽深蓝调 · 专注阅读';
+  static const String warmPaperLabel = '暖纸书卷';
+  static const String warmPaperHint = '米白纸面 + 陶土红强调';
+
+  static const String modeSectionTitle = '外观模式';
+  static const String modeSectionSubtitle = '默认跟随系统浅色 / 深色切换，全站实时同步';
+  static const String modeSystem = '跟随系统';
+  static const String modeLight = '浅色';
+  static const String modeDark = '深色';
+
+  static const String themeSectionTitle = '色彩主题';
+  static const String themeSectionSubtitle = '切换即时生效，不中断当前对话与编辑状态';
+  static const String currentInUse = '当前使用';
+
+  static const String glassAuto = '自动';
+  static const String glassFrosted = '磨砂';
+  static const String glassLiquid = '液态';
+  static const String glassFluid = '流体';
+  static const String glassOff = '关闭';
+}
+
+class UiS {
+  const UiS._();
+
+  static const String copy = '复制';
+  static const String copied = '已复制';
+  static const String copyCode = '复制代码';
+  static const String copyMessage = '复制回复';
+  static const String scrollToBottom = '回到底部';
+  static const String retry = '重试';
+  static const String loading = '加载中…';
+  static const String clear = '清空';
+  static const String close = '关闭';
+  static const String expandSidebar = '展开侧栏';
+  static const String collapseSidebar = '折叠侧栏';
+  static const String openNavMenu = '打开导航菜单';
+  static const String closeNavMenu = '关闭导航菜单';
+  static const String navSectionMain = '工作台';
+  static const String navSectionCampus = '校园服务';
+  static const String navChat = '对话';
+  static const String navSettings = '设置';
+  static const String assistantLabel = 'AI 助理';
+  static const String userLabel = '你';
+}
 
 class ChatS {
   const ChatS._();
@@ -13,11 +61,24 @@ class ChatS {
   static const String statusTooltip = '状态与联网搜索';
   static const String more = '更多';
   static const String menuLocalSearch = '搜索本地资料（不联网）';
-  static const String menuMemory = '记忆';
+  static const String menuMemory = '记忆与知识库';
   static const String menuDiagnostics = '对话诊断';
   static const String menuClear = '清空当前对话历史';
-  static const String inputHint = '输入消息…';
-  static const String providerPlaceholder = '请选择或添加你的 Provider';
+  static const String inputHint = '输入问题，Enter 发送，Shift + Enter 换行…';
+  static const String providerPlaceholder = '选择或配置模型供应商';
+  static const String emptyHeadline = '今天想从哪儿开始？';
+  static const String emptySubtitle = '对话问答、文献导读、分步辅导与论文写作，一站式完成。';
+  static const String statusReady = '就绪';
+  static const String statusStreaming = '正在生成…';
+  static const String sendTooltip = '发送消息';
+  static const String stopTooltip = '停止生成';
+
+  static const List<String> v2Suggestions = <String>[
+    '帮我拆解一篇论文的核心方法与实验结论',
+    '针对微积分错题做一次分步苏格拉底辅导',
+    '整理本学期课程与复习时间安排',
+    '按 GB/T 7714 规范润色一段文献综述',
+  ];
 
   static String protocolAutoLabel(String providerName) => '当前生效：自动（$providerName）';
 
@@ -46,6 +107,32 @@ class CampusS {
 
 class SettingsS {
   const SettingsS._();
+
+  static const String pageTitle = '设置';
+  static const String groupProviders = '模型供应商';
+  static const String groupAccount = '账号与会话';
+  static const String groupAppearance = '外观与主题';
+  static const String groupPrivacy = '隐私与数据';
+  static const String groupAbout = '关于';
+
+  static const String cloudAccountTitle = '套餐账号';
+  static const String cloudAccountSignedOut = '未登录 · 可在对话页模型选择器中登录云端套餐';
+  static const String cloudAccountSignedInPrefix = '已登录 · ';
+
+  static const String glassTitle = '背景模糊（可选）';
+  static const String glassEnabledSub = '默认关闭以保障高帧率；仅「深海夜幕」深色下可按需开启';
+  static const String glassDisabledSub = '当前主题使用纯色扁平表面，零毛玻璃开销';
+
+  static const String privacyCookieTitle = '校务会话仅存本机';
+  static const String privacyCookieSub = 'WebView 登录态保留在本地私有目录，不上传云端';
+  static const String privacyDbTitle = '统一本地数据库';
+  static const String privacyDbSub = '对话、学习记忆、笔记与加密知识包均本地 SQLite 托管';
+
+  static const String coreStatusTitle = '端侧引擎';
+  static const String dataDirTitle = '数据目录';
+  static const String portableModeTitle = '隔离数据模式';
+  static const String versionTitle = '版本';
+  static const String checkUpdate = 'v2 纯 Dart 架构';
 
   static const String addProvider = '添加供应商';
   static const String editProvider = '编辑供应商';
