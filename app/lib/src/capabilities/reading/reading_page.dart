@@ -1,12 +1,15 @@
 // Companion reading page: adaptive desktop split-pane reader & mobile quick
-// handout/note reader. Strictly uses [YunongTokens] (`context.tokens`) and
-// localized strings from `l10n/learning_strings.dart`.
+// handout/note reader. Strictly uses [YunongTokens] (`context.tokens`),
+// shared workbench primitives, and localized strings from
+// `l10n/learning_strings.dart`.
 
 import 'package:flutter/material.dart';
 
 import '../../core/db/personal_database.dart';
 import '../../l10n/learning_strings.dart';
 import '../../theme/yunong_tokens.dart';
+import '../../ui/markdown_view.dart';
+import '../../ui/workbench_chrome.dart';
 import 'reading_service.dart';
 
 /// Adaptive companion reading UI backed by [ReadingService].
@@ -31,20 +34,28 @@ class ReadingPage extends StatefulWidget {
 }
 
 class _ReadingPageState extends State<ReadingPage> {
-  static const double _topBarHeight = 44;
+  static const double _leftRailWidth = 264;
+  static const double _rightRailWidth = 300;
+  static const double _threeColumnBreakpoint = 1080;
+  static const double _readingMaxWidth = 740;
 
   final TextEditingController _searchController = TextEditingController();
   final TextEditingController _inlineNoteController = TextEditingController();
   final TextEditingController _inlineQuoteController = TextEditingController();
 
+  // Targeted notifiers keep search typing isolated from rebuilding the reader.
+  final ValueNotifier<String> _searchQueryNotifier = ValueNotifier<String>('');
+  final ValueNotifier<List<PersonalSearchHit>> _searchHitsNotifier =
+      ValueNotifier<List<PersonalSearchHit>>(const <PersonalSearchHit>[]);
+
   List<ReadingDocument> _documents = const <ReadingDocument>[];
   List<ReadingAnnotation> _annotations = const <ReadingAnnotation>[];
-  List<PersonalSearchHit> _searchHits = const <PersonalSearchHit>[];
 
   int? _selectedDocId;
   int _selectedSectionIndex = 0;
   bool _mobileReadingOpen = false;
   bool _searchVisible = false;
+  bool _notesPanelOpen = true;
   bool _loading = true;
   String? _error;
 
@@ -72,6 +83,8 @@ class _ReadingPageState extends State<ReadingPage> {
     _searchController.dispose();
     _inlineNoteController.dispose();
     _inlineQuoteController.dispose();
+    _searchQueryNotifier.dispose();
+    _searchHitsNotifier.dispose();
     super.dispose();
   }
 
@@ -125,13 +138,18 @@ class _ReadingPageState extends State<ReadingPage> {
 
   void _runSearch(String query) {
     final String trimmed = query.trim();
+    _searchQueryNotifier.value = trimmed;
     if (trimmed.isEmpty) {
-      setState(() => _searchHits = const <PersonalSearchHit>[]);
+      _searchHitsNotifier.value = const <PersonalSearchHit>[];
       return;
     }
-    final List<PersonalSearchHit> hits =
-        widget.service.searchDocumentsAndNotes(trimmed);
-    setState(() => _searchHits = hits);
+    _searchHitsNotifier.value = widget.service.searchDocumentsAndNotes(trimmed);
+  }
+
+  void _clearSearch() {
+    _searchController.clear();
+    _searchQueryNotifier.value = '';
+    _searchHitsNotifier.value = const <PersonalSearchHit>[];
   }
 
   void _openSearchHit(PersonalSearchHit hit) {
@@ -154,11 +172,8 @@ class _ReadingPageState extends State<ReadingPage> {
     for (final ReadingDocument doc in _documents) {
       if (doc.id == targetDocId) {
         _selectDocument(doc, openMobileReader: !widget.isDesktop);
-        setState(() {
-          _searchVisible = false;
-          _searchController.clear();
-          _searchHits = const <PersonalSearchHit>[];
-        });
+        _clearSearch();
+        setState(() => _searchVisible = false);
         break;
       }
     }
@@ -234,6 +249,19 @@ class _ReadingPageState extends State<ReadingPage> {
     });
   }
 
+  void _submitInlineNote() {
+    final String note = _inlineNoteController.text.trim();
+    if (note.isEmpty) {
+      return;
+    }
+    _addNoteForCurrentSection(
+      noteText: note,
+      quoteText: _inlineQuoteController.text.trim(),
+    );
+    _inlineNoteController.clear();
+    _inlineQuoteController.clear();
+  }
+
   void _deleteAnnotation(int annotationId) {
     final ReadingDocument? doc = _selectedDoc;
     if (doc == null) {
@@ -263,6 +291,7 @@ class _ReadingPageState extends State<ReadingPage> {
     if (doc == null) {
       return;
     }
+    final YunongTokens t = context.tokens;
     final String sectionHeading = doc.sections.isNotEmpty
         ? doc.sections[_selectedSectionIndex.clamp(0, doc.sections.length - 1)]
             .heading
@@ -271,6 +300,10 @@ class _ReadingPageState extends State<ReadingPage> {
     await showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
+      backgroundColor: t.surface,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(t.radiusL)),
+      ),
       builder: (BuildContext sheetContext) {
         return _MobileNotesSheet(
           sectionHeading: sectionHeading,
@@ -288,220 +321,94 @@ class _ReadingPageState extends State<ReadingPage> {
   @override
   Widget build(BuildContext context) {
     final YunongTokens t = context.tokens;
+    final bool showMobileBack = !widget.isDesktop && _mobileReadingOpen;
+
     return Material(
       color: t.canvasGradient == null ? t.canvas : Colors.transparent,
       child: SafeArea(
         bottom: false,
         child: Column(
           children: <Widget>[
-            _buildTopBar(context, t),
-            Divider(height: t.borderWidth, thickness: t.borderWidth, color: t.hairline),
-            if (_searchVisible) _buildSearchPanel(context, t),
+            WorkbenchHeader(
+              leading: showMobileBack
+                  ? IconButton(
+                      key: const Key('reading-mobile-back'),
+                      tooltip: ReadingS.backToList,
+                      icon: const Icon(Icons.arrow_back, size: 20),
+                      constraints:
+                          const BoxConstraints.tightFor(width: 38, height: 38),
+                      padding: EdgeInsets.zero,
+                      onPressed: () =>
+                          setState(() => _mobileReadingOpen = false),
+                    )
+                  : widget.statusLeading,
+              title: showMobileBack && _selectedDoc != null
+                  ? _selectedDoc!.title
+                  : ReadingS.pageTitle,
+              actions: <Widget>[
+                IconButton(
+                  key: const Key('reading-search-toggle'),
+                  tooltip: ReadingS.searchAction,
+                  icon: Icon(
+                    _searchVisible ? Icons.close : Icons.search,
+                    size: 20,
+                    color: _searchVisible ? t.accent : t.inkSoft,
+                  ),
+                  constraints:
+                      const BoxConstraints.tightFor(width: 38, height: 38),
+                  padding: EdgeInsets.zero,
+                  onPressed: () {
+                    setState(() {
+                      _searchVisible = !_searchVisible;
+                      if (!_searchVisible) {
+                        _clearSearch();
+                      }
+                    });
+                  },
+                ),
+                if (widget.isDesktop && _documents.isNotEmpty)
+                  IconButton(
+                    key: const Key('reading-notes-toggle'),
+                    tooltip: _notesPanelOpen
+                        ? ReadingS.hideNotesPanel
+                        : ReadingS.showNotesPanel,
+                    icon: Icon(
+                      _notesPanelOpen
+                          ? Icons.view_sidebar
+                          : Icons.view_sidebar_outlined,
+                      size: 19,
+                      color: _notesPanelOpen ? t.accent : t.inkSoft,
+                    ),
+                    constraints:
+                        const BoxConstraints.tightFor(width: 38, height: 38),
+                    padding: EdgeInsets.zero,
+                    onPressed: () =>
+                        setState(() => _notesPanelOpen = !_notesPanelOpen),
+                  ),
+                IconButton(
+                  key: const Key('reading-add-handout'),
+                  tooltip: ReadingS.addHandout,
+                  icon: Icon(Icons.add, size: 21, color: t.ink),
+                  constraints:
+                      const BoxConstraints.tightFor(width: 38, height: 38),
+                  padding: EdgeInsets.zero,
+                  onPressed: _openAddHandoutDialog,
+                ),
+              ],
+              trailing: widget.statusTrailing,
+            ),
+            if (_searchVisible)
+              _ReadingSearchPanel(
+                controller: _searchController,
+                queryNotifier: _searchQueryNotifier,
+                hitsNotifier: _searchHitsNotifier,
+                onChanged: _runSearch,
+                onClear: _clearSearch,
+                onOpenHit: _openSearchHit,
+              ),
             Expanded(child: _buildBody(context, t)),
           ],
         ),
-      ),
-    );
-  }
-
-  Widget _buildTopBar(BuildContext context, YunongTokens t) {
-    final bool showMobileBack = !widget.isDesktop && _mobileReadingOpen;
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 12),
-      child: SizedBox(
-        height: _topBarHeight,
-        child: Row(
-          children: <Widget>[
-            if (showMobileBack)
-              IconButton(
-                key: const Key('reading-mobile-back'),
-                tooltip: ReadingS.backToList,
-                icon: const Icon(Icons.arrow_back, size: 20),
-                constraints: const BoxConstraints.tightFor(width: 40, height: 40),
-                padding: EdgeInsets.zero,
-                onPressed: () => setState(() => _mobileReadingOpen = false),
-              )
-            else if (widget.statusLeading != null) ...<Widget>[
-              widget.statusLeading!,
-              const SizedBox(width: 6),
-            ],
-            Expanded(
-              child: Text(
-                showMobileBack && _selectedDoc != null
-                    ? _selectedDoc!.title
-                    : ReadingS.pageTitle,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  fontSize: t.bodySize + 2,
-                  fontWeight: t.titleWeight,
-                  color: t.ink,
-                ),
-              ),
-            ),
-            IconButton(
-              key: const Key('reading-search-toggle'),
-              tooltip: ReadingS.searchAction,
-              icon: Icon(
-                _searchVisible ? Icons.close : Icons.search,
-                size: 20,
-                color: t.inkSoft,
-              ),
-              constraints: const BoxConstraints.tightFor(width: 40, height: 40),
-              padding: EdgeInsets.zero,
-              onPressed: () {
-                setState(() {
-                  _searchVisible = !_searchVisible;
-                  if (!_searchVisible) {
-                    _searchController.clear();
-                    _searchHits = const <PersonalSearchHit>[];
-                  }
-                });
-              },
-            ),
-            IconButton(
-              key: const Key('reading-add-handout'),
-              tooltip: ReadingS.addHandout,
-              icon: Icon(Icons.add, size: 22, color: t.ink),
-              constraints: const BoxConstraints.tightFor(width: 40, height: 40),
-              padding: EdgeInsets.zero,
-              onPressed: _openAddHandoutDialog,
-            ),
-            if (widget.statusTrailing != null) ...<Widget>[
-              const SizedBox(width: 4),
-              widget.statusTrailing!,
-            ],
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildSearchPanel(BuildContext context, YunongTokens t) {
-    final String query = _searchController.text.trim();
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.fromLTRB(16, 10, 16, 12),
-      decoration: BoxDecoration(
-        color: t.surface,
-        border: Border(
-          bottom: BorderSide(color: t.hairline, width: t.borderWidth),
-        ),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        mainAxisSize: MainAxisSize.min,
-        children: <Widget>[
-          TextField(
-            key: const Key('reading-search-input'),
-            controller: _searchController,
-            onChanged: _runSearch,
-            decoration: InputDecoration(
-              hintText: ReadingS.searchHint,
-              prefixIcon: Icon(Icons.search, size: 18, color: t.inkSoft),
-              suffixIcon: query.isEmpty
-                  ? null
-                  : IconButton(
-                      tooltip: ReadingS.clearSearch,
-                      icon: const Icon(Icons.clear, size: 18),
-                      onPressed: () {
-                        _searchController.clear();
-                        _runSearch('');
-                      },
-                    ),
-            ),
-          ),
-          if (query.isNotEmpty) ...<Widget>[
-            const SizedBox(height: 8),
-            if (_searchHits.isEmpty)
-              Text(
-                ReadingS.emptySearchResult,
-                style: TextStyle(fontSize: t.metaSize + 1, color: t.inkSoft),
-              )
-            else ...<Widget>[
-              Text(
-                ReadingS.searchResultCount(_searchHits.length),
-                style: TextStyle(fontSize: t.metaSize, color: t.inkFaint),
-              ),
-              const SizedBox(height: 6),
-              ConstrainedBox(
-                constraints: const BoxConstraints(maxHeight: 180),
-                child: ListView.separated(
-                  shrinkWrap: true,
-                  itemCount: _searchHits.length,
-                  separatorBuilder: (_, __) => const SizedBox(height: 6),
-                  itemBuilder: (BuildContext context, int index) {
-                    final PersonalSearchHit hit = _searchHits[index];
-                    final String badge =
-                        hit.sourceType == ReadingService.noteSourceType
-                            ? ReadingS.searchHitNoteBadge
-                            : ReadingS.searchHitDocBadge;
-                    return InkWell(
-                      borderRadius: BorderRadius.circular(t.radiusS),
-                      onTap: () => _openSearchHit(hit),
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 8,
-                          vertical: 6,
-                        ),
-                        child: Row(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: <Widget>[
-                            Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 6,
-                                vertical: 2,
-                              ),
-                              decoration: BoxDecoration(
-                                color: t.accentWash,
-                                borderRadius: BorderRadius.circular(t.radiusS),
-                              ),
-                              child: Text(
-                                badge,
-                                style: TextStyle(
-                                  fontSize: t.metaSize,
-                                  color: t.ink,
-                                  fontWeight: FontWeight.w500,
-                                ),
-                              ),
-                            ),
-                            const SizedBox(width: 8),
-                            Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: <Widget>[
-                                  Text(
-                                    hit.title,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(
-                                      fontSize: t.bodySize - 1,
-                                      fontWeight: t.strongWeight,
-                                      color: t.ink,
-                                    ),
-                                  ),
-                                  Text(
-                                    hit.snippet,
-                                    maxLines: 2,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(
-                                      fontSize: t.metaSize + 1,
-                                      color: t.inkSoft,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    );
-                  },
-                ),
-              ),
-            ],
-          ],
-        ],
       ),
     );
   }
@@ -511,21 +418,13 @@ class _ReadingPageState extends State<ReadingPage> {
       return const Center(child: CircularProgressIndicator());
     }
     if (_error != null) {
-      return Center(
-        child: Padding(
-          padding: const EdgeInsets.all(24),
-          child: Text(
-            _error!,
-            style: TextStyle(
-              color: Theme.of(context).colorScheme.error,
-              fontSize: t.bodySize,
-            ),
-          ),
-        ),
+      return EmptyStateView(
+        icon: Icons.error_outline,
+        title: _error!,
       );
     }
     if (_documents.isEmpty) {
-      return _buildEmptyState(context, t);
+      return _buildEmptyState();
     }
 
     if (widget.isDesktop) {
@@ -536,96 +435,163 @@ class _ReadingPageState extends State<ReadingPage> {
         : _buildMobileDocList(context, t);
   }
 
-  Widget _buildEmptyState(BuildContext context, YunongTokens t) {
-    return Center(
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 380),
-        child: Padding(
-          padding: const EdgeInsets.all(24),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: <Widget>[
-              Icon(Icons.menu_book_outlined, size: 40, color: t.inkFaint),
-              const SizedBox(height: 16),
-              Text(
-                ReadingS.emptyDocumentsTitle,
-                style: TextStyle(
-                  fontSize: t.titleSize,
-                  fontWeight: t.titleWeight,
-                  color: t.ink,
-                ),
-              ),
-              const SizedBox(height: 8),
-              Text(
-                ReadingS.emptyDocumentsBody,
-                textAlign: TextAlign.center,
-                style: TextStyle(
-                  fontSize: t.bodySize,
-                  height: t.bodyHeight,
-                  color: t.inkSoft,
-                ),
-              ),
-              const SizedBox(height: 20),
-              FilledButton.icon(
-                key: const Key('reading-empty-add'),
-                onPressed: _openAddHandoutDialog,
-                icon: const Icon(Icons.add, size: 18),
-                label: const Text(ReadingS.addHandout),
-              ),
-            ],
-          ),
-        ),
+  Widget _buildEmptyState() {
+    return EmptyStateView(
+      icon: Icons.menu_book_outlined,
+      title: ReadingS.emptyDocumentsTitle,
+      subtitle: ReadingS.emptyDocumentsBody,
+      action: FilledButton.icon(
+        key: const Key('reading-empty-add'),
+        onPressed: _openAddHandoutDialog,
+        icon: const Icon(Icons.add, size: 18),
+        label: const Text(ReadingS.addHandout),
       ),
     );
   }
 
   Widget _buildDesktopSplit(BuildContext context, YunongTokens t) {
     final ReadingDocument? doc = _selectedDoc;
-    return Row(
-      key: const Key('reading-desktop-split'),
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: <Widget>[
-        SizedBox(
-          width: 280,
-          child: DecoratedBox(
-            decoration: BoxDecoration(
-              color: t.surface,
-              border: Border(
-                right: BorderSide(color: t.hairline, width: t.borderWidth),
-              ),
+    return LayoutBuilder(
+      builder: (BuildContext context, BoxConstraints constraints) {
+        final bool showSideNotesRail =
+            doc != null && _notesPanelOpen && constraints.maxWidth >= _threeColumnBreakpoint;
+        final bool showStackedNotes =
+            doc != null && _notesPanelOpen && constraints.maxWidth < _threeColumnBreakpoint;
+
+        return Row(
+          key: const Key('reading-desktop-split'),
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
+            _buildLeftRail(context, t, doc),
+            Expanded(
+              child: doc == null
+                  ? const EmptyStateView(
+                      icon: Icons.menu_book_outlined,
+                      title: ReadingS.noDocumentSelected,
+                    )
+                  : _buildReaderCanvas(
+                      context,
+                      t,
+                      doc,
+                      showAskAiButton: true,
+                      showStackedAnnotations: showStackedNotes,
+                    ),
             ),
-            child: ListView(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 14),
-              children: <Widget>[
-                _sectionLabel(t, ReadingS.documentsHeader),
-                const SizedBox(height: 8),
-                for (final ReadingDocument item in _documents)
-                  _buildDocumentTile(
-                    context,
-                    t,
-                    item,
-                    selected: item.id == _selectedDocId,
-                    onTap: () => _selectDocument(item),
-                  ),
-                if (doc != null && doc.sections.isNotEmpty) ...<Widget>[
-                  const SizedBox(height: 18),
-                  Divider(color: t.hairline, height: 1, thickness: t.borderWidth),
-                  const SizedBox(height: 14),
-                  _sectionLabel(t, ReadingS.outlineHeader),
-                  const SizedBox(height: 8),
-                  for (final ReadingSection sec in doc.sections)
-                    _buildOutlineTile(t, sec),
-                ],
-              ],
-            ),
+            if (showSideNotesRail) _buildRightNotesRail(t),
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _buildLeftRail(
+    BuildContext context,
+    YunongTokens t,
+    ReadingDocument? doc,
+  ) {
+    return SizedBox(
+      width: _leftRailWidth,
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: t.surface,
+          border: Border(
+            right: BorderSide(color: t.hairline, width: t.borderWidth),
           ),
         ),
-        Expanded(
-          child: doc == null
-              ? _buildEmptyState(context, t)
-              : _buildReaderPane(context, t, doc, showInlineAnnotations: true),
+        child: ListView(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 16),
+          children: <Widget>[
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+              child: _sectionLabel(t, ReadingS.documentsHeader),
+            ),
+            const SizedBox(height: 8),
+            for (final ReadingDocument item in _documents)
+              RepaintBoundary(
+                child: _buildDocumentTile(
+                  context,
+                  t,
+                  item,
+                  selected: item.id == _selectedDocId,
+                  onTap: () => _selectDocument(item),
+                ),
+              ),
+            if (doc != null && doc.sections.isNotEmpty) ...<Widget>[
+              const SizedBox(height: 18),
+              Divider(color: t.hairline, height: 1, thickness: t.borderWidth),
+              const SizedBox(height: 16),
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 8),
+                child: _sectionLabel(t, ReadingS.outlineHeader),
+              ),
+              const SizedBox(height: 8),
+              for (final ReadingSection sec in doc.sections)
+                RepaintBoundary(child: _buildOutlineTile(t, sec)),
+            ],
+          ],
         ),
-      ],
+      ),
+    );
+  }
+
+  Widget _buildRightNotesRail(YunongTokens t) {
+    return SizedBox(
+      width: _rightRailWidth,
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: t.surface,
+          border: Border(
+            left: BorderSide(color: t.hairline, width: t.borderWidth),
+          ),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 16, 16, 12),
+              child: Row(
+                children: <Widget>[
+                  Expanded(
+                    child: _sectionLabel(t, ReadingS.annotationsHeader),
+                  ),
+                  StatusPill(
+                    label: ReadingS.noteCount(_annotations.length),
+                    tone: StatusTone.neutral,
+                    showDot: false,
+                  ),
+                ],
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 14),
+              child: _buildInlineNoteComposer(t, compactStacked: true),
+            ),
+            Divider(color: t.hairline, height: 1, thickness: t.borderWidth),
+            Expanded(
+              child: _annotations.isEmpty
+                  ? const EmptyStateView(
+                      icon: Icons.edit_note_outlined,
+                      title: ReadingS.emptyNotesTitle,
+                      subtitle: ReadingS.emptyNotes,
+                    )
+                  : ListView.separated(
+                      padding: const EdgeInsets.all(14),
+                      itemCount: _annotations.length,
+                      separatorBuilder: (_, __) => const SizedBox(height: 10),
+                      itemBuilder: (BuildContext context, int index) {
+                        return RepaintBoundary(
+                          child: _buildAnnotationCard(
+                            t,
+                            _annotations[index],
+                            onSurfaceRail: true,
+                          ),
+                        );
+                      },
+                    ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 
@@ -637,13 +603,15 @@ class _ReadingPageState extends State<ReadingPage> {
       separatorBuilder: (_, __) => const SizedBox(height: 10),
       itemBuilder: (BuildContext context, int index) {
         final ReadingDocument doc = _documents[index];
-        return _buildDocumentTile(
-          context,
-          t,
-          doc,
-          selected: doc.id == _selectedDocId,
-          bordered: true,
-          onTap: () => _selectDocument(doc, openMobileReader: true),
+        return RepaintBoundary(
+          child: _buildDocumentTile(
+            context,
+            t,
+            doc,
+            selected: doc.id == _selectedDocId,
+            bordered: true,
+            onTap: () => _selectDocument(doc, openMobileReader: true),
+          ),
         );
       },
     );
@@ -657,56 +625,44 @@ class _ReadingPageState extends State<ReadingPage> {
     return Column(
       key: const Key('reading-mobile-reader'),
       children: <Widget>[
-        if (doc.sections.length > 1)
-          SizedBox(
-            height: 44,
-            child: ListView.separated(
-              scrollDirection: Axis.horizontal,
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
-              itemCount: doc.sections.length,
-              separatorBuilder: (_, __) => const SizedBox(width: 8),
-              itemBuilder: (BuildContext context, int index) {
-                final ReadingSection sec = doc.sections[index];
-                final bool active = index == _selectedSectionIndex;
-                return ChoiceChip(
-                  label: Text(sec.heading),
-                  selected: active,
-                  onSelected: (_) =>
-                      setState(() => _selectedSectionIndex = index),
-                );
-              },
-            ),
-          ),
         Expanded(
-          child: _buildReaderPane(context, t, doc, showInlineAnnotations: false),
+          child: _buildReaderCanvas(
+            context,
+            t,
+            doc,
+            showAskAiButton: false,
+            showStackedAnnotations: false,
+          ),
         ),
-        Container(
-          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+        DecoratedBox(
           decoration: BoxDecoration(
             color: t.surface,
             border: Border(
               top: BorderSide(color: t.hairline, width: t.borderWidth),
             ),
           ),
-          child: Row(
-            children: <Widget>[
-              OutlinedButton.icon(
-                key: const Key('reading-mobile-notes-btn'),
-                onPressed: _openMobileNotesSheet,
-                icon: const Icon(Icons.edit_note_outlined, size: 18),
-                label: Text(
-                  '${ReadingS.annotationsHeader} (${_annotations.length})',
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+            child: Row(
+              children: <Widget>[
+                OutlinedButton.icon(
+                  key: const Key('reading-mobile-notes-btn'),
+                  onPressed: _openMobileNotesSheet,
+                  icon: const Icon(Icons.edit_note_outlined, size: 18),
+                  label: Text(
+                    '${ReadingS.annotationsHeader} (${_annotations.length})',
+                  ),
                 ),
-              ),
-              const Spacer(),
-              if (widget.onAskAi != null)
-                FilledButton.icon(
-                  key: const Key('reading-ask-ai-btn'),
-                  onPressed: _askAiForCurrentSection,
-                  icon: const Icon(Icons.auto_awesome_outlined, size: 16),
-                  label: const Text(ReadingS.askAi),
-                ),
-            ],
+                const Spacer(),
+                if (widget.onAskAi != null)
+                  FilledButton.tonalIcon(
+                    key: const Key('reading-ask-ai-btn'),
+                    onPressed: _askAiForCurrentSection,
+                    icon: const Icon(Icons.auto_awesome_outlined, size: 16),
+                    label: const Text(ReadingS.askAi),
+                  ),
+              ],
+            ),
           ),
         ),
       ],
@@ -725,57 +681,67 @@ class _ReadingPageState extends State<ReadingPage> {
         doc.courseTag.isEmpty ? ReadingS.uncategorizedCourse : doc.courseTag;
     return Padding(
       padding: const EdgeInsets.only(bottom: 4),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(t.radiusS),
-        onTap: onTap,
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
-          decoration: BoxDecoration(
-            color: selected
-                ? t.accentWash
-                : (bordered ? t.surface : Colors.transparent),
-            borderRadius: BorderRadius.circular(t.radiusS),
-            border: bordered
-                ? Border.all(color: t.hairline, width: t.borderWidth)
-                : null,
-          ),
-          child: Row(
-            children: <Widget>[
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: <Widget>[
-                    Text(
-                      doc.title,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: t.bodySize,
-                        fontWeight: selected ? t.strongWeight : FontWeight.w500,
-                        color: t.ink,
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          borderRadius: BorderRadius.circular(t.radiusS),
+          onTap: onTap,
+          child: AnimatedContainer(
+            duration: t.fast,
+            curve: t.ease,
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+            decoration: BoxDecoration(
+              color: selected
+                  ? t.accentWash
+                  : (bordered ? t.surface : Colors.transparent),
+              borderRadius: BorderRadius.circular(t.radiusS),
+              border: bordered
+                  ? Border.all(
+                      color: selected ? t.accent.withValues(alpha: 0.35) : t.hairline,
+                      width: t.borderWidth,
+                    )
+                  : null,
+            ),
+            child: Row(
+              children: <Widget>[
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      Text(
+                        doc.title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: t.bodySize - 0.5,
+                          fontWeight:
+                              selected ? t.strongWeight : FontWeight.w500,
+                          color: selected ? t.accent : t.ink,
+                        ),
                       ),
-                    ),
-                    const SizedBox(height: 2),
-                    Text(
-                      '$courseLabel · ${ReadingS.sectionCount(doc.sections.length)}',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: t.metaSize,
-                        color: t.inkSoft,
+                      const SizedBox(height: 3),
+                      Text(
+                        '$courseLabel · ${ReadingS.sectionCount(doc.sections.length)}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: t.metaSize,
+                          color: t.inkSoft,
+                        ),
                       ),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
-              ),
-              IconButton(
-                tooltip: ReadingS.deleteDocument,
-                icon: Icon(Icons.delete_outline, size: 18, color: t.inkFaint),
-                constraints: const BoxConstraints.tightFor(width: 32, height: 32),
-                padding: EdgeInsets.zero,
-                onPressed: () => _confirmDeleteDocument(doc),
-              ),
-            ],
+                IconButton(
+                  tooltip: ReadingS.deleteDocument,
+                  icon: Icon(Icons.delete_outline, size: 17, color: t.inkFaint),
+                  constraints:
+                      const BoxConstraints.tightFor(width: 30, height: 30),
+                  padding: EdgeInsets.zero,
+                  onPressed: () => _confirmDeleteDocument(doc),
+                ),
+              ],
+            ),
           ),
         ),
       ),
@@ -785,36 +751,45 @@ class _ReadingPageState extends State<ReadingPage> {
   Widget _buildOutlineTile(YunongTokens t, ReadingSection section) {
     final bool active = section.index == _selectedSectionIndex;
     final double leftIndent =
-        section.level <= 1 ? 8 : (section.level == 2 ? 18 : 26);
-    return InkWell(
-      borderRadius: BorderRadius.circular(t.radiusS),
-      onTap: () => setState(() => _selectedSectionIndex = section.index),
-      child: Container(
-        width: double.infinity,
-        padding: EdgeInsets.fromLTRB(leftIndent, 7, 8, 7),
-        decoration: BoxDecoration(
-          color: active ? t.accentWash : Colors.transparent,
+        section.level <= 1 ? 10 : (section.level == 2 ? 20 : 28);
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 2),
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
           borderRadius: BorderRadius.circular(t.radiusS),
-        ),
-        child: Text(
-          section.heading,
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: TextStyle(
-            fontSize: t.bodySize - 1,
-            fontWeight: active ? t.strongWeight : FontWeight.w400,
-            color: active ? t.ink : t.inkSoft,
+          onTap: () => setState(() => _selectedSectionIndex = section.index),
+          child: AnimatedContainer(
+            duration: t.fast,
+            curve: t.ease,
+            width: double.infinity,
+            padding: EdgeInsets.fromLTRB(leftIndent, 7, 10, 7),
+            decoration: BoxDecoration(
+              color: active ? t.accentWash : Colors.transparent,
+              borderRadius: BorderRadius.circular(t.radiusS),
+            ),
+            child: Text(
+              section.heading,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: t.bodySize - 1,
+                fontWeight: active ? t.strongWeight : FontWeight.w400,
+                color: active ? t.accent : t.inkSoft,
+              ),
+            ),
           ),
         ),
       ),
     );
   }
 
-  Widget _buildReaderPane(
+  Widget _buildReaderCanvas(
     BuildContext context,
     YunongTokens t,
     ReadingDocument doc, {
-    required bool showInlineAnnotations,
+    required bool showAskAiButton,
+    required bool showStackedAnnotations,
   }) {
     final ReadingSection? section = doc.sections.isEmpty
         ? null
@@ -822,66 +797,85 @@ class _ReadingPageState extends State<ReadingPage> {
     final List<String> terms = section != null && section.keyTerms.isNotEmpty
         ? section.keyTerms
         : doc.keyTerms;
+    final String bodyMarkdown = section != null && section.content.isNotEmpty
+        ? section.content
+        : doc.body;
 
     return SingleChildScrollView(
-      padding: EdgeInsets.symmetric(
-        horizontal: widget.isDesktop ? 28 : 16,
-        vertical: 20,
-      ),
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 780),
+      child: CenteredContentColumn(
+        maxWidth: _readingMaxWidth,
+        padding: EdgeInsets.symmetric(
+          horizontal: widget.isDesktop ? 32 : 18,
+          vertical: widget.isDesktop ? 26 : 18,
+        ),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: <Widget>[
-            // Header row
-            Wrap(
-              spacing: 12,
-              runSpacing: 8,
-              crossAxisAlignment: WrapCrossAlignment.center,
-              alignment: WrapAlignment.spaceBetween,
+            // Section navigation pills when document has multiple sections
+            if (doc.sections.length > 1) ...<Widget>[
+              _buildSectionNavPills(t, doc.sections),
+              const SizedBox(height: 20),
+            ],
+            // Reading header row
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: <Widget>[
-                Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: <Widget>[
-                    if (doc.courseTag.isNotEmpty)
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      if (doc.courseTag.isNotEmpty) ...<Widget>[
+                        StatusPill(
+                          label: doc.courseTag,
+                          tone: StatusTone.neutral,
+                          showDot: false,
+                        ),
+                        const SizedBox(height: 10),
+                      ],
                       Text(
-                        doc.courseTag,
+                        section?.heading ?? doc.title,
                         style: TextStyle(
-                          fontSize: t.metaSize,
-                          letterSpacing: t.metaLetterSpacing,
-                          color: t.inkSoft,
-                          fontWeight: FontWeight.w500,
+                          fontSize: t.titleSize + 4,
+                          fontWeight: t.titleWeight,
+                          fontFamily: t.displayFontFamily,
+                          height: 1.3,
+                          color: t.ink,
                         ),
                       ),
-                    const SizedBox(height: 4),
-                    Text(
-                      section?.heading ?? doc.title,
-                      style: TextStyle(
-                        fontSize: t.titleSize + 2,
-                        fontWeight: t.titleWeight,
-                        fontFamily: t.displayFontFamily,
-                        color: t.ink,
-                      ),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
-                if (showInlineAnnotations && widget.onAskAi != null)
-                  FilledButton.icon(
+                if (showAskAiButton && widget.onAskAi != null) ...<Widget>[
+                  const SizedBox(width: 14),
+                  FilledButton.tonalIcon(
                     key: const Key('reading-ask-ai-btn'),
                     onPressed: _askAiForCurrentSection,
+                    style: FilledButton.styleFrom(
+                      backgroundColor: t.accentWash,
+                      foregroundColor: t.accent,
+                      elevation: 0,
+                    ),
                     icon: const Icon(Icons.auto_awesome_outlined, size: 16),
                     label: const Text(ReadingS.askAi),
                   ),
+                ],
               ],
             ),
             if (terms.isNotEmpty) ...<Widget>[
-              const SizedBox(height: 16),
-              _sectionLabel(t, ReadingS.keyTermsHeader),
-              const SizedBox(height: 8),
+              const SizedBox(height: 18),
               Wrap(
                 spacing: 8,
-                runSpacing: 6,
+                runSpacing: 8,
+                crossAxisAlignment: WrapCrossAlignment.center,
                 children: <Widget>[
+                  Text(
+                    ReadingS.keyTermsHeader,
+                    style: TextStyle(
+                      fontSize: t.metaSize,
+                      fontWeight: FontWeight.w600,
+                      color: t.inkFaint,
+                    ),
+                  ),
                   for (final String term in terms)
                     Container(
                       padding: const EdgeInsets.symmetric(
@@ -889,17 +883,14 @@ class _ReadingPageState extends State<ReadingPage> {
                         vertical: 4,
                       ),
                       decoration: BoxDecoration(
-                        color: t.surface,
-                        borderRadius: BorderRadius.circular(t.radiusS),
-                        border: Border.all(
-                          color: t.hairline,
-                          width: t.borderWidth,
-                        ),
+                        color: t.surfaceAlt,
+                        borderRadius: BorderRadius.circular(999),
                       ),
                       child: Text(
                         term,
                         style: TextStyle(
-                          fontSize: t.metaSize + 1,
+                          fontSize: t.metaSize + 0.5,
+                          fontWeight: FontWeight.w500,
                           color: t.ink,
                         ),
                       ),
@@ -907,36 +898,57 @@ class _ReadingPageState extends State<ReadingPage> {
                 ],
               ),
             ],
-            const SizedBox(height: 20),
-            SelectableText(
-              section != null && section.content.isNotEmpty
-                  ? section.content
-                  : doc.body,
-              style: TextStyle(
-                fontSize: t.bodySize + 0.5,
-                height: t.bodyHeight,
-                color: t.bodyText,
+            const SizedBox(height: 22),
+            Divider(color: t.hairline, height: 1, thickness: t.borderWidth),
+            const SizedBox(height: 22),
+            RepaintBoundary(
+              child: LiteMarkdownView(
+                data: bodyMarkdown,
+                selectable: true,
+                baseStyle: TextStyle(
+                  fontSize: t.bodySize + 0.5,
+                  height: t.bodyHeight + 0.08,
+                  color: t.bodyText,
+                ),
               ),
             ),
-            if (showInlineAnnotations) ...<Widget>[
-              const SizedBox(height: 28),
-              Divider(color: t.hairline, thickness: t.borderWidth),
-              const SizedBox(height: 16),
-              _sectionLabel(
-                t,
-                '${ReadingS.annotationsHeader} · ${ReadingS.noteCount(_annotations.length)}',
+            if (showStackedAnnotations) ...<Widget>[
+              const SizedBox(height: 32),
+              Divider(color: t.hairline, height: 1, thickness: t.borderWidth),
+              const SizedBox(height: 20),
+              Row(
+                children: <Widget>[
+                  Expanded(
+                    child: _sectionLabel(t, ReadingS.annotationsHeader),
+                  ),
+                  StatusPill(
+                    label: ReadingS.noteCount(_annotations.length),
+                    tone: StatusTone.neutral,
+                    showDot: false,
+                  ),
+                ],
               ),
-              const SizedBox(height: 12),
-              _buildInlineNoteComposer(t),
               const SizedBox(height: 14),
+              _buildInlineNoteComposer(t, compactStacked: false),
+              const SizedBox(height: 16),
               if (_annotations.isEmpty)
-                Text(
-                  ReadingS.emptyNotes,
-                  style: TextStyle(fontSize: t.bodySize - 1, color: t.inkSoft),
+                const EmptyStateView(
+                  icon: Icons.edit_note_outlined,
+                  title: ReadingS.emptyNotesTitle,
+                  subtitle: ReadingS.emptyNotes,
                 )
               else
                 for (final ReadingAnnotation item in _annotations)
-                  _buildAnnotationRow(t, item),
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 10),
+                    child: RepaintBoundary(
+                      child: _buildAnnotationCard(
+                        t,
+                        item,
+                        onSurfaceRail: false,
+                      ),
+                    ),
+                  ),
             ],
           ],
         ),
@@ -944,7 +956,98 @@ class _ReadingPageState extends State<ReadingPage> {
     );
   }
 
-  Widget _buildInlineNoteComposer(YunongTokens t) {
+  Widget _buildSectionNavPills(YunongTokens t, List<ReadingSection> sections) {
+    return SingleChildScrollView(
+      scrollDirection: Axis.horizontal,
+      child: Row(
+        children: <Widget>[
+          for (int i = 0; i < sections.length; i++) ...<Widget>[
+            if (i > 0) const SizedBox(width: 8),
+            RepaintBoundary(
+              child: Material(
+                color: Colors.transparent,
+                child: InkWell(
+                  borderRadius: BorderRadius.circular(999),
+                  onTap: () => setState(() => _selectedSectionIndex = i),
+                  child: AnimatedContainer(
+                    duration: t.fast,
+                    curve: t.ease,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 6,
+                    ),
+                    decoration: BoxDecoration(
+                      color: i == _selectedSectionIndex
+                          ? t.accentWash
+                          : t.surfaceAlt,
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                    child: Text(
+                      sections[i].heading,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: t.metaSize + 1,
+                        fontWeight: i == _selectedSectionIndex
+                            ? t.strongWeight
+                            : FontWeight.w500,
+                        color: i == _selectedSectionIndex
+                            ? t.accent
+                            : t.inkSoft,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildInlineNoteComposer(
+    YunongTokens t, {
+    required bool compactStacked,
+  }) {
+    if (compactStacked) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          TextField(
+            key: const Key('reading-inline-quote-input'),
+            controller: _inlineQuoteController,
+            style: TextStyle(fontSize: t.bodySize - 1, color: t.ink),
+            decoration: const InputDecoration(
+              hintText: ReadingS.fieldQuote,
+              isDense: true,
+            ),
+          ),
+          const SizedBox(height: 8),
+          TextField(
+            key: const Key('reading-inline-note-input'),
+            controller: _inlineNoteController,
+            minLines: 2,
+            maxLines: 4,
+            style: TextStyle(fontSize: t.bodySize - 0.5, color: t.ink),
+            decoration: const InputDecoration(
+              hintText: ReadingS.fieldNoteHint,
+              isDense: true,
+            ),
+          ),
+          const SizedBox(height: 10),
+          Align(
+            alignment: Alignment.centerRight,
+            child: FilledButton(
+              key: const Key('reading-inline-note-save'),
+              onPressed: _submitInlineNote,
+              child: const Text(ReadingS.addNote),
+            ),
+          ),
+        ],
+      );
+    }
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
@@ -953,6 +1056,7 @@ class _ReadingPageState extends State<ReadingPage> {
           controller: _inlineQuoteController,
           decoration: const InputDecoration(
             hintText: ReadingS.fieldQuote,
+            isDense: true,
           ),
         ),
         const SizedBox(height: 8),
@@ -964,24 +1068,14 @@ class _ReadingPageState extends State<ReadingPage> {
                 controller: _inlineNoteController,
                 decoration: const InputDecoration(
                   hintText: ReadingS.fieldNoteHint,
+                  isDense: true,
                 ),
               ),
             ),
-            const SizedBox(width: 8),
+            const SizedBox(width: 10),
             FilledButton(
               key: const Key('reading-inline-note-save'),
-              onPressed: () {
-                final String note = _inlineNoteController.text.trim();
-                if (note.isEmpty) {
-                  return;
-                }
-                _addNoteForCurrentSection(
-                  noteText: note,
-                  quoteText: _inlineQuoteController.text.trim(),
-                );
-                _inlineNoteController.clear();
-                _inlineQuoteController.clear();
-              },
+              onPressed: _submitInlineNote,
               child: const Text(ReadingS.addNote),
             ),
           ],
@@ -990,61 +1084,84 @@ class _ReadingPageState extends State<ReadingPage> {
     );
   }
 
-  Widget _buildAnnotationRow(YunongTokens t, ReadingAnnotation item) {
-    return Container(
-      margin: const EdgeInsets.only(bottom: 10),
-      padding: const EdgeInsets.all(12),
+  Widget _buildAnnotationCard(
+    YunongTokens t,
+    ReadingAnnotation item, {
+    required bool onSurfaceRail,
+  }) {
+    return DecoratedBox(
       decoration: BoxDecoration(
-        color: t.surface,
-        borderRadius: BorderRadius.circular(t.radiusS),
+        color: onSurfaceRail ? t.canvas : t.surface,
+        borderRadius: BorderRadius.circular(t.radiusM),
         border: Border.all(color: t.hairline, width: t.borderWidth),
       ),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: <Widget>[
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: <Widget>[
-                Text(
-                  item.sectionTitle,
-                  style: TextStyle(
-                    fontSize: t.metaSize,
-                    color: t.inkSoft,
-                    fontWeight: FontWeight.w500,
-                  ),
-                ),
-                if (item.quote.isNotEmpty) ...<Widget>[
-                  const SizedBox(height: 4),
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
                   Text(
-                    item.quote,
+                    item.sectionTitle,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
                     style: TextStyle(
-                      fontSize: t.bodySize - 1,
-                      fontStyle: FontStyle.italic,
-                      color: t.inkSoft,
+                      fontSize: t.metaSize,
+                      color: t.inkFaint,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                  if (item.quote.isNotEmpty) ...<Widget>[
+                    const SizedBox(height: 8),
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.fromLTRB(10, 6, 10, 6),
+                      decoration: BoxDecoration(
+                        color: t.surfaceAlt.withValues(alpha: 0.7),
+                        border: Border(
+                          left: BorderSide(color: t.accent, width: 2.5),
+                        ),
+                        borderRadius: const BorderRadius.only(
+                          topRight: Radius.circular(6),
+                          bottomRight: Radius.circular(6),
+                        ),
+                      ),
+                      child: Text(
+                        item.quote,
+                        style: TextStyle(
+                          fontSize: t.bodySize - 1,
+                          fontStyle: FontStyle.italic,
+                          height: 1.45,
+                          color: t.inkSoft,
+                        ),
+                      ),
+                    ),
+                  ],
+                  const SizedBox(height: 8),
+                  Text(
+                    item.note,
+                    style: TextStyle(
+                      fontSize: t.bodySize - 0.5,
+                      height: t.bodyHeight,
+                      color: t.ink,
                     ),
                   ),
                 ],
-                const SizedBox(height: 4),
-                Text(
-                  item.note,
-                  style: TextStyle(
-                    fontSize: t.bodySize,
-                    height: t.bodyHeight,
-                    color: t.ink,
-                  ),
-                ),
-              ],
+              ),
             ),
-          ),
-          IconButton(
-            tooltip: ReadingS.deleteNote,
-            icon: Icon(Icons.close, size: 16, color: t.inkFaint),
-            constraints: const BoxConstraints.tightFor(width: 30, height: 30),
-            padding: EdgeInsets.zero,
-            onPressed: () => _deleteAnnotation(item.id),
-          ),
-        ],
+            const SizedBox(width: 4),
+            IconButton(
+              tooltip: ReadingS.deleteNote,
+              icon: Icon(Icons.close, size: 15, color: t.inkFaint),
+              constraints: const BoxConstraints.tightFor(width: 28, height: 28),
+              padding: EdgeInsets.zero,
+              onPressed: () => _deleteAnnotation(item.id),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -1057,6 +1174,180 @@ class _ReadingPageState extends State<ReadingPage> {
         fontWeight: FontWeight.w600,
         letterSpacing: t.metaLetterSpacing,
         color: t.inkSoft,
+      ),
+    );
+  }
+}
+
+/// Isolated search panel driven by [ValueNotifier]s so typing never triggers
+/// rebuilds of the reading canvas or document list.
+class _ReadingSearchPanel extends StatelessWidget {
+  const _ReadingSearchPanel({
+    required this.controller,
+    required this.queryNotifier,
+    required this.hitsNotifier,
+    required this.onChanged,
+    required this.onClear,
+    required this.onOpenHit,
+  });
+
+  final TextEditingController controller;
+  final ValueNotifier<String> queryNotifier;
+  final ValueNotifier<List<PersonalSearchHit>> hitsNotifier;
+  final ValueChanged<String> onChanged;
+  final VoidCallback onClear;
+  final ValueChanged<PersonalSearchHit> onOpenHit;
+
+  @override
+  Widget build(BuildContext context) {
+    final YunongTokens t = context.tokens;
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: t.surface,
+        border: Border(
+          bottom: BorderSide(color: t.hairline, width: t.borderWidth),
+        ),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 10, 16, 12),
+        child: ValueListenableBuilder<String>(
+          valueListenable: queryNotifier,
+          builder: (BuildContext context, String query, _) {
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                TextField(
+                  key: const Key('reading-search-input'),
+                  controller: controller,
+                  onChanged: onChanged,
+                  decoration: InputDecoration(
+                    hintText: ReadingS.searchHint,
+                    isDense: true,
+                    prefixIcon: Icon(Icons.search, size: 18, color: t.inkSoft),
+                    suffixIcon: query.isEmpty
+                        ? null
+                        : IconButton(
+                            tooltip: ReadingS.clearSearch,
+                            icon: const Icon(Icons.clear, size: 18),
+                            onPressed: onClear,
+                          ),
+                  ),
+                ),
+                if (query.isNotEmpty)
+                  ValueListenableBuilder<List<PersonalSearchHit>>(
+                    valueListenable: hitsNotifier,
+                    builder: (
+                      BuildContext context,
+                      List<PersonalSearchHit> hits,
+                      _,
+                    ) {
+                      if (hits.isEmpty) {
+                        return Padding(
+                          padding: const EdgeInsets.only(top: 10),
+                          child: Text(
+                            ReadingS.emptySearchResult,
+                            style: TextStyle(
+                              fontSize: t.metaSize + 1,
+                              color: t.inkSoft,
+                            ),
+                          ),
+                        );
+                      }
+                      return Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          const SizedBox(height: 10),
+                          Text(
+                            ReadingS.searchResultCount(hits.length),
+                            style: TextStyle(
+                              fontSize: t.metaSize,
+                              color: t.inkFaint,
+                            ),
+                          ),
+                          const SizedBox(height: 6),
+                          ConstrainedBox(
+                            constraints: const BoxConstraints(maxHeight: 190),
+                            child: ListView.separated(
+                              shrinkWrap: true,
+                              itemCount: hits.length,
+                              separatorBuilder: (_, __) =>
+                                  const SizedBox(height: 4),
+                              itemBuilder: (BuildContext context, int index) {
+                                final PersonalSearchHit hit = hits[index];
+                                final bool isNote = hit.sourceType ==
+                                    ReadingService.noteSourceType;
+                                return RepaintBoundary(
+                                  child: InkWell(
+                                    borderRadius:
+                                        BorderRadius.circular(t.radiusS),
+                                    onTap: () => onOpenHit(hit),
+                                    child: Padding(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 8,
+                                        vertical: 7,
+                                      ),
+                                      child: Row(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
+                                        children: <Widget>[
+                                          StatusPill(
+                                            label: isNote
+                                                ? ReadingS.searchHitNoteBadge
+                                                : ReadingS.searchHitDocBadge,
+                                            tone: isNote
+                                                ? StatusTone.neutral
+                                                : StatusTone.accent,
+                                            showDot: false,
+                                          ),
+                                          const SizedBox(width: 10),
+                                          Expanded(
+                                            child: Column(
+                                              crossAxisAlignment:
+                                                  CrossAxisAlignment.start,
+                                              children: <Widget>[
+                                                Text(
+                                                  hit.title,
+                                                  maxLines: 1,
+                                                  overflow:
+                                                      TextOverflow.ellipsis,
+                                                  style: TextStyle(
+                                                    fontSize: t.bodySize - 1,
+                                                    fontWeight: t.strongWeight,
+                                                    color: t.ink,
+                                                  ),
+                                                ),
+                                                const SizedBox(height: 2),
+                                                Text(
+                                                  hit.snippet,
+                                                  maxLines: 2,
+                                                  overflow:
+                                                      TextOverflow.ellipsis,
+                                                  style: TextStyle(
+                                                    fontSize: t.metaSize + 1,
+                                                    color: t.inkSoft,
+                                                  ),
+                                                ),
+                                              ],
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                                );
+                              },
+                            ),
+                          ),
+                        ],
+                      );
+                    },
+                  ),
+              ],
+            );
+          },
+        ),
       ),
     );
   }
@@ -1236,24 +1527,49 @@ class _MobileNotesSheetState extends State<_MobileNotesSheet> {
     final YunongTokens t = context.tokens;
     return Padding(
       padding: EdgeInsets.fromLTRB(
-        16,
-        16,
-        16,
-        MediaQuery.of(context).viewInsets.bottom + 16,
+        18,
+        10,
+        18,
+        MediaQuery.of(context).viewInsets.bottom + 18,
       ),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
-          Text(
-            '${ReadingS.quickNoteSheetTitle} · ${widget.sectionHeading}',
-            style: TextStyle(
-              fontSize: t.bodySize + 2,
-              fontWeight: t.titleWeight,
-              color: t.ink,
+          Center(
+            child: Container(
+              width: 36,
+              height: 4,
+              decoration: BoxDecoration(
+                color: t.hairline,
+                borderRadius: BorderRadius.circular(999),
+              ),
             ),
           ),
-          const SizedBox(height: 12),
+          const SizedBox(height: 14),
+          Row(
+            children: <Widget>[
+              Expanded(
+                child: Text(
+                  '${ReadingS.quickNoteSheetTitle} · ${widget.sectionHeading}',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: t.bodySize + 1.5,
+                    fontWeight: t.titleWeight,
+                    color: t.ink,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              StatusPill(
+                label: ReadingS.noteCount(_items.length),
+                tone: StatusTone.neutral,
+                showDot: false,
+              ),
+            ],
+          ),
+          const SizedBox(height: 14),
           Row(
             children: <Widget>[
               Expanded(
@@ -1262,6 +1578,7 @@ class _MobileNotesSheetState extends State<_MobileNotesSheet> {
                   controller: _noteController,
                   decoration: const InputDecoration(
                     hintText: ReadingS.fieldNoteHint,
+                    isDense: true,
                   ),
                 ),
               ),
@@ -1283,59 +1600,68 @@ class _MobileNotesSheetState extends State<_MobileNotesSheet> {
               ),
             ),
           ],
-          const SizedBox(height: 12),
+          const SizedBox(height: 14),
           if (_items.isEmpty)
-            Padding(
-              padding: const EdgeInsets.symmetric(vertical: 12),
-              child: Text(
-                ReadingS.emptyNotes,
-                style: TextStyle(fontSize: t.bodySize - 1, color: t.inkSoft),
-              ),
+            const EmptyStateView(
+              icon: Icons.edit_note_outlined,
+              title: ReadingS.emptyNotesTitle,
+              subtitle: ReadingS.emptyNotes,
             )
           else
             ConstrainedBox(
-              constraints: const BoxConstraints(maxHeight: 240),
+              constraints: const BoxConstraints(maxHeight: 260),
               child: ListView.separated(
                 shrinkWrap: true,
                 itemCount: _items.length,
                 separatorBuilder: (_, __) => const SizedBox(height: 8),
                 itemBuilder: (BuildContext context, int index) {
                   final ReadingAnnotation item = _items[index];
-                  return Container(
-                    padding: const EdgeInsets.all(10),
-                    decoration: BoxDecoration(
-                      color: t.surface,
-                      borderRadius: BorderRadius.circular(t.radiusS),
-                      border: Border.all(
-                        color: t.hairline,
-                        width: t.borderWidth,
+                  return RepaintBoundary(
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        color: t.canvas,
+                        borderRadius: BorderRadius.circular(t.radiusS),
+                        border: Border.all(
+                          color: t.hairline,
+                          width: t.borderWidth,
+                        ),
                       ),
-                    ),
-                    child: Row(
-                      children: <Widget>[
-                        Expanded(
-                          child: Text(
-                            item.note,
-                            style: TextStyle(
-                              fontSize: t.bodySize,
-                              color: t.ink,
+                      child: Padding(
+                        padding: const EdgeInsets.all(12),
+                        child: Row(
+                          children: <Widget>[
+                            Expanded(
+                              child: Text(
+                                item.note,
+                                style: TextStyle(
+                                  fontSize: t.bodySize,
+                                  height: t.bodyHeight,
+                                  color: t.ink,
+                                ),
+                              ),
                             ),
-                          ),
+                            IconButton(
+                              tooltip: ReadingS.deleteNote,
+                              icon: Icon(
+                                Icons.close,
+                                size: 15,
+                                color: t.inkFaint,
+                              ),
+                              constraints: const BoxConstraints.tightFor(
+                                width: 28,
+                                height: 28,
+                              ),
+                              padding: EdgeInsets.zero,
+                              onPressed: () {
+                                widget.onDelete(item.id);
+                                setState(
+                                  () => _items = widget.loadAnnotations(),
+                                );
+                              },
+                            ),
+                          ],
                         ),
-                        IconButton(
-                          tooltip: ReadingS.deleteNote,
-                          icon: Icon(Icons.close, size: 16, color: t.inkFaint),
-                          constraints: const BoxConstraints.tightFor(
-                            width: 30,
-                            height: 30,
-                          ),
-                          padding: EdgeInsets.zero,
-                          onPressed: () {
-                            widget.onDelete(item.id);
-                            setState(() => _items = widget.loadAnnotations());
-                          },
-                        ),
-                      ],
+                      ),
                     ),
                   );
                 },

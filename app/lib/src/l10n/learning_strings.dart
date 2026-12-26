@@ -80,6 +80,10 @@ class ReadingS {
   static const String validationNoteRequired = '请填写批注内容';
   static const String loadError = '读取讲义失败，请稍后重试';
   static const String quickNoteSheetTitle = '本节批注';
+  static const String showNotesPanel = '显示批注栏';
+  static const String hideNotesPanel = '收起批注栏';
+  static const String emptyNotesTitle = '暂无伴读批注';
+  static const String noDocumentSelected = '请选择一份讲义开始阅读';
 
   static String sectionCount(int count) => '$count 节';
   static String noteCount(int count) => '$count 条批注';
@@ -103,6 +107,7 @@ class TutorS {
   const TutorS._();
 
   static const String pageTitle = '分步助教';
+  static const String refreshTooltip = '刷新数据';
   static const String tabGuided = '分步解题';
   static const String tabQuiz = '互动自测';
   static const String tabMistakes = '错题与掌握度';
@@ -111,6 +116,8 @@ class TutorS {
   static const String mobileDesktopHint = '移动端聚焦错题复习与轻量速测；完整四步引导工作台请在桌面端使用。';
 
   // Guided solver
+  static const String guidedSetupTitle = '提出问题';
+  static const String guidedStepsTitle = '四阶段启发引导';
   static const String guidedIntro = '输入知识点与题目，系统按四阶段循序渐进给出提示，先思考再揭示下一步。';
   static const String fieldTopic = '知识点 / 课程主题';
   static const String fieldTopicHint = '例如：光合作用光反应 / 线性代数特征值';
@@ -209,10 +216,16 @@ class TutorS {
   static const String mistakeBookTitle = '错题本';
   static const String markMastered = '已掌握';
   static const String markReviewAgain = '仍需复习';
+  static const String emptyMasteryTitle = '暂无掌握度记录';
   static const String emptyMastery = '完成一次自测后，这里会展示各知识点掌握度与薄弱主题。';
+  static const String emptyMistakesTitle = '暂无待复习错题';
   static const String emptyMistakes = '当前没有待复习错题，保持得很好。';
   static const String reviewKindMistake = '错题';
   static const String reviewKindWeakTopic = '薄弱点';
+
+  static String masteryTopicsSummary(int count) => '已追踪 $count 个知识点';
+  static String pendingMistakesSummary(int count) => '待复习 $count 题';
+  static String averageMasteryLabel(int pct) => '平均掌握度 $pct%';
 
   static String masteryStats(int pct, int correct, int attempts) =>
       '掌握度 $pct% · 正确 $correct/$attempts';
