@@ -4,6 +4,7 @@
 // 消息列表与输入区拆成独立 widget，后续整体换主题不需要改逻辑。
 
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -11,6 +12,7 @@ import 'package:flutter/services.dart';
 
 import '../theme/glass_panel.dart';
 import '../theme/yunong_tokens.dart';
+import '../ui/markdown_view.dart';
 
 import '../core/app_paths.dart';
 import '../core/auth_service.dart';
@@ -39,8 +41,9 @@ import '../l10n/strings.dart';
 /// 让 Key 落到系统安全存储、永不回显。本轮的 UI 已经按"不回显"设计。
 /// 一条气泡。
 class ChatBubble {
-  ChatBubble({required this.fromUser, required this.text})
-      : isTool = false,
+  ChatBubble({required this.fromUser, required String text})
+      : textNotifier = ValueNotifier<String>(text),
+        isTool = false,
         toolName = null,
         toolArgs = null,
         toolStatus = ToolCallStatus.ok,
@@ -57,11 +60,13 @@ class ChatBubble {
     this.toolSummary,
     this.toolError,
   })  : fromUser = false,
-        text = '',
+        textNotifier = ValueNotifier<String>(''),
         isTool = true;
 
   final bool fromUser;
-  String text;
+  final ValueNotifier<String> textNotifier;
+  String get text => textNotifier.value;
+  set text(String v) => textNotifier.value = v;
   final bool isTool;
   final String? toolName;
   final String? toolArgs;
@@ -69,6 +74,8 @@ class ChatBubble {
   ToolCallStatus toolStatus;
   String? toolSummary;
   String? toolError;
+
+  void dispose() => textNotifier.dispose();
 }
 
 /// 会话页。
@@ -195,9 +202,14 @@ class ChatPageState extends State<ChatPage> {
   List<LocalSearchHit> _localHits = const <LocalSearchHit>[];
   final TextEditingController _localQuery = TextEditingController();
   final TextEditingController _input = TextEditingController();
+  final FocusNode _inputFocus = FocusNode();
+  final ValueNotifier<bool> _inputFocused = ValueNotifier<bool>(false);
   final ScrollController _scroll = ScrollController();
+  final ValueNotifier<bool> _showScrollToBottom = ValueNotifier<bool>(false);
 
   final List<ChatBubble> _bubbles = <ChatBubble>[];
+  final StringBuffer _pendingDelta = StringBuffer();
+  Timer? _deltaFlushTimer;
   ChatStream? _stream;
   StreamSubscription<ChatEvent>? _streamSub;
   Timer? _watchdogTimer;
@@ -222,6 +234,8 @@ class ChatPageState extends State<ChatPage> {
     widget.chatSettings?.addListener(_onSharedSettingsChanged);
     _providers.addListener(_onProviderStoreChanged);
     widget.externalPromptNotifier?.addListener(_onExternalPromptChanged);
+    _inputFocus.addListener(_onInputFocusChanged);
+    _scroll.addListener(_onScrollChanged);
     _consumeExternalPromptIfPresent(notify: false);
     unawaited(_refreshKeyStatus());
     // t123：供应商列表（与设置页同一份存储）；未加载过时触发一次加载
@@ -242,6 +256,74 @@ class ChatPageState extends State<ChatPage> {
     }
   }
 
+  void _onInputFocusChanged() {
+    if (_inputFocused.value != _inputFocus.hasFocus) {
+      _inputFocused.value = _inputFocus.hasFocus;
+    }
+  }
+
+  void _onScrollChanged() {
+    if (!_scroll.hasClients) {
+      return;
+    }
+    final ScrollPosition pos = _scroll.position;
+    final bool away = (pos.maxScrollExtent - pos.pixels) > 120;
+    if (_showScrollToBottom.value != away) {
+      _showScrollToBottom.value = away;
+    }
+  }
+
+  bool get _isNearBottom {
+    if (!_scroll.hasClients) {
+      return true;
+    }
+    final ScrollPosition pos = _scroll.position;
+    return (pos.maxScrollExtent - pos.pixels) <= 120;
+  }
+
+  void _autoScrollIfNearBottom() {
+    if (!_isNearBottom) {
+      return;
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_scroll.hasClients) {
+        return;
+      }
+      if (_isNearBottom) {
+        _scroll.jumpTo(_scroll.position.maxScrollExtent);
+      }
+    });
+  }
+
+  void _disposeBubbles() {
+    for (final ChatBubble bubble in _bubbles) {
+      bubble.dispose();
+    }
+    _bubbles.clear();
+  }
+
+  void _flushPendingDelta() {
+    _deltaFlushTimer?.cancel();
+    _deltaFlushTimer = null;
+    if (_pendingDelta.isEmpty) {
+      return;
+    }
+    final String chunk = _pendingDelta.toString();
+    _pendingDelta.clear();
+    if (!mounted) {
+      return;
+    }
+    if (_bubbles.isEmpty || _bubbles.last.fromUser || _bubbles.last.isTool) {
+      setState(() {
+        _bubbles.add(ChatBubble(fromUser: false, text: chunk));
+      });
+    } else {
+      // 只通知尾条气泡的 ValueListenableBuilder，零整页 setState 重建。
+      _bubbles.last.text += chunk;
+    }
+    _autoScrollIfNearBottom();
+  }
+
   void _onExternalPromptChanged() {
     _consumeExternalPromptIfPresent(notify: true);
   }
@@ -257,27 +339,37 @@ class ChatPageState extends State<ChatPage> {
       selection: TextSelection.collapsed(offset: text.length),
     );
     widget.onExternalPromptConsumed?.call();
-    if (notify && mounted) {
-      setState(() {});
-    }
   }
 
   @override
   void dispose() {
-    _cancelActiveStream();
+    _cancelActiveStream(flushPending: false);
+    _disposeBubbles();
     widget.chatSettings?.removeListener(_onSharedSettingsChanged);
     _providers.removeListener(_onProviderStoreChanged);
     widget.externalPromptNotifier?.removeListener(_onExternalPromptChanged);
+    _inputFocus.removeListener(_onInputFocusChanged);
+    _scroll.removeListener(_onScrollChanged);
     if (widget.providerStore == null) {
       _providers.dispose();
     }
     _localQuery.dispose();
     _input.dispose();
+    _inputFocus.dispose();
+    _inputFocused.dispose();
     _scroll.dispose();
+    _showScrollToBottom.dispose();
     super.dispose();
   }
 
-  void _cancelActiveStream() {
+  void _cancelActiveStream({bool flushPending = false}) {
+    if (flushPending) {
+      _flushPendingDelta();
+    } else {
+      _deltaFlushTimer?.cancel();
+      _deltaFlushTimer = null;
+      _pendingDelta.clear();
+    }
     _streamGen += 1;
     _watchdogTimer?.cancel();
     _watchdogTimer = null;
@@ -428,6 +520,7 @@ class ChatPageState extends State<ChatPage> {
       _promptTokens = null;
       _completionTokens = null;
     });
+    _showScrollToBottom.value = false;
     _scrollToBottom();
 
     final List<ChatTurn> history = _bubbles
@@ -492,6 +585,26 @@ class ChatPageState extends State<ChatPage> {
         sawEvent = true;
         _watchdogTimer?.cancel();
         _watchdogTimer = null;
+
+        if (event.kind == ChatEventKind.delta) {
+          if (_slowHint != null) {
+            setState(() => _slowHint = null);
+          }
+          final String chunk = event.text ?? '';
+          if (chunk.isNotEmpty) {
+            _pendingDelta.write(chunk);
+            if (_deltaFlushTimer == null || !_deltaFlushTimer!.isActive) {
+              _deltaFlushTimer = Timer(
+                const Duration(milliseconds: 32),
+                _flushPendingDelta,
+              );
+            }
+          }
+          return;
+        }
+
+        // 任何非 delta 事件前先同步刷出已累积文本，保证时序不乱。
+        _flushPendingDelta();
         setState(() {
           if (_slowHint != null) {
             _slowHint = null;
@@ -503,26 +616,13 @@ class ChatPageState extends State<ChatPage> {
                 _toolsEnabled = event.toolsEnabled ?? _toolsEnabled;
                 _tools = event.tools ?? _tools;
               }
-            case ChatEventKind.delta:
-              final String chunk = event.text ?? '';
-              if (chunk.isNotEmpty) {
-                // 工具卡片之后再收到 assistant delta 时必须新建一条文本气泡，
-                // 避免写入 ToolCallCard 气泡导致回复不可见。
-                if (_bubbles.isEmpty ||
-                    _bubbles.last.fromUser ||
-                    _bubbles.last.isTool) {
-                  _bubbles.add(ChatBubble(fromUser: false, text: chunk));
-                } else {
-                  _bubbles.last.text += chunk;
-                }
-              }
             case ChatEventKind.toolCall:
               // 如果工具调用前只是一个空占位气泡，先移除它避免留下孤立的 “…”
               if (_bubbles.isNotEmpty &&
                   !_bubbles.last.fromUser &&
                   !_bubbles.last.isTool &&
                   _bubbles.last.text.isEmpty) {
-                _bubbles.removeLast();
+                _bubbles.removeLast().dispose();
               }
               _bubbles.add(ChatBubble.tool(
                 toolName: event.toolName ?? 'tool',
@@ -555,17 +655,19 @@ class ChatPageState extends State<ChatPage> {
             case ChatEventKind.error:
               _error = describeChatError(event.errorCode);
             case ChatEventKind.done:
+            case ChatEventKind.delta:
               break;
             default:
               break;
           }
         });
-        _scrollToBottom();
+        _autoScrollIfNearBottom();
       },
       onDone: () {
         if (gen != _streamGen) {
           return;
         }
+        _flushPendingDelta();
         _watchdogTimer?.cancel();
         _watchdogTimer = null;
         _streamSub = null;
@@ -581,6 +683,7 @@ class ChatPageState extends State<ChatPage> {
         if (gen != _streamGen) {
           return;
         }
+        _flushPendingDelta();
         _watchdogTimer?.cancel();
         _watchdogTimer = null;
         _streamSub = null;
@@ -597,7 +700,7 @@ class ChatPageState extends State<ChatPage> {
   }
 
   void _stop() {
-    _cancelActiveStream();
+    _cancelActiveStream(flushPending: true);
     setState(() {
       _streaming = false;
       _slowHint = null;
@@ -665,9 +768,10 @@ class ChatPageState extends State<ChatPage> {
       return;
     }
     // 必须先取消正在进行的流并重置流状态，再清空气泡列表，防止迟到帧在空列表上抛 StateError。
-    _cancelActiveStream();
+    _cancelActiveStream(flushPending: false);
+    _showScrollToBottom.value = false;
     setState(() {
-      _bubbles.clear();
+      _disposeBubbles();
       _promptTokens = 0;
       _completionTokens = 0;
       _error = null;
@@ -927,8 +1031,8 @@ class ChatPageState extends State<ChatPage> {
             unawaited(_refreshSearchStatus());
           },
           statusLabel: _streaming
-              ? '正在生成…'
-              : (_channelState.ready ? '就绪' : _channelState.reason),
+              ? ChatS.statusStreaming
+              : (_channelState.ready ? ChatS.statusReady : _channelState.reason),
           searchLabel: _searchStatus.display,
           keyLabel: _keyStatus.display,
           keyDegraded: _keyStatus.degraded,
@@ -1079,86 +1183,163 @@ class ChatPageState extends State<ChatPage> {
         Expanded(
           child: _bubbles.isEmpty
               ? _EmptyState(onPick: _fillInput)
-
-              : ListView.builder(
-                  controller: _scroll,
-                  padding: const EdgeInsets.all(12),
-                  itemCount: _bubbles.length,
-                  itemBuilder: (BuildContext context, int index) {
-                    final bubble = _bubbles[index];
-                    if (bubble.isTool) {
-        return ToolCallCard(
-          toolName: bubble.toolName ?? '',
-          status: bubble.toolStatus,
-          args: bubble.toolArgs,
-          summary: bubble.toolSummary,
-          errorText: bubble.toolError,
-        );
-      }
-      return _MessageBubble(bubble: bubble);
-                  },
+              : Stack(
+                  children: <Widget>[
+                    LayoutBuilder(
+                      builder: (BuildContext context, BoxConstraints box) {
+                        final double hPad = box.maxWidth >= 600 ? 20 : 12;
+                        return ListView.builder(
+                          controller: _scroll,
+                          padding: EdgeInsets.fromLTRB(hPad, 16, hPad, 20),
+                          itemCount: _bubbles.length,
+                          itemBuilder: (BuildContext context, int index) {
+                            final ChatBubble bubble = _bubbles[index];
+                            final Widget content = bubble.isTool
+                                ? ToolCallCard(
+                                    toolName: bubble.toolName ?? '',
+                                    status: bubble.toolStatus,
+                                    args: bubble.toolArgs,
+                                    summary: bubble.toolSummary,
+                                    errorText: bubble.toolError,
+                                  )
+                                : _MessageBubble(bubble: bubble);
+                            return RepaintBoundary(
+                              child: Center(
+                                child: ConstrainedBox(
+                                  constraints: const BoxConstraints(maxWidth: 780),
+                                  child: content,
+                                ),
+                              ),
+                            );
+                          },
+                        );
+                      },
+                    ),
+                    ValueListenableBuilder<bool>(
+                      valueListenable: _showScrollToBottom,
+                      builder: (BuildContext context, bool show, Widget? _) {
+                        if (!show) {
+                          return const SizedBox.shrink();
+                        }
+                        final YunongTokens tokens = context.tokens;
+                        return Positioned(
+                          bottom: 12,
+                          left: 0,
+                          right: 0,
+                          child: Center(
+                            child: Material(
+                              color: tokens.surface,
+                              elevation: 0,
+                              shape: StadiumBorder(
+                                side: BorderSide(
+                                  color: tokens.controlBorder,
+                                  width: tokens.borderWidth,
+                                ),
+                              ),
+                              child: InkWell(
+                                key: const Key('chat-scroll-bottom'),
+                                customBorder: const StadiumBorder(),
+                                onTap: () {
+                                  _showScrollToBottom.value = false;
+                                  _scrollToBottom();
+                                },
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 12,
+                                    vertical: 6,
+                                  ),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: <Widget>[
+                                      Icon(
+                                        Icons.arrow_downward,
+                                        size: 14,
+                                        color: tokens.inkSoft,
+                                      ),
+                                      const SizedBox(width: 4),
+                                      Text(
+                                        UiS.scrollToBottom,
+                                        style: theme.textTheme.labelMedium
+                                            ?.copyWith(color: tokens.ink),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        );
+                      },
+                    ),
+                  ],
                 ),
         ),
 
-        // B（深蓝玻璃）下输入条是一块玻璃：这是**全屏第二层也是最后一层** BackdropFilter。
-        // A/C 没有玻璃 token，这里退回普通 Padding，不产生任何模糊。
-        //
-        // t132：**两条分支结构必须一致** —— 之前玻璃分支只放 `_composer()`，
-        // 导致深蓝玻璃主题缺少 provider/模型/effort 选择器（阻塞问题二）。
-        // 现在选择器与发送按钮一起放进 `_composer()` 自己的 Row，两条分支都不会漏。
-        // t174：窄屏把输入区外层 padding 收到 4（宽度全部让给输入框）。
-        if (context.tokens.glass != null)
-          Builder(builder: (BuildContext ctx) {
-            final bool narrowHere = MediaQuery.sizeOf(ctx).width < 600;
-            return Padding(
-              padding: EdgeInsets.fromLTRB(narrowHere ? 4 : 12, 4, narrowHere ? 4 : 12, 12),
-              child: GlassPanel(
-                role: GlassRole.composer,
-                padding: const EdgeInsets.all(8),
-                child: _composer(),
+        // 居中限宽（780px）呼吸感输入区；开启玻璃档位时用 GlassPanel 包裹。
+        Builder(builder: (BuildContext ctx) {
+          final YunongTokens tokens = ctx.tokens;
+          final bool narrowHere = MediaQuery.sizeOf(ctx).width < 600;
+          final double hPad = narrowHere ? 12 : 20;
+          final Widget composer = _composer(compact: narrowHere);
+          return Padding(
+            padding: EdgeInsets.fromLTRB(hPad, 6, hPad, narrowHere ? 10 : 16),
+            child: Center(
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 780),
+                child: tokens.glass != null
+                    ? GlassPanel(
+                        role: GlassRole.composer,
+                        padding: const EdgeInsets.all(6),
+                        child: composer,
+                      )
+                    : composer,
               ),
-            );
-          })
-        else
-          Builder(builder: (BuildContext ctx) {
-            final bool narrowHere = MediaQuery.sizeOf(ctx).width < 600;
-            return Padding(
-              padding: EdgeInsets.fromLTRB(narrowHere ? 4 : 12, 4, narrowHere ? 4 : 12, 12),
-              child: _composer(),
-            );
-          }),
+            ),
+          );
+        }),
       ],
     );
   }
 
-  /// 把建议 chip 的文案填进输入框（不直接发送——用户还能改）。
+  /// 把建议 chip 的文案填进输入框（不直接发送——用户还能改），不触发整页 setState。
   void _fillInput(String text) {
-    setState(() {
-      _input.text = text;
-      _input.selection = TextSelection.collapsed(offset: text.length);
-    });
+    _input.value = TextEditingValue(
+      text: text,
+      selection: TextSelection.collapsed(offset: text.length),
+    );
   }
 
-  /// composer（t172）：**一个圆角容器内**装 `[输入框] [provider/model] [↑]`。
-  ///
-  /// owner 反馈了两点：① provider 以前是个填充按钮、发送是文字按钮，都很丑；
-  /// ② 三块是并排的独立控件，不像聊天应用的输入区。
-  Widget _composer() {
+  /// composer：居中呼吸感圆角输入条，聚焦边框与发送态均由 ValueNotifier 局部刷新。
+  Widget _composer({required bool compact}) {
     final YunongTokens tokens = context.tokens;
-    // t174：窄屏优先保证输入框宽度 —— 收紧边距、provider 只留模型名/⌄。
-    final bool compact = MediaQuery.sizeOf(context).width < 600;
-    // 未就绪（没 Key/没 Provider）或正在流式输出时置灰；空文本仍可点，由 `_send()` 内部拦截。
     final bool canSend = !_streaming && _channelState.ready;
-    return Container(
-      key: const Key('composer'),
-      // t182：用 minHeight 而不是固定 height —— 单行 52，多行自然长高（固定高度会把首行顶到上沿）
-      margin: EdgeInsets.fromLTRB(compact ? 0 : 12, 8, compact ? 0 : 12, 12),
-      constraints: const BoxConstraints(minHeight: 52),
-      decoration: BoxDecoration(
-        color: tokens.surface,
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: tokens.hairline),
-      ),
+
+    return ValueListenableBuilder<bool>(
+      valueListenable: _inputFocused,
+      builder: (BuildContext context, bool focused, Widget? child) {
+        return AnimatedContainer(
+          key: const Key('composer'),
+          duration: tokens.fast,
+          curve: tokens.ease,
+          constraints: const BoxConstraints(minHeight: 54),
+          padding: EdgeInsets.fromLTRB(
+            compact ? 14 : 16,
+            10,
+            compact ? 8 : 10,
+            10,
+          ),
+          decoration: BoxDecoration(
+            color: tokens.surface,
+            borderRadius: BorderRadius.circular(tokens.radiusL),
+            border: Border.all(
+              color: focused ? tokens.focusRing : tokens.controlBorder,
+              width: tokens.borderWidth,
+            ),
+            boxShadow: tokens.shadowFloat,
+          ),
+          child: child,
+        );
+      },
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.center,
         children: <Widget>[
@@ -1168,19 +1349,19 @@ class ChatPageState extends State<ChatPage> {
               child: TextField(
                 key: const Key('composer-input'),
                 controller: _input,
+                focusNode: _inputFocus,
                 minLines: 1,
-                maxLines: 4,
-                onChanged: (_) => setState(() {}),
+                maxLines: 5,
                 onSubmitted: (_) => _send(),
-                style: const TextStyle(fontSize: 14),
-                // t2：不再用 `forceStrutHeight: true, height: 1.0` 硬压行盒——
-                // 那会把真实字体（尤其中文/回退字体）的字形挤到行盒上沿，视觉偏上。
-                // 交给字体自身度量 + textAlignVertical.center 垂直居中即可。
+                style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                      fontSize: 14.5,
+                      color: tokens.ink,
+                    ),
                 textAlignVertical: TextAlignVertical.center,
-                // t174：单行输入只占 ~20px（否则 composer 会被默认内边距撑到 80+）
-                decoration: const InputDecoration(
+                decoration: InputDecoration(
                   hintText: ChatS.inputHint,
-                  // t182：内部不再有填充色（整条 composer 只有外层一层底色）
+                  hintMaxLines: 1,
+                  hintStyle: TextStyle(color: tokens.inkFaint, fontSize: 14),
                   filled: false,
                   isDense: true,
                   isCollapsed: true,
@@ -1192,8 +1373,7 @@ class ChatPageState extends State<ChatPage> {
               ),
             ),
           ),
-          const SizedBox(width: 8),
-          // 「文字 + 折角」：DeepSeek V4.1 Flash  Default ⌄（无填充、无边框）
+          SizedBox(width: compact ? 6 : 8),
           Flexible(
             flex: 0,
             child: ModelSelector(
@@ -1217,14 +1397,22 @@ class ChatPageState extends State<ChatPage> {
               },
             ),
           ),
-          const SizedBox(width: 8),
-          // 圆形发送键：实心圆 + 白色向上箭头，直径 36，无文字
-          _RoundActionButton(
-            key: _streaming ? const Key('stop-button') : const Key('send-button'),
-            icon: _streaming ? Icons.stop : Icons.arrow_upward,
-            onPressed: _streaming ? _stop : (canSend ? _send : null),
-            background: _streaming || canSend ? tokens.accent : tokens.surfaceAlt,
-            foreground: _streaming || canSend ? Colors.white : tokens.inkSoft,
+          SizedBox(width: compact ? 6 : 8),
+          // 只有发送/停止按钮随打字局部刷新，彻底消除打字时的整页 setState。
+          ValueListenableBuilder<TextEditingValue>(
+            valueListenable: _input,
+            builder: (BuildContext context, TextEditingValue value, Widget? _) {
+              final bool hasText = value.text.trim().isNotEmpty;
+              final bool highlight = _streaming || (canSend && hasText);
+              return _RoundActionButton(
+                key: _streaming ? const Key('stop-button') : const Key('send-button'),
+                tooltip: _streaming ? ChatS.stopTooltip : ChatS.sendTooltip,
+                icon: _streaming ? Icons.stop : Icons.arrow_upward,
+                onPressed: _streaming ? _stop : (canSend ? _send : null),
+                background: highlight ? tokens.accent : tokens.surfaceAlt,
+                foreground: highlight ? tokens.onAccent : tokens.inkSoft,
+              );
+            },
           ),
         ],
       ),
@@ -1240,16 +1428,18 @@ class _RoundActionButton extends StatelessWidget {
     required this.onPressed,
     required this.background,
     required this.foreground,
+    this.tooltip,
   });
 
   final IconData icon;
   final VoidCallback? onPressed;
   final Color background;
   final Color foreground;
+  final String? tooltip;
 
   @override
   Widget build(BuildContext context) {
-    return SizedBox(
+    final Widget button = SizedBox(
       width: 36,
       height: 36,
       child: Material(
@@ -1258,33 +1448,22 @@ class _RoundActionButton extends StatelessWidget {
         clipBehavior: Clip.antiAlias,
         child: InkWell(
           onTap: onPressed,
-          child: Icon(icon, size: 20, color: foreground),
+          child: Icon(icon, size: 19, color: foreground),
         ),
       ),
     );
+    if (tooltip == null) {
+      return button;
+    }
+    return Tooltip(message: tooltip!, child: button);
   }
 }
 
-/// 空态（三套主题**结构一致**：问候 + 一句副标题 + 建议 chip）。
-///
-/// 教训（t97）：这里曾经放过一个"深色引文块"金句，只存在于 C 主题。
-/// ① 三套主题结构不一致 → 它不是空态设计，而是某主题的独占装饰；
-/// ② 空态的任务是"让人知道能干什么"，不是展示金句；
-/// ③ 深色墨块视觉重量压过真正的引导（问候 + chip）。
-///
-/// 现在：**整簇贴着输入框锚定在下方**。删掉装饰后页面不空——重心落在
-/// "输入框 + 建议 chip"这两个要操作的对象上，中间的留白是有意的呼吸区。
+/// 空态（三套主题结构一致：居中呼吸感问候 + 副标题 + 柔和建议胶囊）。
 class _EmptyState extends StatelessWidget {
   const _EmptyState({required this.onPick});
 
   final ValueChanged<String> onPick;
-
-  static const List<String> _suggestions = <String>[
-    '第 8 周哪天最累？',
-    '把课表导出成日历',
-    '这门课的考核方式',
-    '这学期一共几门课？',
-  ];
 
   @override
   Widget build(BuildContext context) {
@@ -1293,32 +1472,31 @@ class _EmptyState extends StatelessWidget {
 
     return Center(
       child: SingleChildScrollView(
-        padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 16),
+        padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 24),
         child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 560),
+          constraints: const BoxConstraints(maxWidth: 640),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.center,
             children: <Widget>[
               Text(
-                '今天想从哪儿开始？',
+                ChatS.emptyHeadline,
                 textAlign: TextAlign.center,
-                style: theme.textTheme.displaySmall,
+                style: theme.textTheme.displaySmall?.copyWith(color: t.ink),
               ),
-              const SizedBox(height: 8),
+              const SizedBox(height: 10),
               Text(
-                '问点什么吧——课表、成绩、校园生活都行。',
+                ChatS.emptySubtitle,
                 textAlign: TextAlign.center,
                 style: theme.textTheme.bodyMedium?.copyWith(color: t.inkSoft),
               ),
-              const SizedBox(height: 16),
-              // 用 chip 的数量与排布补密度（而不是加装饰）；窄窗自动换行
+              const SizedBox(height: 22),
               Wrap(
                 alignment: WrapAlignment.center,
                 spacing: 8,
                 runSpacing: 8,
                 children: <Widget>[
-                  for (final String text in _suggestions)
+                  for (final String text in ChatS.v2Suggestions)
                     _SuggestionChip(label: text, onTap: () => onPick(text)),
                 ],
               ),
@@ -1329,7 +1507,8 @@ class _EmptyState extends StatelessWidget {
     );
   }
 }
-/// 建议 chip：环形阴影（不占布局）而不是边框。
+
+/// 建议 chip：1px 细线边框 + 柔和表面填充。
 class _SuggestionChip extends StatelessWidget {
   const _SuggestionChip({required this.label, required this.onTap});
 
@@ -1340,18 +1519,22 @@ class _SuggestionChip extends StatelessWidget {
   Widget build(BuildContext context) {
     final YunongTokens t = context.tokens;
     return Material(
-      color: Colors.transparent,
+      color: t.surface,
+      shape: StadiumBorder(
+        side: BorderSide(color: t.hairline, width: t.borderWidth),
+      ),
+      clipBehavior: Clip.antiAlias,
       child: InkWell(
         onTap: onTap,
-        borderRadius: BorderRadius.circular(999),
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 7),
-          decoration: BoxDecoration(
-            color: t.surface,
-            borderRadius: BorderRadius.circular(999),
-            boxShadow: ringShadow(t.hairline),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+          child: Text(
+            label,
+            style: Theme.of(context)
+                .textTheme
+                .bodySmall
+                ?.copyWith(color: t.inkSoft),
           ),
-          child: Text(label, style: Theme.of(context).textTheme.bodySmall),
         ),
       ),
     );
@@ -1368,63 +1551,174 @@ class _MessageBubble extends StatelessWidget {
     final ThemeData theme = Theme.of(context);
     final YunongTokens t = context.tokens;
     final bool isUser = bubble.fromUser;
-    final String text = bubble.text.isEmpty ? '…' : bubble.text;
 
-    // C（书本质感）走"书页"排版：助手回答是正文（无气泡、无背景），
-    // 用户提问是右上角的页边批注。其它主题保持聊天气泡。
-    if (t.bookLayout) {
-      if (isUser) {
-        return Align(
-          alignment: Alignment.centerRight,
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 520),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.end,
-              children: <Widget>[
-                Text(
-                  '你 · 提问',
-                  style: theme.textTheme.labelSmall?.copyWith(
-                    color: t.inkFaint,
-                    letterSpacing: 1.8,
-                    fontWeight: FontWeight.w600,
+    return ValueListenableBuilder<String>(
+      valueListenable: bubble.textNotifier,
+      builder: (BuildContext context, String rawText, Widget? _) {
+        final String displayText = rawText.isEmpty ? '…' : rawText;
+
+        if (isUser) {
+          if (t.bookLayout) {
+            return Padding(
+              padding: const EdgeInsets.symmetric(vertical: 10),
+              child: Align(
+                alignment: Alignment.centerRight,
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 560),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.end,
+                    children: <Widget>[
+                      Text(
+                        UiS.userLabel,
+                        style: theme.textTheme.labelSmall?.copyWith(
+                          color: t.inkFaint,
+                          letterSpacing: 1.4,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      const SizedBox(height: 5),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 10,
+                        ),
+                        decoration: BoxDecoration(
+                          color: t.accentWash,
+                          borderRadius: BorderRadius.circular(t.radiusL),
+                        ),
+                        child: Text(
+                          displayText,
+                          style: theme.textTheme.bodyMedium?.copyWith(
+                            fontFamily: t.displayFontFamily,
+                            fontStyle: FontStyle.italic,
+                            color: t.bodyText,
+                          ),
+                        ),
+                      ),
+                    ],
                   ),
                 ),
-                const SizedBox(height: 6),
-                Text(
-                  text,
-                  textAlign: TextAlign.right,
-                  style: theme.textTheme.bodyMedium?.copyWith(
-                    fontFamily: t.displayFontFamily,
-                    fontStyle: FontStyle.italic,
-                    color: t.bodyText,
+              ),
+            );
+          }
+
+          return LayoutBuilder(
+            builder: (BuildContext context, BoxConstraints constraints) {
+              final double maxBubbleWidth =
+                  math.min(600, constraints.maxWidth * 0.78);
+              return Padding(
+                padding: const EdgeInsets.symmetric(vertical: 6),
+                child: Align(
+                  alignment: Alignment.centerRight,
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(maxWidth: maxBubbleWidth),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 14,
+                        vertical: 10,
+                      ),
+                      decoration: BoxDecoration(
+                        color: t.accentWash,
+                        borderRadius: BorderRadius.circular(t.radiusL),
+                      ),
+                      child: Text(
+                        displayText,
+                        style: theme.textTheme.bodyMedium?.copyWith(
+                          color: t.ink,
+                        ),
+                      ),
+                    ),
                   ),
                 ),
-              ],
-            ),
+              );
+            },
+          );
+        }
+
+        // 助手回复：文档流排版 + LiteMarkdownView + 顶部轻元信息与一键复制。
+        return Padding(
+          padding: EdgeInsets.fromLTRB(t.bookLayout ? 8 : 0, 10, 0, 14),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              Row(
+                children: <Widget>[
+                  Container(
+                    width: 6,
+                    height: 6,
+                    decoration: BoxDecoration(
+                      color: t.accent,
+                      shape: BoxShape.circle,
+                    ),
+                  ),
+                  const SizedBox(width: 7),
+                  Text(
+                    UiS.assistantLabel,
+                    style: theme.textTheme.labelMedium?.copyWith(
+                      color: t.inkSoft,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const Spacer(),
+                  if (rawText.isNotEmpty)
+                    _CopyMessageButton(text: rawText),
+                ],
+              ),
+              const SizedBox(height: 8),
+              LiteMarkdownView(
+                data: rawText,
+                baseStyle: theme.textTheme.bodyMedium?.copyWith(
+                  color: t.bodyText,
+                  height: t.bodyHeight,
+                ),
+              ),
+            ],
           ),
         );
-      }
-      // t112：助手正文不再顶到左边界——左侧留 24（与用户消息右侧 24 对称），
-      // 竖直留白保持 12，阅读节奏不变。
-      return Padding(
-        padding: const EdgeInsets.fromLTRB(24, 12, 0, 12),
-        child: Text(text, style: theme.textTheme.bodyMedium),
-      );
-    }
+      },
+    );
+  }
+}
 
-    return Align(
-      alignment: isUser ? Alignment.centerRight : Alignment.centerLeft,
-      child: Container(
-        margin: const EdgeInsets.symmetric(vertical: 4),
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-        constraints: const BoxConstraints(maxWidth: 560),
-        decoration: BoxDecoration(
-          color: isUser
-              ? theme.colorScheme.primaryContainer
-              : theme.colorScheme.surfaceContainerHighest,
-          borderRadius: BorderRadius.circular(t.radiusS),
-        ),
-        child: Text(text, style: theme.textTheme.bodyMedium),
+class _CopyMessageButton extends StatefulWidget {
+  const _CopyMessageButton({required this.text});
+
+  final String text;
+
+  @override
+  State<_CopyMessageButton> createState() => _CopyMessageButtonState();
+}
+
+class _CopyMessageButtonState extends State<_CopyMessageButton> {
+  bool _copied = false;
+
+  Future<void> _copy() async {
+    await Clipboard.setData(ClipboardData(text: widget.text));
+    if (!mounted) {
+      return;
+    }
+    setState(() => _copied = true);
+    await Future<void>.delayed(const Duration(seconds: 2));
+    if (mounted) {
+      setState(() => _copied = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final YunongTokens t = context.tokens;
+    return IconButton(
+      tooltip: _copied ? UiS.copied : UiS.copyMessage,
+      onPressed: _copy,
+      iconSize: 15,
+      padding: EdgeInsets.zero,
+      constraints: const BoxConstraints.tightFor(width: 28, height: 28),
+      style: IconButton.styleFrom(
+        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+      ),
+      icon: Icon(
+        _copied ? Icons.check : Icons.content_copy_outlined,
+        color: _copied ? t.accent : t.inkFaint,
       ),
     );
   }
