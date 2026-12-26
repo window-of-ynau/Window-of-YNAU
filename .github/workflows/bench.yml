@@ -59,23 +59,24 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: 安装 stable 工具链
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: 缓存 cargo 构建产物
-        uses: Swatinem/rust-cache@v2
+      - name: 安装 Go（与 server/go.mod 对齐）
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.sum
 
       # 真迁移：与生产同一份文件、同一个 -1 单事务约束
       - name: 应用迁移
         run: |
           set -euo pipefail
-          for f in $(printf '%s\n' crates/server/migrations/*.sql | sort); do
+          for f in $(printf '%s\n' server/migrations/*.sql | sort); do
             echo "==> $f"
             psql -v ON_ERROR_STOP=1 -q -1 -d "$PGDATABASE" -f "$f"
           done
 
-      - name: 编译服务端
-        run: cargo build -p yunong-server --bin yunong-server
+      - name: 编译 Go 服务端
+        working-directory: server
+        run: go build -o /tmp/yunong-server ./cmd/server
 
       - name: 起 mock 上游（回放 50 条标准答案）
         run: |
@@ -101,15 +102,14 @@ jobs:
           UPSTREAM_MESSAGES_URL: http://127.0.0.1:18089
           UPSTREAM_API_KEY: sk-bench-mock-not-a-real-key
           USAGE_SAMPLE_PERCENT: "100"
-          # 评测只要一个可用账号；邀请制本身由 pg_auth / api 用例覆盖
-          AUTH_INVITE_REQUIRED: "false"
-          # 抽样盐必须 >=32 字节且不能是明显序列（否则启动校验会让进程 panic）
+          YUNONG_INVITE_REQUIRED: "false"
+          ENTITLEMENT_REQUIRED: "false"
+          YUNONG_ALLOW_PRIVATE_UPSTREAM: "true"
           YUNONG_SAMPLE_SALT: 4f3a9c1e7b2d8065af19c4e3b7d2508f6a1c9e4d3b7f2058c6a92e1d4b7f3085
           YUNONG_BIND: 127.0.0.1:8080
-          RUST_LOG: warn
         run: |
           set -euo pipefail
-          nohup ./target/debug/yunong-server > /tmp/server.log 2>&1 &
+          nohup /tmp/yunong-server > /tmp/server.log 2>&1 &
           for _ in $(seq 1 120); do
             if curl -fsS http://127.0.0.1:8080/healthz > /dev/null 2>&1; then
               echo "服务端就绪"; exit 0

@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/netip"
@@ -160,6 +161,16 @@ func AccessLogMiddleware(logger *slog.Logger) func(http.Handler) http.Handler {
 	}
 }
 
+// drainSmallBody discards up to 4 KiB of unread request body before an early
+// middleware 401/403 response so HTTP/1.1 clients (especially on Windows) do not
+// receive a TCP RST before reading the JSON error envelope.
+func drainSmallBody(r *http.Request) {
+	if r == nil || r.Body == nil {
+		return
+	}
+	_, _ = io.CopyN(io.Discard, r.Body, 4096)
+}
+
 // AuthMiddleware authenticates Bearer access tokens and records rate-limited audit
 // events on unauthenticated failures.
 func AuthMiddleware(authSvc *auth.Service, audit *accounting.AuditWriter) func(http.Handler) http.Handler {
@@ -179,6 +190,7 @@ func AuthMiddleware(authSvc *auth.Service, audit *accounting.AuditWriter) func(h
 						ReqID:    reqID,
 					}, clientIP)
 				}
+				drainSmallBody(r)
 				WriteError(w, http.StatusUnauthorized, reqID, "UNAUTHORIZED", "缺少有效身份令牌")
 				return
 			}
@@ -201,6 +213,7 @@ func AuthMiddleware(authSvc *auth.Service, audit *accounting.AuditWriter) func(h
 						ReqID:    reqID,
 					}, clientIP)
 				}
+				drainSmallBody(r)
 				WriteError(w, http.StatusUnauthorized, reqID, "UNAUTHORIZED", "登录状态已失效，请重新登录")
 				return
 			}
@@ -222,6 +235,7 @@ func EntitlementMiddleware(entSvc *entitlement.Service, required bool, audit *ac
 			reqID := RequestIDFromContext(r.Context())
 			sess, ok := SessionFromContext(r.Context())
 			if !ok {
+				drainSmallBody(r)
 				WriteError(w, http.StatusUnauthorized, reqID, "UNAUTHORIZED", "缺少有效身份令牌")
 				return
 			}
@@ -239,9 +253,11 @@ func EntitlementMiddleware(entSvc *entitlement.Service, required bool, audit *ac
 							ReqID:    reqID,
 						}, "")
 					}
+					drainSmallBody(r)
 					WriteError(w, http.StatusForbidden, reqID, "ENTITLEMENT_EXPIRED", "当前账号未开通套餐或套餐已过期，请兑换后使用")
 					return
 				}
+				drainSmallBody(r)
 				WriteError(w, http.StatusInternalServerError, reqID, "INTERNAL_ERROR", "套餐状态校验失败")
 				return
 			}
@@ -259,6 +275,7 @@ func AdminAuthMiddleware(adminToken string) func(http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			reqID := RequestIDFromContext(r.Context())
 			if expected == "" {
+				drainSmallBody(r)
 				WriteError(w, http.StatusForbidden, reqID, "ADMIN_DISABLED", "管理接口未启用")
 				return
 			}
@@ -270,6 +287,7 @@ func AdminAuthMiddleware(adminToken string) func(http.Handler) http.Handler {
 				}
 			}
 			if len(cand) != len(expected) || subtle.ConstantTimeCompare([]byte(cand), []byte(expected)) != 1 {
+				drainSmallBody(r)
 				WriteError(w, http.StatusUnauthorized, reqID, "UNAUTHORIZED", "管理员凭据无效")
 				return
 			}

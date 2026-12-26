@@ -1,5 +1,5 @@
 #!/bin/sh
-# 幂等迁移执行器：按文件名顺序应用 crates/server/migrations/*.sql，只应用没记录过的。
+# 幂等迁移执行器：按文件名顺序单事务（-1）应用 server/migrations/*.sql，只应用没记录过的。
 #
 # 为什么需要它：`docker compose up` 在全新环境里数据库是空的，而服务端启动时会
 # 自检 usage_samples 等表结构，缺表就拒绝启动（这是有意的，避免"带病上线"）。
@@ -46,7 +46,7 @@ for file in $(ls "$MIGRATIONS_DIR"/*.sql | sort); do
         continue
     fi
     echo "== 应用 $name"
-    psql -v ON_ERROR_STOP=1 -f "$file"
+    psql -v ON_ERROR_STOP=1 -1 -f "$file"
     psql -v ON_ERROR_STOP=1 -c "INSERT INTO schema_migrations (filename) VALUES ('$name')" >/dev/null
     applied=$((applied + 1))
 done

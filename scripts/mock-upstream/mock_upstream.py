@@ -76,8 +76,27 @@ class Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(length) if length else b"{}"
         try:
-            model = json.loads(raw).get("model") or ""
-        except (ValueError, AttributeError):
+            parsed = json.loads(raw) if raw else {}
+        except ValueError:
+            parsed = {}
+        if self.path.rstrip("/") == "/search":
+            query = (parsed.get("query") if isinstance(parsed, dict) else "") or ""
+            body = json.dumps(
+                {
+                    "results": [
+                        {
+                            "title": f"云南农业大学指南：{query}",
+                            "url": "https://www.ynau.edu.cn/guide",
+                            "snippet": "E2E 模拟搜索摘要（不含上游密钥）",
+                        }
+                    ]
+                }
+            ).encode()
+            self._write(200, "application/json", body)
+            return
+        try:
+            model = parsed.get("model") or ""
+        except AttributeError:
             model = ""
         print(f"mock-upstream: POST {self.path} model={model}", flush=True)
 

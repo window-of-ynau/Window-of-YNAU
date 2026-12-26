@@ -752,5 +752,90 @@ void main() {
         ),
       );
     });
+
+    test('verifies live Go server Ed25519 signature & applies Go-issued DEK lease byte-for-byte', () async {
+      // Exact diff + lease JSON emitted by live compiled Go server (`server/internal/kb`).
+      const Map<String, dynamic> goDiffJson = <String, dynamic>{
+        'pack_id': 'ynau-cross',
+        'from_version': 0,
+        'latest_version': 1,
+        'key_version': 1,
+        'signing_pubkey': 'ebVWLo/mVPlAeLES6KmLp5AfhTrmlb7X4OORC60ElmQ=',
+        'signature':
+            '8xBl0qQoElZoekjkRd/9vS4ZX3pc/yiXNLsGHi9aiiRh5b3nkTIjmkFRamIVnsZZzUyhRyfLYnX5zz7ZuJ1qAQ==',
+        'entries': <Map<String, dynamic>>[
+          <String, dynamic>{
+            'entry_id': 'a-entry',
+            'version': 1,
+            'category': 'course',
+            'title': '高等数学',
+            'content': '每周一三五上午主楼上课',
+            'source_ref': 'doc-1',
+            'tags': '高数,必修',
+            'deleted': false,
+            'updated_at': '2026-12-26T05:32:11.656976Z',
+          },
+          <String, dynamic>{
+            'entry_id': 'b-entry',
+            'version': 1,
+            'category': 'handbook',
+            'title': '学分要求',
+            'content': '本科毕业需修满规定学分',
+            'source_ref': 'doc-2',
+            'tags': '毕业,学分',
+            'deleted': false,
+            'updated_at': '2026-12-26T05:32:11.656976Z',
+          },
+        ],
+      };
+      const Map<String, dynamic> goLeaseJson = <String, dynamic>{
+        'pack_id': 'ynau-cross',
+        'key_version': 1,
+        'dek_b64': 'RnoYN18ICDdz5rkudc51veZZJS4iOcy3T5odf6VqZSQ=',
+        'lease_expires_at': '2026-12-28T05:32:11.6597068Z',
+        'ttl_hours': 48,
+      };
+
+      final KbDiffPayload diff = KbDiffPayload.fromJson(goDiffJson);
+      final KbLease lease = KbLease.fromJson(goLeaseJson);
+
+      final Directory tempDir = Directory.systemTemp.createTempSync('yn_kb_cross_');
+      final PersonalDatabase personalDb = PersonalDatabase.openInMemory();
+      final KbPackEngine engine = KbPackEngine(
+        kbDir: tempDir.path,
+        personalDb: personalDb,
+        secureStorage: InMemorySecureStorageClient(),
+        clock: () => DateTime.utc(2026, 12, 26, 6, 0),
+      );
+      addTearDown(() {
+        engine.dispose();
+        personalDb.close();
+        if (tempDir.existsSync()) {
+          tempDir.deleteSync(recursive: true);
+        }
+      });
+
+      final KbCrypto crypto = KbCrypto();
+      expect(
+        await crypto.verifyDiffSignature(
+          diff,
+          pinnedPubkeyB64: 'ebVWLo/mVPlAeLES6KmLp5AfhTrmlb7X4OORC60ElmQ=',
+        ),
+        isTrue,
+        reason: 'Dart Ed25519 must verify live Go canonical diff signature byte-for-byte',
+      );
+
+      await engine.applySignedDiff(
+        diff,
+        lease: lease,
+        pinnedPubkeyB64: 'ebVWLo/mVPlAeLES6KmLp5AfhTrmlb7X4OORC60ElmQ=',
+        packTitle: '云农跨语言验签测试包',
+      );
+
+      final List<KbSearchHit> hits = await engine.search('ynau-cross', '高数');
+      expect(hits, hasLength(1));
+      expect(hits.single.entryId, 'a-entry');
+      expect(hits.single.title, '高等数学');
+    });
   });
 }

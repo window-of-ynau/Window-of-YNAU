@@ -1,11 +1,10 @@
 # 主 CI：PR 与 push main 触发；各 job 独立，便于快速定位失败原因
-# 分支保护的必需检查名 = 下面各 job 的 name:（「ci / rust」「ci / flutter」「ci / docs」
-# 「ci / migrations」「ci / pg」）。改 name: 前必须用 gh api 同步分支保护，否则保护会静默失效。
+# v2 纯 Go 服务端 + 纯 Flutter/Dart 客户端（ADR-21 / Wave 2）
 name: ci
 
 on:
   push:
-    branches: [main]
+    branches: [main, v2/go-dart-arch]
   pull_request:
 
 # 同一分支/PR 的旧运行自动取消，省配额
@@ -18,27 +17,38 @@ permissions:
   contents: read
 
 jobs:
-  rust:
-    name: Rust（fmt / clippy / test）
+  go:
+    name: Go（fmt / vet / race test / build）
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: server
     steps:
       - uses: actions/checkout@v7
         with:
-          # 不把 token 写进 .git/config，后续步骤无从读取
           persist-credentials: false
-      - name: 安装 stable 工具链（含 rustfmt、clippy）
-        uses: dtolnay/rust-toolchain@stable
+      - name: 安装 Go（与 server/go.mod 对齐）
+        uses: actions/setup-go@v5
         with:
-          components: rustfmt, clippy
-      # 缓存 ~/.cargo 与 target，命中时显著缩短构建
-      - name: 缓存 cargo 构建产物
-        uses: Swatinem/rust-cache@v2
-      - name: cargo fmt（只检查，不写文件）
-        run: cargo fmt --all -- --check
-      - name: cargo clippy（警告即失败）
-        run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: cargo test
-        run: cargo test --workspace
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.sum
+      - name: gofmt 检查
+        run: |
+          set -euo pipefail
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "::error::以下 Go 文件未格式化：$unformatted"
+            exit 1
+          fi
+      - name: go vet
+        run: go vet ./...
+      - name: go test -race
+        run: go test -race -count=1 ./...
+      - name: 构建 server 与 admin-cli 二进制
+        run: |
+          set -euo pipefail
+          go build -o /tmp/yunong-server ./cmd/server
+          go build -o /tmp/yunong-admin-cli ./cmd/admin-cli
 
   flutter:
     name: Flutter（analyze / test）
@@ -97,6 +107,7 @@ jobs:
             test/v2_turn_engine_integration_test.dart
             test/v2_unified_db_timetable_tool_test.dart
             test/v2_ui_p0_regression_test.dart
+            test/v2_kb_pack_engine_test.dart
           )
           if ! out=$(flutter test --reporter expanded "${files[@]}" 2>&1); then
             printf '%s\n' "$out" | tail -n 80
@@ -159,25 +170,21 @@ jobs:
       # `-1`（单事务）是硬要求（t81 / M2）：迁移里有 "DROP CONSTRAINT → ADD CONSTRAINT" 这类
       # 顺序敏感的 DDL，非单事务下 ADD 失败时 DROP 已经提交 ⇒ 约束永久丢失且退出码非 0，
       # 下次重跑会更糟。加上 `-1` 后任意一条失败整份回滚，库要么全旧要么全新。
-      - name: 按文件名顺序执行 crates/server/migrations/*.sql
+      - name: 按文件名顺序执行 server/migrations/*.sql
         run: |
           set -euo pipefail
           shopt -s nullglob
-          files=(crates/server/migrations/*.sql)
+          files=(server/migrations/*.sql)
           if [ "${#files[@]}" -eq 0 ]; then
-            echo "没有迁移文件，跳过"
-            exit 0
+            echo "::error::没有迁移文件"
+            exit 1
           fi
           while IFS= read -r f; do
             echo "==> psql -1 -f $f"
             psql -v ON_ERROR_STOP=1 -q -1 -f "$f"
           done < <(printf '%s\n' "${files[@]}" | sort)
 
-      # 上面那步只证明"全新库能把迁移落下去"。线上不会每次重建库：0003 改过唯一键、
-      # 0004 改过 CHECK 约束，升级路径（老库 → 逐个新迁移）必须单独验，否则
-      # "全新建库能过、老库升级炸掉"这类事故只有上线时才发现。
-      # 用独立数据库，不污染上面刚建好的新库。
-      - name: 升级路径（老库 0001+0002 → 0003 → 0004 → 全量重入）
+      - name: 升级路径（老库 0001+0002 → 0003 → 0004 → 0010 全量重入）
         run: |
           set -euo pipefail
           db=yunong_upgrade
@@ -185,8 +192,8 @@ jobs:
           mig() { psql -v ON_ERROR_STOP=1 -q -1 -d "$db" -f "$1"; }
 
           echo "== 老库：只跑 0001 + 0002"
-          mig crates/server/migrations/0001_init.sql
-          mig crates/server/migrations/0002_auth.sql
+          mig server/migrations/0001_init.sql
+          mig server/migrations/0002_auth.sql
 
           echo "== 历史脏数据（老实现没有唯一键，同一轮重复行真实存在）"
           psql -v ON_ERROR_STOP=1 -q -d "$db" <<'SQL'
@@ -202,8 +209,8 @@ jobs:
           SQL
 
           echo "== 升级：只跑 0003、0004（模拟线上老库升版本）"
-          mig crates/server/migrations/0003_usage_turn_estimated.sql
-          mig crates/server/migrations/0004_audit_decisions.sql
+          mig server/migrations/0003_usage_turn_estimated.sql
+          mig server/migrations/0004_audit_decisions.sql
 
           echo "== 断言升级结果（任一不满足即红）"
           psql -v ON_ERROR_STOP=1 -q -d "$db" <<'SQL'
@@ -258,10 +265,10 @@ jobs:
           END $$;
           SQL
 
-          echo "== 可重入：全部迁移再跑一遍也必须成功"
-          for f in crates/server/migrations/*.sql; do mig "$f"; done
+          echo "== 可重入：全部迁移（含 0010 v2 表）再跑一遍也必须成功"
+          for f in $(printf '%s\n' server/migrations/*.sql | sort); do mig "$f"; done
 
-          # t81 / M2：RAG 的 CHECK 约束**重跑后必须仍在**（旧写法会永久丢掉它）。
+          # t81 / M2 + Wave 2 0010 表断言：重跑后约束与 v2 表均存在。
           psql -v ON_ERROR_STOP=1 -q -1 -d "$db" <<'SQL'
           DO $$
           DECLARE n int;
@@ -270,6 +277,11 @@ jobs:
              WHERE conname = 'rag_candidates_status_check'
                AND conrelid = 'rag_candidates'::regclass;
             IF n <> 1 THEN RAISE EXCEPTION '重跑后丢了 rag_candidates_status_check'; END IF;
+
+            SELECT count(*) INTO n FROM information_schema.tables
+             WHERE table_schema = 'public'
+               AND table_name IN ('kb_packs', 'kb_pack_entries', 'kb_leases', 'credits_ledger');
+            IF n <> 4 THEN RAISE EXCEPTION '0010 v2 表缺失：% / 4', n; END IF;
 
             BEGIN
               INSERT INTO rag_candidates (month, hash, status)
@@ -294,8 +306,8 @@ jobs:
 
           echo "== ① 半成品库：旧版 0003 已经建过 ux_usage_turn_round"
           $P -c "CREATE DATABASE yunong_half"
-          $P -d yunong_half -1 -f crates/server/migrations/0001_init.sql
-          $P -d yunong_half -1 -f crates/server/migrations/0002_auth.sql
+          $P -d yunong_half -1 -f server/migrations/0001_init.sql
+          $P -d yunong_half -1 -f server/migrations/0002_auth.sql
           $P -d yunong_half <<'SQL'
           INSERT INTO users (email) VALUES ('half@example.com');
           INSERT INTO usage_samples (user_id, req_id, model, protocol, channel, round, tokens_in, tokens_out)
@@ -306,7 +318,7 @@ jobs:
           UPDATE usage_samples SET turn_id = req_id;
           CREATE UNIQUE INDEX ux_usage_turn_round ON usage_samples (turn_id, round);
           SQL
-          $P -d yunong_half -1 -f crates/server/migrations/0003_usage_turn_estimated.sql
+          $P -d yunong_half -1 -f server/migrations/0003_usage_turn_estimated.sql
           $P -d yunong_half <<'SQL'
           DO $$
           BEGIN
@@ -324,19 +336,18 @@ jobs:
 
           echo "== ② 空表库：usage_samples 一行数据都没有"
           $P -c "CREATE DATABASE yunong_empty"
-          $P -d yunong_empty -1 -f crates/server/migrations/0001_init.sql
-          $P -d yunong_empty -1 -f crates/server/migrations/0002_auth.sql
-          $P -d yunong_empty -1 -f crates/server/migrations/0003_usage_turn_estimated.sql
-          $P -d yunong_empty -1 -f crates/server/migrations/0004_audit_decisions.sql
+          $P -d yunong_empty -1 -f server/migrations/0001_init.sql
+          $P -d yunong_empty -1 -f server/migrations/0002_auth.sql
+          $P -d yunong_empty -1 -f server/migrations/0003_usage_turn_estimated.sql
+          $P -d yunong_empty -1 -f server/migrations/0004_audit_decisions.sql
+          $P -d yunong_empty -1 -f server/migrations/0010_v2_kb_and_entitlements.sql
 
           echo "半成品 / 空表升级 OK"
 
-  # 真实的 PostgreSQL 上跑 auth 的 SQL：migrations job 只证明"迁移能落"，
-  # 这个 job 证明"注册/登录/刷新/登出/校验这几条 SQL 在真库里真的对"。
+  # 真实的 PostgreSQL 16 上跑 Go 服务端完整集成测试（鉴权/兑换码/套餐/记账/审计/KB租约/禁用触发器）
   pg:
-    name: PostgreSQL（auth 真实 SQL 集成测试）
+    name: PostgreSQL（Go 服务端真实 SQL 集成测试）
     runs-on: ubuntu-latest
-    # 与 migrations 同一个镜像：迁移 0001 用了 pgvector 的 vector 类型与 hnsw 索引
     services:
       postgres:
         image: pgvector/pgvector:pg16
@@ -357,96 +368,37 @@ jobs:
       PGPASSWORD: postgres
       PGDATABASE: yunong_test
       DATABASE_URL: postgres://postgres:postgres@localhost:5432/yunong_test
-      # 用例靠这个开关区分"跳过"与"失败"：CI 里必须真跑，不允许静默跳过
       YUNONG_PG_TESTS_REQUIRED: "1"
-      # RAG 抓取在 CI 里必须关掉（不联网）；rag_fetch 的用例用 mock fetcher，仍能跑
-      RAG_FETCH_ENABLED: "false"
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: 安装 stable 工具链
-        uses: dtolnay/rust-toolchain@stable
-      - name: 缓存 cargo 构建产物
-        uses: Swatinem/rust-cache@v2
-      # 先按生产的方式用 psql 跑一遍迁移：迁移文件本身得能落（与 migrations job 同款）
-      - name: 按文件名顺序执行 crates/server/migrations/*.sql
+      - name: 安装 Go（与 server/go.mod 对齐）
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.sum
+      - name: 按文件名顺序单事务执行 server/migrations/*.sql
         run: |
           set -euo pipefail
-          shopt -s nullglob
-          files=(crates/server/migrations/*.sql)
-          if [ "${#files[@]}" -eq 0 ]; then
-            echo "没有迁移文件，跳过"
-            exit 0
-          fi
-          while IFS= read -r f; do
-            echo "==> psql -f $f"
-            psql -v ON_ERROR_STOP=1 -q -f "$f"
-          done < <(printf '%s\n' "${files[@]}" | sort)
-      # 用例都带 #[ignore]（没装 PG 的机器上 cargo test 不能红）：
-      # 不加 --include-ignored 就会"绿但一条 SQL 都没跑"，那正是这个 job 要防的事
-      - name: cargo test（auth 的 PostgreSQL 集成测试，含 #[ignore] 用例）
-        run: cargo test -p yunong-server --test pg_auth -- --include-ignored
-      # 记账 upsert（usage_samples 的 ON CONFLICT）与审计写入（audit_logs 三类事件）
-      # 这些**真实 SQL** 只活在 chat_stream 的 #[ignore] 用例里：不接进来的话，
-      # CI 一直是绿的，但审计/记账的 SQL 从未在 CI 上被验证过。
-      # 迁移由上面那步按文件名 glob 全量应用（0001→0004），不需要额外前置。
-      - name: cargo test（对话链路的 PostgreSQL 集成测试，含 #[ignore] 用例）
-        run: |
-          # 不用 `set -e`：cargo 挂了也要先把输出打出来，否则 CI 上只剩 exit code 1，
-          # 看不到是哪条 SQL 挂了——最需要诊断力的时候恰恰是失败时。
-          set -uo pipefail
-          if ! out=$(cargo test -p yunong-server --test chat_stream -- --include-ignored 2>&1); then
-            printf '%s\n' "$out" | tail -n 60
-            echo "::error::chat_stream 集成测试失败（完整输出见上）"
-            exit 1
-          fi
-          printf '%s\n' "$out" | tail -n 25
-          # 防假绿（锚定整行）：只认 `0 failed; 0 ignored` 的汇总行。
-          # 不能用子串 `"0 ignored"`——`"10 ignored"` / `"20 ignored"` 里也含它。
-          summary=$(printf '%s\n' "$out" | grep -E '^test result: ok\. [0-9]+ passed; 0 failed; 0 ignored' | tail -n 1)
-          if [ -z "$summary" ]; then
-            echo "::error::chat_stream 的 #[ignore] 用例没有真跑（检查 --include-ignored）"
-            exit 1
-          fi
-          # 再卡一道下限：真跑了才是绿的（防"0 passed"这种形态也算绿）
-          passed=$(printf '%s\n' "$summary" | sed -E 's/^test result: ok\. ([0-9]+) passed.*/\1/')
-          if [ "$passed" -lt 20 ]; then
-            echo "::error::只跑了 $passed 条用例（预期 ≥20）"
-            exit 1
-          fi
-      # RAG 的真实 SQL 用例（rag 19 条、rag_fetch 11 条）之前只在本地跑过——RAG 是安全敏感模块，
-      # 这是 CI 最大的盲区。沿用上面同一套防假绿断言，用函数避免复制粘贴：加套件只改下面的表格。
-      - name: cargo test（RAG / 抓取链路的 PostgreSQL 集成测试，含 #[ignore] 用例）
+          for f in $(printf '%s\n' server/migrations/*.sql | sort); do
+            echo "==> psql -1 -f $f"
+            psql -v ON_ERROR_STOP=1 -q -1 -f "$f"
+          done
+      - name: go test -race（真实 PostgreSQL 集成测试，禁止 skip）
+        working-directory: server
         run: |
           set -uo pipefail
-          run_suite() {
-            suite=$1
-            min=$2
-            if ! out=$(cargo test -p yunong-server --test "$suite" -- --include-ignored 2>&1); then
-              printf '%s\n' "$out" | tail -n 60
-              echo "::error::$suite 集成测试失败（完整输出见上）"
-              return 1
-            fi
-            printf '%s\n' "$out" | tail -n 25
-            # 防假绿（锚定整行）：只认 `0 failed; 0 ignored` 的汇总行，
-            # 不能用子串 "0 ignored"（"10 ignored" / "20 ignored" 里也含它）。
-            summary=$(printf '%s\n' "$out" | grep -E '^test result: ok\. [0-9]+ passed; 0 failed; 0 ignored' | tail -n 1)
-            if [ -z "$summary" ]; then
-              echo "::error::$suite 的 #[ignore] 用例没有真跑（检查 --include-ignored）"
-              return 1
-            fi
-            passed=$(printf '%s\n' "$summary" | sed -E 's/^test result: ok\. ([0-9]+) passed.*/\1/')
-            if [ "$passed" -lt "$min" ]; then
-              echo "::error::$suite 只跑了 $passed 条用例（预期 ≥$min）"
-              return 1
-            fi
-            echo "::notice::$suite 真跑了 $passed 条（下限 $min）"
-          }
-          fail=0
-          run_suite rag 19 || fail=1          # 7 条纯内存 + 12 条 #[ignore] 真 SQL
-          run_suite rag_fetch 11 || fail=1    # 11 条 #[ignore]，mock fetcher + 真库
-          exit "$fail"
+          if ! out=$(go test -race -count=1 -v ./internal/httpapi -run TestPGIntegrationEndToEnd 2>&1); then
+            printf '%s\n' "$out"
+            echo "::error::Go PostgreSQL 集成测试失败"
+            exit 1
+          fi
+          printf '%s\n' "$out"
+          if ! printf '%s\n' "$out" | grep -q -- '--- PASS: TestPGIntegrationEndToEnd'; then
+            echo "::error::TestPGIntegrationEndToEnd 未真实执行通过（防假绿）"
+            exit 1
+          fi
 
   # 镜像构建 + 冒烟：本轮踩过"镜像里打包的是空壳二进制"——Dockerfile 的依赖缓存层带着
   # 空壳源码的 mtime，`COPY crates` 后 cargo 认为没变化、跳过重编，镜像里就装了个
@@ -483,8 +435,8 @@ jobs:
         run: |
           set -euo pipefail
           echo "build_date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
-          version=$(awk -F'"' '/^\[workspace\.package\]/{f=1; next} f && /^\[/{exit} f && /^version[[:space:]]*=/{print $2; exit}' Cargo.toml)
-          [ -n "$version" ] || { echo "::error::读不到 Cargo.toml 的 [workspace.package].version"; exit 1; }
+          version=$(sed -nE 's/^version:[[:space:]]*([0-9]+\.[0-9]+\.[0-9]+)(\+[0-9]+)?.*/\1/p' app/pubspec.yaml | head -n 1)
+          [ -n "$version" ] || { echo "::error::读不到 app/pubspec.yaml 的 version"; exit 1; }
           echo "version=$version" >> "$GITHUB_OUTPUT"
       # 镜像里打 OCI label（org.opencontainers.image.revision 等）：容器跑的是哪个提交
       # 必须能从 `docker inspect` 回答，security 的 L3 复核专门提过这一点。
@@ -509,87 +461,28 @@ jobs:
       - name: 起容器并探 /healthz（scripts/docker-smoke.sh）
         run: bash scripts/docker-smoke.sh yunong-server:ci yunong-ci 18080
 
-  # 依赖安全与许可证（cargo-deny）：RustSec 漏洞 / 许可证 / 禁用依赖 / 依赖来源。
-  # 红队 L4 指出的缺口：之前 CI 完全不看依赖的已知漏洞，也没有许可证闸门。
-  # 选 cargo-deny 而不是 cargo-audit：一次跑完漏洞 + 许可证 + 禁用依赖 + 来源，
-  # 双许可项目更需要许可证闸门（理由与白名单见仓库根 deny.toml）。
-  #
-  # 阶段 2（当前）：基线已清零——升级 rustls 0.23.46 / tokio 1.54.1 /
-  # rustls-webpki 0.103.16 / webpki-roots 1.0.11 后 advisories 变 ok，所以去掉
-  # continue-on-error：命中即红。
-  # 仍**不把该 job 加进分支保护必需检查**：先观察 3~5 个 PR 的稳定性与耗时，
-  # 再一次性 gh api 加入（与 docker job 同一节奏，步骤见 deny.toml 顶部与 deploy/README）。
+  # Go 依赖漏洞扫描（govulncheck）：替代原 cargo-deny
   security:
-    name: 依赖安全与许可证（cargo-deny）
+    name: 依赖安全扫描（govulncheck）
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: server
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      # 阶段 2：阻断。任何 error 级命中（漏洞 / 许可证 / 被禁依赖 / 来源）都会让 job 变红。
-      # 将来若出现"暂时无法升级"的条目，写法有两种（都要求可复审）：
-      #   a) deny.toml 的 [advisories].ignore 写 ID + 原因；
-      #   b) 临时给本 step 加 continue-on-error，同时在这里与 deploy/README 记一笔，别变成永久。
-      # 【t180】版本必须 ≥0.20：`error[custom]: expected a <bare-gnu-license>` 是旧版（0.16/0.18）
-      # 解析 deny.toml 里 `Apache-2.0 WITH LLVM-exception` 这类 SPDX 表达式时报的；本地用 0.20.2
-      # 跑 `cargo deny --all-features check advisories licenses bans sources` 全绿
-      # （advisories ok, bans ok, licenses ok, sources ok）。deny.toml 本身没有放宽。
-      # 不再用 EmbarkStudios/cargo-deny-action：它在 Docker 里用 `curl --silent | tar -x`
-      # 现下二进制，GitHub Release 抖动（504 / 截断 HTML）时会直接 `tar: Error is not recoverable`，
-      # 而且 Docker 层不缓存 → 每次 run 都重新承担网络风险。改为：缓存二进制 + 带重试下载 + tar 校验。
-      - name: 缓存 cargo-deny 二进制
-        uses: actions/cache@v4
+      - name: 安装 Go（与 server/go.mod 对齐）
+        uses: actions/setup-go@v5
         with:
-          path: ~/.local/bin/cargo-deny
-          key: cargo-deny-${{ runner.os }}-0.20.2
-      - name: 安装 cargo-deny（缺失时下载，带重试与 tar 校验）
-        env:
-          DENY_VERSION: "0.20.2"
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.sum
+      - name: 安装并运行 govulncheck
         run: |
           set -euo pipefail
-          bin="$HOME/.local/bin/cargo-deny"
-          mkdir -p "$HOME/.local/bin"
-          if [ -x "$bin" ]; then
-            echo "cargo-deny 已在缓存中：$($bin --version)"
-            exit 0
-          fi
-          url="https://github.com/EmbarkStudios/cargo-deny/releases/download/${DENY_VERSION}/cargo-deny-${DENY_VERSION}-x86_64-unknown-linux-musl.tar.gz"
-          tmp="$(mktemp -d)"
-          for attempt in 1 2 3 4 5; do
-            echo "下载 cargo-deny（第 $attempt 次）：$url"
-            # -f：HTTP 4xx/5xx 直接失败（不会把错误页喂给 tar）；--retry-all-errors：504 也重试
-            if curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors --connect-timeout 20 --max-time 300 -o "$tmp/deny.tgz" "$url"; then
-              if tar -tzf "$tmp/deny.tgz" > /dev/null 2>&1; then
-                tar -xzf "$tmp/deny.tgz" -C "$tmp"
-                found="$(find "$tmp" -type f -name cargo-deny | head -n 1)"
-                if [ -n "$found" ]; then
-                  install -m 0755 "$found" "$bin"
-                  "$bin" --version
-                  exit 0
-                fi
-              fi
-              echo "::warning::下载内容不是有效 tar（可能是错误页/截断），重试"
-            fi
-            sleep $((attempt * 5))
-          done
-          echo "::error::cargo-deny 下载失败（GitHub Release 资产连续 5 次不可用）。"
-          echo "这不是代码问题：稍后用 gh run rerun --failed 重跑本 job 即可；缓存命中后不会再下载。"
-          exit 1
-      - name: cargo-deny（RustSec 漏洞 / 许可证 / 禁用依赖 / 来源）
-        id: deny
-        run: |
-          set -euo pipefail
-          export PATH="$HOME/.local/bin:$PATH"
-          cargo deny --all-features check advisories licenses bans sources
-      # 命中时的定位提示：明细在上一 step 的输出里（crate / version / RUSTSEC-ID /
-      # Solution 是否给出修复版本），这里只补充"接下来怎么处理"。
-      - name: 命中时的处理指引
-        if: steps.deny.outcome == 'failure'
-        run: |
-          echo "::error::cargo-deny 命中 error 级问题（阶段 2：会阻断合入）"
-          echo "上一步输出每条形如：Crate / Version / ID（RUSTSEC-…）/ Solution（有修复版本时会写 Upgrade to …）"
-          echo "处理路径：a) 升级依赖（会动 Cargo.lock，单独提 PR 并评估）；b) 确认不可利用则写进 deny.toml 的 ignore 并注明原因；c) 许可证拿不准先报 captain。"
+          go install golang.org/x/vuln/cmd/govulncheck@latest
+          "$(go env GOPATH)/bin/govulncheck" ./...
 
   # 无凭据端到端闭环：mock 上游 ← 服务端容器 ← 脚本客户端（注册 → 登录 → /chat/stream）。
   # 之前 CI 只验证到"各组件单测 + 探针"，没有验证"用户能完成一次对话"。这里不需要
@@ -616,8 +509,8 @@ jobs:
         run: |
           set -euo pipefail
           echo "build_date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
-          version=$(awk -F'"' '/^\[workspace\.package\]/{f=1; next} f && /^\[/{exit} f && /^version[[:space:]]*=/{print $2; exit}' Cargo.toml)
-          [ -n "$version" ] || { echo "::error::读不到 Cargo.toml 的 [workspace.package].version"; exit 1; }
+          version=$(sed -nE 's/^version:[[:space:]]*([0-9]+\.[0-9]+\.[0-9]+)(\+[0-9]+)?.*/\1/p' app/pubspec.yaml | head -n 1)
+          [ -n "$version" ] || { echo "::error::读不到 app/pubspec.yaml 的 version"; exit 1; }
           echo "version=$version" >> "$GITHUB_OUTPUT"
       # 与 docker / release 共用同一个 gha 缓存：命中时约 20~30 秒
       - name: docker build（deploy/Dockerfile.server）

@@ -10,8 +10,8 @@
 ; 由 scripts/build-windows-installer.ps1 调用：
 ;   ISCC.exe /DMyAppVersion=0.1.0 /DSourceDir=<Release 目录> /DOutputDir=<dist>
 ;
-; 约定（与 scripts/build-windows-app.ps1 一致）：yunong.exe、yunong_core.dll、
-; flutter_windows.dll 必须在**同一个目录**，data\ 整个子目录一起带上。
+; 约定（与 scripts/build-windows-app.ps1 一致）：yunong.exe、sqlite3.dll、
+; flutter_windows.dll 必须在**同一个目录**，data\ 整个子目录一起带上（v2 纯 Dart，无 Rust DLL）。
 
 #ifndef MyAppVersion
   #define MyAppVersion "0.0.0"

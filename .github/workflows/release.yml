@@ -33,24 +33,22 @@ jobs:
   # 同一个来源推导（安装包由 ISCC /DMyAppVersion 注入，APK 由 pubspec 的 version 决定），
   # 所以这里卡住就等于卡住了四个产物版本。
   version-check:
-    name: 版本号一致性（tag / Cargo.toml / pubspec.yaml）
+    name: 版本号一致性（tag / pubspec.yaml）
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: 校验三处版本一致
+      - name: 校验版本号一致
         run: |
           set -euo pipefail
-          cargo_version=$(awk -F'"' '/^\[workspace\.package\]/{f=1;next} f&&/^\[/{exit} f&&/^version[[:space:]]*=/{print $2;exit}' Cargo.toml)
           pubspec_version=$(sed -nE 's/^version:[[:space:]]*([0-9]+\.[0-9]+\.[0-9]+)(\+[0-9]+)?.*/\1/p' app/pubspec.yaml | head -n 1)
-          echo "Cargo.toml=$cargo_version  pubspec.yaml=$pubspec_version  ref=$GITHUB_REF_NAME ($GITHUB_REF_TYPE)"
-          [ -n "$cargo_version" ] && [ -n "$pubspec_version" ] || { echo "::error::读不到版本号"; exit 1; }
-          [ "$cargo_version" = "$pubspec_version" ] || { echo "::error::Cargo.toml 与 pubspec.yaml 版本不一致"; exit 1; }
+          echo "pubspec.yaml=$pubspec_version  ref=$GITHUB_REF_NAME ($GITHUB_REF_TYPE)"
+          [ -n "$pubspec_version" ] || { echo "::error::读不到 app/pubspec.yaml 的版本号"; exit 1; }
           if [ "$GITHUB_REF_TYPE" = "tag" ]; then
             tag_version="${GITHUB_REF_NAME#v}"
-            [ "$tag_version" = "$cargo_version" ] || { echo "::error::tag $GITHUB_REF_NAME 与 Cargo.toml $cargo_version 不一致"; exit 1; }
+            [ "$tag_version" = "$pubspec_version" ] || { echo "::error::tag $GITHUB_REF_NAME 与 app/pubspec.yaml $pubspec_version 不一致"; exit 1; }
           fi
 
   # ── 服务端镜像 → GHCR ──────────────────────────────────────────────
@@ -77,22 +75,16 @@ jobs:
           git fetch --no-tags --prune origin '+refs/heads/main:refs/remotes/origin/main'
           git merge-base --is-ancestor HEAD origin/main \
             || { echo "::error::${GITHUB_REF_NAME} 指向的提交不在 main 上"; exit 1; }
-      - name: 校验 tag 与 workspace 版本一致
+      - name: 校验 tag 与 app/pubspec.yaml 版本一致
         if: github.event_name == 'push'
         run: |
           set -euo pipefail
           tag="${GITHUB_REF_NAME#v}"
-          ws=$(awk -F'"' '/^\[workspace\.package\]/{f=1; next} f && /^\[/{exit} f && /^version[[:space:]]*=/{print $2; exit}' Cargo.toml)
-          [ -n "$ws" ] || { echo "::error::读不到 Cargo.toml 的 [workspace.package].version"; exit 1; }
-          echo "tag=$tag workspace_version=$ws"
-          [ "$tag" = "$ws" ] \
-            || { echo "::error::tag v$tag 与 Cargo.toml workspace 版本 $ws 不一致——先对齐版本号再打标签"; exit 1; }
-          # 端侧版本由 app/pubspec.yaml 维护，不一致只警告（APK 版本号会对不上，但不阻塞镜像发布）
-          app_ver=$(sed -n 's/^version:[[:space:]]*//p' app/pubspec.yaml | head -n 1)
-          case "$app_ver" in
-            "$tag"+*) echo "app_version=$app_ver" ;;
-            *) echo "::warning::app/pubspec.yaml 版本是 '$app_ver'，与 tag v$tag 不一致" ;;
-          esac
+          app_ver=$(sed -nE 's/^version:[[:space:]]*([0-9]+\.[0-9]+\.[0-9]+)(\+[0-9]+)?.*/\1/p' app/pubspec.yaml | head -n 1)
+          [ -n "$app_ver" ] || { echo "::error::读不到 app/pubspec.yaml 的 version"; exit 1; }
+          echo "tag=$tag app_version=$app_ver"
+          [ "$tag" = "$app_ver" ] \
+            || { echo "::error::tag v$tag 与 app/pubspec.yaml 版本 $app_ver 不一致——先对齐版本号再打标签"; exit 1; }
       - name: 启用 buildx
         uses: docker/setup-buildx-action@v4
       # 分支名（干跑时）含 / 不能直接当镜像 tag，这里统一归一化；tag push 时 vX.Y.Z 原样保留
@@ -179,37 +171,28 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: 安装 JDK 17
+      - name: 安装 JDK 21（与 ci.yml 及 Gradle 8.13+ 统一）
         uses: actions/setup-java@v6
         with:
           distribution: temurin
-          java-version: "17"
+          java-version: "21"
       - name: 安装 Flutter（stable + 缓存 SDK）
         uses: subosito/flutter-action@v2
         with:
-          # 钉死 Flutter 版本（#t14）：避免 stable 漂移到 3.50.x 后要求 Gradle ≥9.3.1、
-          # 并把 package:flutter/material.dart 标记 deprecated。基线版本 3.47.4。
           flutter-version: '3.47.4'
           cache: true
       - name: flutter pub get
         working-directory: app
         run: flutter pub get
-      # t175 P0：发布 APK 必须自带 Rust 端侧核心（之前这里漏了，发出去的 APK 里没有
-      # libyunong_core.so → 手机上 dlopen 失败、端侧核心不可用）。与 ci.yml 的 android-apk 保持同一套。
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-linux-android
-      - uses: Swatinem/rust-cache@v2
-      - name: 确保 NDK 可用
+      # 审计 P0 护栏：正式 tag 发布强制要求配置签名 Secrets，严禁静默产出 debug 签名 APK！
+      - name: 护栏：正式 tag 发布必须配置 release 签名 Secrets
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
         run: |
           set -euo pipefail
-          sdk="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
-          if [ -n "${ANDROID_NDK_HOME:-}" ] && [ -d "${ANDROID_NDK_HOME:-}" ]; then echo "NDK: $ANDROID_NDK_HOME"; exit 0; fi
-          if [ -d "$sdk/ndk" ] && [ -n "$(ls -A "$sdk/ndk" 2>/dev/null)" ]; then echo "NDK: $(ls -A "$sdk/ndk")"; exit 0; fi
-          echo "::notice::runner 无预装 NDK，安装 ndk;27.2.12479018"
-          yes | "$sdk/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018" > /dev/null
-      - name: 交叉编译 Rust 端侧核心（arm64-v8a）
-        run: pwsh scripts/build-android-core.ps1 -Abi arm64-v8a
+          if [ -z "${KEYSTORE_BASE64:-}" ] || [ -z "${KEYSTORE_PASSWORD:-}" ] || [ -z "${KEY_ALIAS:-}" ] || [ -z "${KEY_PASSWORD:-}" ]; then
+            echo "::error::正式发布缺少签名 Secrets（KEYSTORE_BASE64 / KEYSTORE_PASSWORD / KEY_ALIAS / KEY_PASSWORD），拒绝产出 debug 签名发布包"
+            exit 1
+          fi
       # 四个签名 secret 齐备才走 release 签名
       - name: 解码 keystore 并写 key.properties
         if: env.KEYSTORE_BASE64 != ''
@@ -248,12 +231,7 @@ jobs:
           # 因此最终 APK 只剩 lib/arm64-v8a/（严格单 ABI，见下方护栏）。
           # 不用 --split-per-abi：它与 abiFilters 互斥（AGP 直接报 conflicting configuration）。
           flutter build apk --release --target-platform android-arm64
-      # 护栏（#82，严格单 ABI）：APK 里 **有且仅有** arm64-v8a 一个 ABI，且必须内含 libyunong_core.so。
-      # 背景：t175（run 42449402603）在无 jni 依赖时产出纯 arm64 单 ABI 包（14,578,311 B）；
-      #   PR #79 引入 path_provider → path_provider_android 2.3.1 → jni，其预编译 libdartjni.so 带
-      #   armeabi-v7a/x86_64 两套，绕过 abiFilters 混进 APK；本护栏不允许用"放宽护栏"掩盖该混合包，
-      #   而是要求 build.gradle.kts 的 packaging.jniLibs.excludes 真正把它们剔掉。
-      - name: 护栏：APK 必须严格只有 arm64-v8a 一个 ABI 且含 libyunong_core.so
+      - name: 护栏：APK 必须严格只有 arm64-v8a 一个 ABI（纯 Dart，无 libyunong_core.so）
         working-directory: app
         run: |
           set -euo pipefail
@@ -263,19 +241,14 @@ jobs:
           failed=0
           for apk in "${apks[@]}"; do
             echo "===== $apk ($(du -h "$apk" | cut -f1)) ====="
-            echo "--- lib/ 列表 ---"
             unzip -l "$apk" | awk '$4 ~ /^lib\// {print}'
             abis=$(unzip -l "$apk" | awk '$4 ~ /^lib\// {split($4,a,"/"); print a[2]}' | sort -u | tr '\n' ' ')
             echo "abis: $abis"
-            if ! unzip -l "$apk" | grep -q 'lib/arm64-v8a/libyunong_core.so'; then
-              echo "::error::$apk 缺 lib/arm64-v8a/libyunong_core.so（arm64 真机会 dlopen 失败）"
-              failed=1
-            fi
             if [ "$(echo $abis | wc -w)" -ne 1 ] || [ "$(echo $abis | tr -d ' ')" != "arm64-v8a" ]; then
-              echo "::error::$apk 出现多个/非 arm64 ABI（$abis）：必须是严格单 ABI arm64-v8a（混合包在其它 ABI 上必坏）"
+              echo "::error::$apk 出现多个/非 arm64 ABI（$abis）：必须是严格单 ABI arm64-v8a"
               failed=1
             fi
-            [ "$failed" -eq 0 ] && echo "OK：$apk 严格只有 arm64-v8a 且含 libyunong_core.so"
+            [ "$failed" -eq 0 ] && echo "OK：$apk 严格只有 arm64-v8a（纯 Dart）"
           done
           exit $failed
 
@@ -345,20 +318,13 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
       - uses: subosito/flutter-action@v2
         with:
-          # 钉死 Flutter 版本（#t14）：避免 stable 漂移到 3.50.x 后要求 Gradle ≥9.3.1、
-          # 并把 package:flutter/material.dart 标记 deprecated。基线版本 3.47.4。
           flutter-version: '3.47.4'
           cache: true
-      # Windows 构建不需要 gradle：这里不需要 setup-gradle / 分发预热。
-      # （曾误把 Android 的预热步骤插进本 job，在 PowerShell 下解析 bash 语法直接 ParserError。）
-      # flutter_inappwebview 的 Windows 实现要 nuget 拉 nlohmann.json，缺了会 MSB3073
       - name: 安装 nuget 与 Inno Setup 6
         run: choco install nuget.commandline innosetup -y --no-progress
-      - name: 构建应用（Flutter Windows + Rust core DLL）
+      - name: 构建应用（纯 Flutter Windows）
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -387,12 +353,12 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          $version = (Select-String -Path app/pubspec.yaml -Pattern '^version:\s*([0-9]+\.[0-9]+\.[0-9]+)').Matches[0].Groups[1].Value
           Write-Host "version=$version"
           pwsh scripts/build-windows-installer.ps1 -Version $version -SkipAppBuild -OutputDir dist
           Get-ChildItem dist | Format-Table Name,Length
 
-      # 端到端验证：静默装到临时目录 → 三个 DLL 与 data\ 都在 → 静默卸载 → 用户数据仍保留
+      # 端到端验证：静默装到临时目录 → 运行时 DLL 与 data\ 都在 → 静默卸载 → 用户数据仍保留
       - name: 从零安装验证（静默安装/卸载 + 用户数据保留）
         shell: pwsh
         run: |
@@ -405,7 +371,7 @@ jobs:
           "keep me" | Set-Content $sentinel
 
           Start-Process -Wait -FilePath $setup -ArgumentList @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-", "/DIR=$target")
-          foreach ($f in @("yunong.exe", "yunong_core.dll", "flutter_windows.dll")) {
+          foreach ($f in @("yunong.exe", "flutter_windows.dll", "sqlite3.dll")) {
               $p = Join-Path $target $f
               if (-not (Test-Path $p)) { throw "安装后缺少 $f（DLL 必须与 exe 同目录）" }
               Write-Host ("OK {0} = {1:N1} MB" -f $f, ((Get-Item $p).Length / 1MB))
