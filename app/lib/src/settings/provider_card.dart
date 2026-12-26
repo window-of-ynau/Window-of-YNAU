@@ -8,6 +8,8 @@ import 'package:flutter/material.dart';
 import '../core/provider_store.dart';
 import '../core/secret_service.dart';
 import '../l10n/strings.dart';
+import '../theme/yunong_tokens.dart';
+import '../ui/workbench_chrome.dart';
 
 class ProviderCard extends StatefulWidget {
   const ProviderCard({super.key, required this.store, required this.secrets});
@@ -130,67 +132,157 @@ class _ProviderCardState extends State<ProviderCard> {
     await _refreshKeys();
   }
 
-  String _subtitleFor(ProviderConfig provider) {
+  ({String label, StatusTone tone}) _keyBadgeFor(ProviderConfig provider) {
+    if (widget.secrets == null) {
+      return (label: SettingsS.coreUnavailableSuffix, tone: StatusTone.neutral);
+    }
     final SecretStatus? status = _status[provider.id];
     final bool hasKey = (status?.set ?? false) ||
         (provider.id == ProviderStore.defaultProviderId && _legacyKey);
-    if (widget.secrets == null) {
-      return SettingsS.providerSubtitleCoreUnavailable(provider.baseUrl);
+    if (!hasKey) {
+      return (label: SettingsS.keyMissing, tone: StatusTone.warning);
     }
-    return SettingsS.providerSubtitle(
-      provider.baseUrl,
-      hasKey: hasKey,
-      broken: status?.broken ?? false,
-    );
+    if (status?.broken ?? false) {
+      return (label: SettingsS.keyBroken, tone: StatusTone.danger);
+    }
+    return (label: SettingsS.keySaved, tone: StatusTone.accent);
   }
 
   @override
   Widget build(BuildContext context) {
     final ThemeData theme = Theme.of(context);
+    final YunongTokens t = context.tokens;
     final List<ProviderConfig> providers = widget.store.providers;
+
     return Material(
       type: MaterialType.transparency,
       child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
-          for (final ProviderConfig provider in providers)
-            RadioListTile<String>(
-              value: provider.id,
-              // ignore: deprecated_member_use
-              groupValue: widget.store.activeId,
-              // ignore: deprecated_member_use
-              onChanged: _busy ? null : (String? id) => widget.store.setActive(id ?? provider.id),
-              title: Text(provider.name),
-              subtitle: Text(_subtitleFor(provider), maxLines: 1, overflow: TextOverflow.ellipsis),
-              secondary: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: <Widget>[
-                  IconButton(
-                    tooltip: SettingsS.edit,
-                    onPressed: _busy ? null : () => _edit(provider: provider),
-                    icon: const Icon(Icons.edit_outlined, size: 18),
-                  ),
-                  IconButton(
-                    tooltip: SettingsS.delete,
-                    onPressed: _busy || providers.length <= 1 ? null : () => _delete(provider),
-                    icon: const Icon(Icons.delete_outline, size: 18),
-                  ),
-                ],
+          for (int i = 0; i < providers.length; i++) ...<Widget>[
+            if (i > 0)
+              Divider(
+                height: t.borderWidth,
+                thickness: t.borderWidth,
+                color: t.hairline,
               ),
+            Builder(
+              builder: (BuildContext context) {
+                final ProviderConfig provider = providers[i];
+                final bool active = provider.id == widget.store.activeId;
+                final ({String label, StatusTone tone}) badge =
+                    _keyBadgeFor(provider);
+                return InkWell(
+                  borderRadius: BorderRadius.circular(t.radiusS),
+                  onTap: _busy ? null : () => widget.store.setActive(provider.id),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 10),
+                    child: Row(
+                      children: <Widget>[
+                        Icon(
+                          active
+                              ? Icons.radio_button_checked
+                              : Icons.radio_button_off,
+                          size: 18,
+                          color: active ? t.accent : t.inkFaint,
+                        ),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: <Widget>[
+                              Row(
+                                children: <Widget>[
+                                  Flexible(
+                                    child: Text(
+                                      provider.name,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: theme.textTheme.bodyMedium
+                                          ?.copyWith(
+                                        color: t.ink,
+                                        fontWeight: active
+                                            ? FontWeight.w600
+                                            : FontWeight.w500,
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  StatusPill(
+                                    label: badge.label,
+                                    tone: badge.tone,
+                                  ),
+                                ],
+                              ),
+                              const SizedBox(height: 2),
+                              Text(
+                                provider.baseUrl,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: theme.textTheme.bodySmall
+                                    ?.copyWith(color: t.inkSoft),
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        IconButton(
+                          tooltip: SettingsS.edit,
+                          onPressed:
+                              _busy ? null : () => _edit(provider: provider),
+                          iconSize: 18,
+                          padding: EdgeInsets.zero,
+                          constraints:
+                              const BoxConstraints.tightFor(width: 34, height: 34),
+                          icon: Icon(Icons.edit_outlined, color: t.inkSoft),
+                        ),
+                        IconButton(
+                          tooltip: SettingsS.delete,
+                          onPressed: _busy || providers.length <= 1
+                              ? null
+                              : () => _delete(provider),
+                          iconSize: 18,
+                          padding: EdgeInsets.zero,
+                          constraints:
+                              const BoxConstraints.tightFor(width: 34, height: 34),
+                          icon: Icon(
+                            Icons.delete_outline,
+                            color: providers.length <= 1
+                                ? t.inkFaint
+                                : t.inkSoft,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                );
+              },
+            ),
+          ],
+          if (providers.isNotEmpty)
+            Divider(
+              height: t.borderWidth,
+              thickness: t.borderWidth,
+              color: t.hairline,
             ),
           Padding(
-            padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+            padding: const EdgeInsets.only(top: 10, bottom: 2),
             child: Row(
               children: <Widget>[
                 Expanded(
                   child: Text(
-                    // 协议不可选：Rust 侧自动解析（responses → messages → completions）
-                    protocolAutoLabel(widget.store.activeOrNull?.name ?? ProviderStore.placeholderLabel),
-                    style: theme.textTheme.bodySmall?.copyWith(color: theme.hintColor),
+                    // 协议不可选：端侧按 provider 自动解析（responses → messages → completions）
+                    protocolAutoLabel(
+                      widget.store.activeOrNull?.name ??
+                          ProviderStore.placeholderLabel,
+                    ),
+                    style: theme.textTheme.bodySmall?.copyWith(color: t.inkSoft),
                   ),
                 ),
-                TextButton.icon(
+                const SizedBox(width: 12),
+                OutlinedButton.icon(
                   onPressed: _busy ? null : () => _edit(),
-                  icon: const Icon(Icons.add, size: 18),
+                  icon: const Icon(Icons.add, size: 16),
                   label: const Text(SettingsS.addProvider),
                 ),
               ],

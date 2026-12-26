@@ -53,6 +53,8 @@ class UiS {
   static const String navSettings = '设置';
   static const String assistantLabel = 'AI 助理';
   static const String userLabel = '你';
+
+  static String navSectionCampusCount(int count) => '$navSectionCampus · $count';
 }
 
 class ChatS {
@@ -118,6 +120,18 @@ class SettingsS {
   static const String cloudAccountTitle = '套餐账号';
   static const String cloudAccountSignedOut = '未登录 · 可在对话页模型选择器中登录云端套餐';
   static const String cloudAccountSignedInPrefix = '已登录 · ';
+  static const String statusSignedIn = '已登录';
+  static const String statusSignedOut = '未登录';
+  static const String chatSettingsViewInChat = '（在对话页查看）';
+  static const String coreStatusPrefix = '端侧核心：';
+
+  static String dataDirDefaultSubtitle(String dir) => '$dir（默认）';
+  static String dataDirOverrideSubtitle(String dir, String sourceLabel) =>
+      '$dir（覆盖：$sourceLabel）';
+  static String portableModeSubtitle(String dir) => '数据在 $dir';
+  static String versionSubtitle(String version, String buildLabel) =>
+      '云农之窗 $version · $buildLabel';
+  static String switchToThemeSemantics(String label) => '切换到$label主题';
 
   static const String glassTitle = '背景模糊（可选）';
   static const String glassEnabledSub = '默认关闭以保障高帧率；仅「深海夜幕」深色下可按需开启';

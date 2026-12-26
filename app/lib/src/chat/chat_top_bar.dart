@@ -14,6 +14,8 @@ import 'package:flutter/material.dart';
 
 import '../core/debug_flags.dart';
 import '../l10n/strings.dart';
+import '../theme/yunong_tokens.dart';
+import '../ui/workbench_chrome.dart';
 
 /// 顶栏。
 class ChatTopBar extends StatelessWidget {
@@ -80,75 +82,92 @@ class ChatTopBar extends StatelessWidget {
   }
 
   Widget _buildBar(BuildContext context, ThemeData theme) {
-    return Padding(
-      padding: compact
-          ? const EdgeInsets.fromLTRB(8, 0, 8, 0)
-          : const EdgeInsets.fromLTRB(12, 8, 12, 0),
+    final YunongTokens t = context.tokens;
+    final bool isReadyOrStreaming =
+        statusLabel == ChatS.statusReady || statusLabel == ChatS.statusStreaming;
+    final StatusTone pillTone =
+        (keyDegraded || !isReadyOrStreaming) ? StatusTone.warning : StatusTone.accent;
+    final double barHeight = compact ? kCompactStatusHeight : 48;
+
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: t.canvas,
+        border: Border(bottom: BorderSide(color: t.hairline, width: t.borderWidth)),
+      ),
       child: SizedBox(
-        height: compact ? kCompactStatusHeight : null,
-        child: Row(
-          children: <Widget>[
-            // t25 F4：手机档的汉堡直接在这一行里（左侧）。
-            if (leading != null) ...<Widget>[leading!, const SizedBox(width: 4)],
-            // t132：顶栏不再放「直连/套餐」切换（与模型选择器里的「套餐通道」重复）。
-            // 通道选择只保留在模型选择器弹层里；顶栏左侧用标题占位，右侧是 ⓘ 与 ⋮。
-            Expanded(
-              child: Align(
-                alignment: Alignment.centerLeft,
-                child: Text(
-                  statusLabel,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: theme.textTheme.bodySmall?.copyWith(color: theme.hintColor),
+        height: barHeight,
+        child: Padding(
+          padding: EdgeInsets.symmetric(horizontal: compact ? 8 : 16),
+          child: Row(
+            children: <Widget>[
+              // t25 F4：手机档的汉堡直接在这一行里（左侧）。
+              if (leading != null) ...<Widget>[leading!, const SizedBox(width: 4)],
+              Expanded(
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: StatusPill(
+                    label: statusLabel,
+                    tone: pillTone,
+                  ),
                 ),
               ),
-            ),
-            const SizedBox(width: 4),
-            // t25 F6：手机档的 ⚙ 设置快捷入口（与 ⓘ/⋮ 同排）。
-            if (trailing != null) ...<Widget>[trailing!, const SizedBox(width: 2)],
-            // t132：搜索/Key/状态信息统一收进 ⓘ（不再占一整条横幅）。
-            IconButton(
-              key: const Key('chat-info'),
-              tooltip: ChatS.statusTooltip,
-              onPressed: onInfo,
-              iconSize: 20,
-              padding: compact ? EdgeInsets.zero : null,
-              constraints: compact ? const BoxConstraints.tightFor(width: 44, height: 44) : null,
-              icon: Icon(
-                keyDegraded ? Icons.warning_amber_outlined : Icons.info_outline,
-                color: keyDegraded ? theme.colorScheme.tertiary : theme.hintColor,
+              const SizedBox(width: 6),
+              // t25 F6：手机档的 ⚙ 设置快捷入口（与 ⓘ/⋮ 同排）。
+              if (trailing != null) ...<Widget>[trailing!, const SizedBox(width: 2)],
+              // t132：搜索/Key/状态信息统一收进 ⓘ（不再占一整条横幅）。
+              IconButton(
+                key: const Key('chat-info'),
+                tooltip: ChatS.statusTooltip,
+                onPressed: onInfo,
+                iconSize: 19,
+                padding: EdgeInsets.zero,
+                constraints: BoxConstraints.tightFor(
+                  width: compact ? 40 : 36,
+                  height: compact ? 40 : 36,
+                ),
+                style: IconButton.styleFrom(
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+                icon: Icon(
+                  keyDegraded ? Icons.warning_amber_outlined : Icons.info_outline,
+                  color: keyDegraded ? t.warnFg : t.inkSoft,
+                ),
               ),
-            ),
-            const SizedBox(width: 2),
-            PopupMenuButton<String>(
-              key: const Key('chat-menu'),
-              tooltip: ChatS.more,
-              icon: const Icon(Icons.more_vert),
-              constraints: compact ? const BoxConstraints.tightFor(width: 44, height: 44) : null,
-              onSelected: (String value) {
-                switch (value) {
-                  case 'local':
-                    onLocalSearch();
-                  case 'memory':
-                    onMemory();
-                  case 'diagnostics':
-                    onDiagnostics();
-                  case 'clear':
-                    onClearConversation();
-                }
-              },
-              itemBuilder: (BuildContext context) => <PopupMenuEntry<String>>[
-                const PopupMenuItem<String>(value: 'local', child: Text(ChatS.menuLocalSearch)),
-                const PopupMenuItem<String>(value: 'memory', child: Text(ChatS.menuMemory)),
-                // t153：诊断入口在 **release 构建里隐藏**（调试用途），代码保留。
-                if (_showDebug)
-                  const PopupMenuItem<String>(
-                      value: 'diagnostics', child: Text(ChatS.menuDiagnostics)),
-                const PopupMenuDivider(),
-                const PopupMenuItem<String>(value: 'clear', child: Text(ChatS.menuClear)),
-              ],
-            ),
-          ],
+              const SizedBox(width: 2),
+              PopupMenuButton<String>(
+                key: const Key('chat-menu'),
+                tooltip: ChatS.more,
+                icon: Icon(Icons.more_vert, size: 19, color: t.inkSoft),
+                padding: EdgeInsets.zero,
+                constraints: BoxConstraints.tightFor(
+                  width: compact ? 40 : 36,
+                  height: compact ? 40 : 36,
+                ),
+                onSelected: (String value) {
+                  switch (value) {
+                    case 'local':
+                      onLocalSearch();
+                    case 'memory':
+                      onMemory();
+                    case 'diagnostics':
+                      onDiagnostics();
+                    case 'clear':
+                      onClearConversation();
+                  }
+                },
+                itemBuilder: (BuildContext context) => <PopupMenuEntry<String>>[
+                  const PopupMenuItem<String>(value: 'local', child: Text(ChatS.menuLocalSearch)),
+                  const PopupMenuItem<String>(value: 'memory', child: Text(ChatS.menuMemory)),
+                  // t153：诊断入口在 **release 构建里隐藏**（调试用途），代码保留。
+                  if (_showDebug)
+                    const PopupMenuItem<String>(
+                        value: 'diagnostics', child: Text(ChatS.menuDiagnostics)),
+                  const PopupMenuDivider(),
+                  const PopupMenuItem<String>(value: 'clear', child: Text(ChatS.menuClear)),
+                ],
+              ),
+            ],
+          ),
         ),
       ),
     );

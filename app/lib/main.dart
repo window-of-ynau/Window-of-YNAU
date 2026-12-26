@@ -37,6 +37,7 @@ import 'src/core/auth_service.dart';
 import 'src/core/secret_service.dart';
 import 'src/l10n/learning_strings.dart';
 import 'src/l10n/memory_kb_strings.dart';
+import 'src/l10n/strings.dart';
 import 'src/memory/kb_pack_panel.dart';
 import 'src/memory/learner_profile_panel.dart';
 import 'src/theme/context_menu.dart';
@@ -48,8 +49,8 @@ import 'src/settings/settings_page.dart';
 import 'src/theme/theme_controller.dart';
 import 'src/theme/paper_texture.dart';
 import 'src/theme/glass_performance.dart';
-import 'src/theme/themes.dart';
 import 'src/theme/yunong_tokens.dart';
+import 'src/ui/workbench_chrome.dart';
 
 Future<void> main(List<String> args) async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -192,7 +193,7 @@ class _YunongAppState extends State<YunongApp> {
   void _syncGlassGovernor() {
     unawaited(_syncTitleBar());
     final bool needsGlass = _controller.themeId == AppThemeId.deepGlass &&
-        tokensFor(AppThemeId.deepGlass, Brightness.dark).glass != null;
+        _controller.glassMode != GlassMode.off;
     if (needsGlass) {
       _glass.attach();
     } else {
@@ -225,10 +226,7 @@ class _YunongAppState extends State<YunongApp> {
             // t96：右键/长按的文本选择菜单必须实心（glass 主题下默认会透底）
             theme: _controller.theme(Brightness.light),
             darkTheme: _controller.theme(Brightness.dark),
-            // P1-3：不再单独选明暗；主题自身决定（B 深蓝玻璃=深色，A/C=浅色）
-      themeMode: _controller.themeId == AppThemeId.deepGlass
-          ? ThemeMode.dark
-          : ThemeMode.light,
+            themeMode: _controller.themeMode,
             // 画布背景：B 的深蓝渐变、C 的纸纹都铺在这里（Scaffold 对这些主题透明），
             // 这样所有路由（设置页、课表页）都叠在同一层背景上，切页不会"闪白"。
             builder: (BuildContext context, Widget? child) {
@@ -382,6 +380,23 @@ class _HomeShellState extends State<HomeShell> {
   }
 
   _NavTarget _selectedTarget = const _NavTarget.chat();
+
+  /// Lazy-mounted persistent pane cache: preserves widget State across tab switches.
+  final List<_NavTarget> _mountedTargets = <_NavTarget>[
+    const _NavTarget.chat(),
+  ];
+  final Map<_NavTarget, Widget> _mountedWidgets = <_NavTarget, Widget>{};
+  bool? _lastIsPhone;
+  bool? _lastIsDesktopSurface;
+
+  @override
+  void didUpdateWidget(covariant HomeShell oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.databaseOverride != widget.databaseOverride ||
+        oldWidget.platformProfileOverride != widget.platformProfileOverride) {
+      _mountedWidgets.clear();
+    }
+  }
 
   /// t117：侧栏折叠状态。
   ///
@@ -580,28 +595,48 @@ class _HomeShellState extends State<HomeShell> {
     final Widget? phoneMenu = phone ? _PhoneMenuButton(onTap: _openDrawer) : null;
     final Widget? phoneSettings = phone ? _PhoneSettingsButton(onTap: _openSettings) : null;
 
+    if (_lastIsPhone != phone || _lastIsDesktopSurface != isDesktopSurface) {
+      _lastIsPhone = phone;
+      _lastIsDesktopSurface = isDesktopSurface;
+      _mountedWidgets.clear();
+      _mountedTargets.removeWhere(
+        (_NavTarget t) => t.kind != _NavTargetKind.chat && t != activeTarget,
+      );
+    }
+    if (!_mountedTargets.contains(activeTarget)) {
+      _mountedTargets.add(activeTarget);
+    }
+    for (final _NavTarget target in _mountedTargets) {
+      _mountedWidgets.putIfAbsent(target, () {
+        final Widget pane = target.kind == _NavTargetKind.chat
+            ? _ChatPane(
+                chatSettings: _chatSettings,
+                providerStore: _providers,
+                secrets: _secrets,
+                auth: _auth,
+                statusLeading: phoneMenu,
+                statusTrailing: phoneSettings,
+                externalPromptNotifier: _externalPromptNotifier,
+                onExternalPromptConsumed: _clearExternalPrompt,
+              )
+            : _buildActiveNonChatPane(
+                target: target,
+                isDesktopSurface: isDesktopSurface,
+                phoneMenu: phoneMenu,
+                phoneSettings: phoneSettings,
+              );
+        return RepaintBoundary(
+          key: ValueKey<_NavTarget>(target),
+          child: pane,
+        );
+      });
+    }
+    final int activeIndex = _mountedTargets.indexOf(activeTarget);
     final Widget panes = IndexedStack(
-      index: activeTarget.kind == _NavTargetKind.chat ? 0 : 1,
+      index: activeIndex < 0 ? 0 : activeIndex,
       children: <Widget>[
-        _ChatPane(
-          chatSettings: _chatSettings,
-          providerStore: _providers,
-          secrets: _secrets,
-          auth: _auth,
-          statusLeading: phoneMenu,
-          statusTrailing: phoneSettings,
-          externalPromptNotifier: _externalPromptNotifier,
-          onExternalPromptConsumed: _clearExternalPrompt,
-        ),
-        if (activeTarget.kind == _NavTargetKind.chat)
-          const SizedBox.shrink()
-        else
-          _buildActiveNonChatPane(
-            target: activeTarget,
-            isDesktopSurface: isDesktopSurface,
-            phoneMenu: phoneMenu,
-            phoneSettings: phoneSettings,
-          ),
+        for (final _NavTarget target in _mountedTargets)
+          _mountedWidgets[target]!,
       ],
     );
 
@@ -617,16 +652,30 @@ class _HomeShellState extends State<HomeShell> {
         if (!tablet)
           SizedBox(
             height: kStatusRowHeight,
-            // Column 的 crossAxisAlignment.stretch 会把子项拉到整栏宽 —— 用 Align 包一层，
-            // 让 64dp 图标列保持 64（汉堡图标中心 x=32，与侧栏项同一竖线）。
-            child: Align(
-              alignment: Alignment.centerLeft,
-              child: _IconColumnButton(
-                buttonKey: const Key('sidebar-toggle'),
-                icon: collapsed ? Icons.menu : Icons.menu_open,
-                tooltip: collapsed ? '展开侧栏' : '折叠侧栏',
-                onTap: _toggleSidebar,
-              ),
+            child: Row(
+              children: <Widget>[
+                _IconColumnButton(
+                  buttonKey: const Key('sidebar-toggle'),
+                  icon: collapsed ? Icons.menu : Icons.menu_open,
+                  tooltip: collapsed ? UiS.expandSidebar : UiS.collapseSidebar,
+                  onTap: _toggleSidebar,
+                ),
+                if (!collapsed)
+                  Expanded(
+                    child: Padding(
+                      padding: const EdgeInsets.only(right: 12),
+                      child: Text(
+                        _brand.appName,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                              color: tokens.ink,
+                              fontWeight: FontWeight.w600,
+                            ),
+                      ),
+                    ),
+                  ),
+              ],
             ),
           ),
         Expanded(
@@ -669,10 +718,7 @@ class _HomeShellState extends State<HomeShell> {
                 bottom: true,
                 left: false,
                 right: false,
-                child: AnimatedSwitcher(
-                  duration: const Duration(milliseconds: 180),
-                  child: rail,
-                ),
+                child: rail,
               ),
             ),
           ),
@@ -859,119 +905,40 @@ class _MemoryKbHubPaneState extends State<_MemoryKbHubPane> {
 
   @override
   Widget build(BuildContext context) {
-    final YunongTokens tokens = context.tokens;
+    final bool compact = widget.statusLeading != null;
     return Column(
       key: const Key('memory-kb-hub'),
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
-        SizedBox(
-          height: _HomeShellState.kStatusRowHeight,
-          child: Material(
-            color: tokens.surface,
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 8),
-              child: Row(
-                children: <Widget>[
-                  if (widget.statusLeading != null) ...<Widget>[
-                    widget.statusLeading!,
-                    const SizedBox(width: 4),
-                  ],
-                  Expanded(
-                    child: Text(
-                      CapabilityS.memoryKbTitle,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: Theme.of(context)
-                          .textTheme
-                          .titleSmall
-                          ?.copyWith(color: tokens.ink),
-                    ),
-                  ),
-                  if (widget.statusTrailing != null) widget.statusTrailing!,
-                ],
+        WorkbenchHeader(
+          title: CapabilityS.memoryKbTitle,
+          leading: widget.statusLeading,
+          trailing: widget.statusTrailing,
+          height: compact ? _HomeShellState.kStatusRowHeight : 52,
+          center: WorkbenchSegmentedTabs<int>(
+            compact: compact,
+            selected: _tabIndex,
+            onSelected: (int next) => setState(() => _tabIndex = next),
+            items: const <SegmentedTabItem<int>>[
+              SegmentedTabItem<int>(
+                value: 0,
+                label: LearnerMemoryS.sectionProfileTitle,
+                itemKey: Key('memory-hub-tab-learner'),
               ),
-            ),
+              SegmentedTabItem<int>(
+                value: 1,
+                label: KbPackS.sectionPacksTitle,
+                itemKey: Key('memory-hub-tab-kb'),
+              ),
+            ],
           ),
         ),
-        Container(height: 1, color: tokens.hairline),
-        Material(
-          color: tokens.surface,
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-            child: SingleChildScrollView(
-              scrollDirection: Axis.horizontal,
-              child: Row(
-                children: <Widget>[
-                  _HubTabChip(
-                    buttonKey: const Key('memory-hub-tab-learner'),
-                    label: LearnerMemoryS.sectionProfileTitle,
-                    selected: _tabIndex == 0,
-                    onTap: () => setState(() => _tabIndex = 0),
-                  ),
-                  const SizedBox(width: 8),
-                  _HubTabChip(
-                    buttonKey: const Key('memory-hub-tab-kb'),
-                    label: KbPackS.sectionPacksTitle,
-                    selected: _tabIndex == 1,
-                    onTap: () => setState(() => _tabIndex = 1),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        ),
-        Container(height: 1, color: tokens.hairline),
         Expanded(
           child: _tabIndex == 0
               ? LearnerProfilePanel(engine: widget.learnerEngine)
               : KbPackPanel(controller: widget.kbController),
         ),
       ],
-    );
-  }
-}
-
-class _HubTabChip extends StatelessWidget {
-  const _HubTabChip({
-    required this.buttonKey,
-    required this.label,
-    required this.selected,
-    required this.onTap,
-  });
-
-  final Key buttonKey;
-  final String label;
-  final bool selected;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final YunongTokens tokens = context.tokens;
-    return Material(
-      color: selected ? tokens.accentWash : Colors.transparent,
-      borderRadius: BorderRadius.circular(tokens.radiusS),
-      child: InkWell(
-        key: buttonKey,
-        onTap: onTap,
-        borderRadius: BorderRadius.circular(tokens.radiusS),
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(tokens.radiusS),
-            border: Border.all(
-              color: selected ? tokens.accent : tokens.hairline,
-            ),
-          ),
-          child: Text(
-            label,
-            style: TextStyle(
-              fontSize: 13,
-              fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
-              color: selected ? tokens.ink : tokens.inkSoft,
-            ),
-          ),
-        ),
-      ),
     );
   }
 }
@@ -1174,13 +1141,14 @@ class _Sidebar extends StatelessWidget {
 
           Expanded(
             child: ListView(
-              padding: EdgeInsets.zero,
+              padding: const EdgeInsets.only(top: 4),
               children: <Widget>[
-                if (!narrow && !collapsed) const _DrawerSectionLabel(text: '功能'),
+                if (!narrow && !collapsed)
+                  const _DrawerSectionLabel(text: UiS.navSectionMain),
                 _SidebarItem(
                   collapsed: narrow || collapsed,
                   icon: Icons.chat_bubble_outline,
-                  label: '对话',
+                  label: UiS.navChat,
                   selected: selected.kind == _NavTargetKind.chat,
                   onTap: () => onSelect(const _NavTarget.chat()),
                 ),
@@ -1199,7 +1167,9 @@ class _Sidebar extends StatelessWidget {
                 ],
                 if (entries.isNotEmpty) ...<Widget>[
                   if (!narrow && !collapsed)
-                    _DrawerSectionLabel(text: '校园 · ${entries.length}'),
+                    _DrawerSectionLabel(
+                      text: UiS.navSectionCampusCount(entries.length),
+                    ),
                   for (final CampusEntry entry in entries)
                     _SidebarItem(
                       collapsed: narrow || collapsed,
@@ -1213,12 +1183,12 @@ class _Sidebar extends StatelessWidget {
             ),
           ),
           Padding(
-            padding: const EdgeInsets.only(bottom: 12),
+            padding: const EdgeInsets.only(bottom: 10),
             child: _SidebarItem(
               buttonKey: const Key('sidebar-settings'),
               collapsed: narrow || collapsed,
               icon: Icons.settings_outlined,
-              label: '设置',
+              label: UiS.navSettings,
               selected: false,
               onTap: onOpenSettings,
             ),
@@ -1231,7 +1201,7 @@ class _Sidebar extends StatelessWidget {
   }
 }
 
-/// 侧栏的一项：展开是 ListTile，折叠是带 tooltip 的图标。
+/// 侧栏的一项：圆角内嵌胶囊（140ms 微反馈），展开与折叠均保持图标中心在 x = 32。
 class _SidebarItem extends StatelessWidget {
   const _SidebarItem({
     this.buttonKey,
@@ -1255,8 +1225,9 @@ class _SidebarItem extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final YunongTokens tokens = context.tokens;
-    // #84：默认 inkSoft，选中 ink（不再恒 inkSoft）。
-    final Color iconColor = selected ? tokens.ink : tokens.inkSoft;
+    final Color iconColor = selected ? tokens.accent : tokens.inkSoft;
+    final BorderRadius pillRadius = BorderRadius.circular(10);
+
     final Widget button = SizedBox(
       width: 40,
       height: 40,
@@ -1265,67 +1236,72 @@ class _SidebarItem extends StatelessWidget {
         padding: EdgeInsets.zero,
         iconSize: 20,
         constraints: const BoxConstraints.tightFor(width: 40, height: 40),
-        style: IconButton.styleFrom(tapTargetSize: MaterialTapTargetSize.shrinkWrap),
+        style: IconButton.styleFrom(
+          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+          hoverColor: Colors.transparent,
+          highlightColor: Colors.transparent,
+        ),
         tooltip: label,
         onPressed: onTap,
         isSelected: selected,
         icon: Icon(icon, color: iconColor),
       ),
     );
-    // 64dp 图标列：40×40 按钮居中（图标 20）→ 图标中心 x = 32；
-    // 选中时左缘 3×24 强调条（rail 与侧栏展开共用同一套语言）。
-    final Widget iconColumn = SizedBox(
-      width: _HomeShellState.kIconColumn,
-      child: Stack(
-        alignment: Alignment.center,
-        children: <Widget>[
-          if (selected)
-            Align(
-              alignment: Alignment.centerLeft,
-              child: Container(
-                width: 3,
-                height: 24,
-                decoration: BoxDecoration(
-                  color: tokens.accent,
-                  borderRadius: BorderRadius.circular(2),
-                ),
-              ),
-            ),
-          Center(child: button),
-        ],
-      ),
+
+    // 外边距 horizontal: 8，内层 leading 宽 48 → 8 + 24 = 32（展开/折叠严格像素对齐 x=32）。
+    final Widget leadingIconArea = SizedBox(
+      width: 48,
+      height: 40,
+      child: Center(child: button),
     );
-    if (collapsed) {
-      return iconColumn;
-    }
-    return Material(
-      color: selected ? tokens.surfaceAlt : Colors.transparent,
-      child: InkWell(
-        onTap: onTap,
-        child: Row(
-          children: <Widget>[
-            iconColumn,
-            // 展开态文字起点 x = 64 图标列 + 8 = 72
-            Expanded(
-              child: Padding(
-                padding: const EdgeInsets.only(left: 8),
-                child: Text(
-                  label,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                        color: selected ? tokens.ink : tokens.inkSoft,
-                        fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+      child: AnimatedContainer(
+        duration: tokens.fast,
+        curve: tokens.ease,
+        decoration: BoxDecoration(
+          color: selected ? tokens.accentWash : Colors.transparent,
+          borderRadius: pillRadius,
+        ),
+        child: Material(
+          color: Colors.transparent,
+          child: InkWell(
+            onTap: onTap,
+            borderRadius: pillRadius,
+            child: collapsed
+                ? leadingIconArea
+                : Row(
+                    children: <Widget>[
+                      leadingIconArea,
+                      Expanded(
+                        child: Padding(
+                          padding: const EdgeInsets.only(left: 4, right: 10),
+                          child: Text(
+                            label,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: Theme.of(context)
+                                .textTheme
+                                .bodyMedium
+                                ?.copyWith(
+                                  color: selected ? tokens.ink : tokens.inkSoft,
+                                  fontWeight: selected
+                                      ? FontWeight.w600
+                                      : FontWeight.w500,
+                                ),
+                          ),
+                        ),
                       ),
-                ),
-              ),
-            ),
-          ],
+                    ],
+                  ),
+          ),
         ),
       ),
     );
   }
 }
+
 class _DrawerSectionLabel extends StatelessWidget {
   const _DrawerSectionLabel({required this.text});
 
@@ -1335,14 +1311,14 @@ class _DrawerSectionLabel extends StatelessWidget {
   Widget build(BuildContext context) {
     final YunongTokens t = context.tokens;
     return Padding(
-      padding: const EdgeInsets.fromLTRB(56, 12, 16, 4),
+      padding: const EdgeInsets.fromLTRB(20, 14, 16, 4),
       child: Text(
         text,
         style: Theme.of(context).textTheme.labelSmall?.copyWith(
-          color: t.inkSoft,
-          fontSize: 10,
+          color: t.inkFaint,
+          fontSize: 10.5,
           fontWeight: FontWeight.w600,
-          letterSpacing: 1.2,
+          letterSpacing: 0.9,
         ),
       ),
     );
@@ -1551,14 +1527,14 @@ class _CoverDrawer extends StatelessWidget {
   }
 
   Widget _drawerSectionLabel(BuildContext context, YunongTokens tokens, String text) => Padding(
-        padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+        padding: const EdgeInsets.fromLTRB(20, 14, 16, 4),
         child: Text(
           text,
           style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                color: tokens.inkSoft,
-                fontSize: 10,
+                color: tokens.inkFaint,
+                fontSize: 10.5,
                 fontWeight: FontWeight.w600,
-                letterSpacing: 1.2,
+                letterSpacing: 0.9,
               ),
         ),
       );
@@ -1572,53 +1548,51 @@ class _CoverDrawer extends StatelessWidget {
     required bool selected,
     required VoidCallback onTap,
   }) {
+    final BorderRadius pillRadius = BorderRadius.circular(10);
     return Semantics(
       selected: selected,
       button: true,
       label: label,
-      child: SizedBox(
-        height: 44,
-        child: Material(
-          color: selected ? tokens.surfaceAlt : Colors.transparent,
-          child: InkWell(
-            key: rowKey,
-            onTap: onTap,
-            child: Stack(
-              children: <Widget>[
-                if (selected)
-                  Positioned(
-                    left: 0,
-                    top: 10,
-                    bottom: 10,
-                    child: Container(
-                      width: 3,
-                      decoration: BoxDecoration(
-                        color: tokens.accent,
-                        borderRadius: BorderRadius.circular(2),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+        child: AnimatedContainer(
+          duration: tokens.fast,
+          curve: tokens.ease,
+          height: 42,
+          decoration: BoxDecoration(
+            color: selected ? tokens.accentWash : Colors.transparent,
+            borderRadius: pillRadius,
+          ),
+          child: Material(
+            color: Colors.transparent,
+            child: InkWell(
+              key: rowKey,
+              borderRadius: pillRadius,
+              onTap: onTap,
+              child: Row(
+                children: <Widget>[
+                  const SizedBox(width: 12),
+                  Icon(
+                    icon,
+                    size: 20,
+                    color: selected ? tokens.accent : tokens.inkSoft,
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Text(
+                      label,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 14,
+                        color: selected ? tokens.ink : tokens.inkSoft,
+                        fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
                       ),
                     ),
                   ),
-                Row(
-                  children: <Widget>[
-                    const SizedBox(width: 16),
-                    Icon(icon, size: 20, color: selected ? tokens.ink : tokens.inkSoft),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        label,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 14,
-                          color: selected ? tokens.ink : tokens.inkSoft,
-                          fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 12),
-                  ],
-                ),
-              ],
+                  const SizedBox(width: 12),
+                ],
+              ),
             ),
           ),
         ),

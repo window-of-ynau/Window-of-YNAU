@@ -97,20 +97,32 @@ class ModelSelector extends StatelessWidget {
     // t174：窄屏（<600）**只留模型名 + ⌄**（未配置就只留 ⌄），宽度让给输入框。
     final bool compact = MediaQuery.sizeOf(context).width < 600;
     final String compactText = _compactSummary;
-    // 「文字 + 折角」：无背景、无边框，整体可点（打开三段弹层）。
+    final Color fg = providers.isEmpty ? tokens.inkFaint : tokens.inkSoft;
     return ConstrainedBox(
       // t174：窄屏把宽度压到最小（未配置=只留 ⌄=36；已配置=模型名 ≤96），把空间全让给输入框。
-      constraints: BoxConstraints(maxWidth: compact ? (providers.isEmpty ? 36 : 96) : 210),
+      constraints: BoxConstraints(maxWidth: compact ? (providers.isEmpty ? 36 : 96) : 220),
       child: TextButton(
         key: const Key('model-selector-button'),
         onPressed: () => _openSheet(context),
-        style: TextButton.styleFrom(
-          padding: EdgeInsets.symmetric(horizontal: compact ? 2 : 4),
-          minimumSize: const Size(0, 32),
+        style: ButtonStyle(
+          padding: WidgetStatePropertyAll<EdgeInsetsGeometry>(
+            EdgeInsets.symmetric(horizontal: compact ? 4 : 10, vertical: 6),
+          ),
+          minimumSize: const WidgetStatePropertyAll<Size>(Size(0, 32)),
           tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-          overlayColor: Colors.transparent,
-          backgroundColor: Colors.transparent,
-          foregroundColor: tokens.inkSoft,
+          shape: WidgetStatePropertyAll<OutlinedBorder>(
+            RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(tokens.radiusS),
+            ),
+          ),
+          backgroundColor: WidgetStateProperty.resolveWith<Color?>((Set<WidgetState> states) {
+            if (states.contains(WidgetState.hovered) || states.contains(WidgetState.pressed)) {
+              return tokens.surfaceAlt;
+            }
+            return compact ? Colors.transparent : tokens.surfaceAlt.withValues(alpha: 0.55);
+          }),
+          foregroundColor: WidgetStatePropertyAll<Color>(fg),
+          overlayColor: WidgetStatePropertyAll<Color>(tokens.surfaceAlt),
         ),
         child: Row(
           mainAxisSize: MainAxisSize.min,
@@ -123,12 +135,13 @@ class ModelSelector extends StatelessWidget {
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: theme.textTheme.bodySmall?.copyWith(
-                    color: providers.isEmpty ? theme.hintColor : tokens.inkSoft,
+                    color: fg,
+                    fontWeight: providers.isEmpty ? FontWeight.w400 : FontWeight.w500,
                   ),
                 ),
               ),
-            const SizedBox(width: 2),
-            Icon(Icons.expand_more, size: 16, color: providers.isEmpty ? theme.hintColor : tokens.inkSoft),
+            const SizedBox(width: 3),
+            Icon(Icons.expand_more, size: 16, color: fg),
           ],
         ),
       ),
