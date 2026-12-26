@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:yunong/main.dart';
 
+import 'package:yunong/src/l10n/strings.dart';
 import 'package:yunong/src/theme/theme_controller.dart';
 
 import 'support/test_window.dart';
@@ -10,7 +11,7 @@ void main() {
   testWidgets('启动后能看到对话主区', (WidgetTester tester) async {
     await tester.pumpWidget(YunongApp(themeController: ThemeController(store: MemorySettingsStore())));
     // W7 起对话区是真实会话页（流式 UI），不再是 W1 占位文案。
-    expect(find.textContaining('问点什么吧'), findsOneWidget);
+    expect(find.text(ChatS.emptyHeadline), findsOneWidget);
     expect(find.byKey(const Key('send-button')), findsOneWidget);
   });
 

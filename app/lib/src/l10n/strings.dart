@@ -63,11 +63,11 @@ class ChatS {
   static const String statusTooltip = '状态与联网搜索';
   static const String more = '更多';
   static const String menuLocalSearch = '搜索本地资料（不联网）';
-  static const String menuMemory = '记忆与知识库';
+  static const String menuMemory = '记忆';
   static const String menuDiagnostics = '对话诊断';
   static const String menuClear = '清空当前对话历史';
   static const String inputHint = '输入问题，Enter 发送，Shift + Enter 换行…';
-  static const String providerPlaceholder = '选择或配置模型供应商';
+  static const String providerPlaceholder = '请选择或添加你的 Provider';
   static const String emptyHeadline = '今天想从哪儿开始？';
   static const String emptySubtitle = '对话问答、文献导读、分步辅导与论文写作，一站式完成。';
   static const String statusReady = '就绪';
@@ -111,13 +111,13 @@ class SettingsS {
   const SettingsS._();
 
   static const String pageTitle = '设置';
-  static const String groupProviders = '模型供应商';
-  static const String groupAccount = '账号与会话';
-  static const String groupAppearance = '外观与主题';
-  static const String groupPrivacy = '隐私与数据';
+  static const String groupProviders = '供应商';
+  static const String groupAccount = '账号';
+  static const String groupAppearance = '外观';
+  static const String groupPrivacy = '隐私与记忆';
   static const String groupAbout = '关于';
 
-  static const String cloudAccountTitle = '套餐账号';
+  static const String cloudAccountTitle = '云端套餐';
   static const String cloudAccountSignedOut = '未登录 · 可在对话页模型选择器中登录云端套餐';
   static const String cloudAccountSignedInPrefix = '已登录 · ';
   static const String statusSignedIn = '已登录';
@@ -142,9 +142,9 @@ class SettingsS {
   static const String privacyDbTitle = '统一本地数据库';
   static const String privacyDbSub = '对话、学习记忆、笔记与加密知识包均本地 SQLite 托管';
 
-  static const String coreStatusTitle = '端侧引擎';
+  static const String coreStatusTitle = '端侧核心';
   static const String dataDirTitle = '数据目录';
-  static const String portableModeTitle = '隔离数据模式';
+  static const String portableModeTitle = '便携/隔离模式';
   static const String versionTitle = '版本';
   static const String checkUpdate = 'v2 纯 Dart 架构';
 

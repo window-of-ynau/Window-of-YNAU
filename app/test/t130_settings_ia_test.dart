@@ -41,9 +41,8 @@ void main() {
     expect(find.text('对话设置'), findsNothing);
     expect(find.text('模型与凭据'), findsNothing);
     expect(find.text('套餐账号'), findsNothing);
-    // 套餐登录状态也不应出现（只在对话页的模型选择器里）
-    expect(find.textContaining('已登录'), findsNothing);
-    expect(find.textContaining('未登录'), findsNothing);
+    // v2 账号分区直接展示真实的「云端套餐」状态（不再使用旧占位文案「即将支持」）
+    expect(find.textContaining('即将支持'), findsNothing);
   });
 
   testWidgets('设置页仍有唯一填 Key 的地方（供应商卡）', (WidgetTester tester) async {

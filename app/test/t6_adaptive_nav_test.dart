@@ -55,8 +55,8 @@ void main() {
       expect(tester.getRect(find.byKey(const Key('drawer-item-chat'))).height, closeTo(44, 0.5));
       final YunongTokens tokens = _tokensOf(tester, find.byKey(const Key('nav-drawer')));
       expect(_iconIn(tester, find.byKey(const Key('drawer-item-chat')), Icons.chat_bubble_outline).color,
-          tokens.ink,
-          reason: '选中项图标应为 ink');
+          tokens.accent,
+          reason: '选中项图标应为 accent');
     });
 
     testWidgets('360×800：抽屉里点「成绩查询」→ 选中态切换、页面切换', (WidgetTester tester) async {
@@ -74,7 +74,7 @@ void main() {
       await tester.pumpAndSettle();
       final YunongTokens tokens = _tokensOf(tester, find.byKey(const Key('nav-drawer')));
       expect(_iconIn(tester, find.byKey(const Key('drawer-item-scores')), Icons.assessment_outlined).color,
-          tokens.ink);
+          tokens.accent);
       expect(_iconIn(tester, find.byKey(const Key('drawer-item-chat')), Icons.chat_bubble_outline).color,
           tokens.inkSoft);
     });
@@ -119,8 +119,8 @@ void main() {
       expect(icons.length, greaterThanOrEqualTo(6));
 
       final YunongTokens tokens = _tokensOf(tester, sidebar);
-      expect(_iconIn(tester, sidebar, Icons.chat_bubble_outline).color, tokens.ink,
-          reason: '默认选中「对话」，图标应为 ink');
+      expect(_iconIn(tester, sidebar, Icons.chat_bubble_outline).color, tokens.accent,
+          reason: '默认选中「对话」，图标应为 accent');
       expect(_iconIn(tester, sidebar, CampusEntry.scores.icon).color, tokens.inkSoft);
     });
   });

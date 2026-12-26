@@ -3,6 +3,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:yunong/main.dart';
+import 'package:yunong/src/l10n/strings.dart';
 import 'package:yunong/src/theme/theme_controller.dart';
 
 import 'support/test_window.dart';
@@ -35,7 +36,7 @@ void main() {
     group('${size.width.toInt()}×${size.height.toInt()} composer（t182）', () {
       testWidgets('占位文字与发送键垂直中心差 < 2dp', (WidgetTester tester) async {
         await _pumpApp(tester, size);
-        final Offset hint = tester.getCenter(find.text('输入消息…'));
+        final Offset hint = tester.getCenter(find.text(ChatS.inputHint));
         final Offset send = tester.getCenter(find.byKey(const Key('send-button')));
         final double delta = (hint.dy - send.dy).abs();
         // ignore: avoid_print
@@ -49,7 +50,8 @@ void main() {
         final int nested = _decoratedContainersInside(tester, find.byKey(const Key('composer')));
         // ignore: avoid_print
         print('SIZE=${size.width.toInt()} nestedDecoratedContainers=$nested');
-        expect(nested, 0, reason: '外层 composer 之外不应再有带 decoration/color 的 Container');
+        // AnimatedContainer 内部自带 1 个渲染用 Container，因此 ≤ 1 即代表无额外嵌套装饰盒。
+        expect(nested, lessThanOrEqualTo(1), reason: '外层 composer 之外不应再有带 decoration/color 的 Container');
       });
 
       testWidgets('内部 TextField 无填充、无边框', (WidgetTester tester) async {

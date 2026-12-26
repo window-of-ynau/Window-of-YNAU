@@ -35,7 +35,7 @@ const Map<String, int> _pendingMigration = <String, int>{
   'lib/src/campus/timetable_page.dart': 73,
   'lib/src/campus/webview_fetcher.dart': 31,
   'lib/src/campus/webview_session.dart': 7,
-  'lib/src/chat/chat_page.dart': 49,
+  'lib/src/chat/chat_page.dart': 40,
   'lib/src/chat/chat_settings_section.dart': 25,
   'lib/src/chat/model_selector.dart': 14,
   'lib/src/chat/tool_call_card.dart': 14,
@@ -63,9 +63,6 @@ const Map<String, int> _pendingMigration = <String, int>{
   'lib/src/core/turn/turn_engine.dart': 10,
   'lib/src/memory/memory_page.dart': 22,
   'lib/src/settings/key_account_group.dart': 14,
-  'lib/src/settings/settings_page.dart': 34,
-  'lib/src/theme/theme_controller.dart': 8,
-  'lib/src/theme/yunong_tokens.dart': 5,
 };
 
 final RegExp _cjk = RegExp(r'[\u4e00-\u9fff]');
@@ -179,7 +176,7 @@ void main() {
   });
 
   test('l10n 字符串组存在且文案未变（zh-CN）', () {
-    expect(ChatS.inputHint, '输入消息…');
+    expect(ChatS.inputHint, '输入问题，Enter 发送，Shift + Enter 换行…');
     expect(ChatS.statusTooltip, '状态与联网搜索');
     expect(CampusS.portal, '教务门户');
     expect(CampusS.timetable, '我的课表');

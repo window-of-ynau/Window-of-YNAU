@@ -134,37 +134,37 @@ class ChatTopBar extends StatelessWidget {
                 ),
               ),
               const SizedBox(width: 2),
-              PopupMenuButton<String>(
-                key: const Key('chat-menu'),
-                tooltip: ChatS.more,
-                icon: Icon(Icons.more_vert, size: 19, color: t.inkSoft),
-                padding: EdgeInsets.zero,
-                constraints: BoxConstraints.tightFor(
-                  width: compact ? 40 : 36,
-                  height: compact ? 40 : 36,
+              SizedBox(
+                width: compact ? 40 : 36,
+                height: compact ? 40 : 36,
+                child: PopupMenuButton<String>(
+                  key: const Key('chat-menu'),
+                  tooltip: ChatS.more,
+                  icon: Icon(Icons.more_vert, size: 19, color: t.inkSoft),
+                  padding: EdgeInsets.zero,
+                  onSelected: (String value) {
+                    switch (value) {
+                      case 'local':
+                        onLocalSearch();
+                      case 'memory':
+                        onMemory();
+                      case 'diagnostics':
+                        onDiagnostics();
+                      case 'clear':
+                        onClearConversation();
+                    }
+                  },
+                  itemBuilder: (BuildContext context) => <PopupMenuEntry<String>>[
+                    const PopupMenuItem<String>(value: 'local', child: Text(ChatS.menuLocalSearch)),
+                    const PopupMenuItem<String>(value: 'memory', child: Text(ChatS.menuMemory)),
+                    // t153：诊断入口在 **release 构建里隐藏**（调试用途），代码保留。
+                    if (_showDebug)
+                      const PopupMenuItem<String>(
+                          value: 'diagnostics', child: Text(ChatS.menuDiagnostics)),
+                    const PopupMenuDivider(),
+                    const PopupMenuItem<String>(value: 'clear', child: Text(ChatS.menuClear)),
+                  ],
                 ),
-                onSelected: (String value) {
-                  switch (value) {
-                    case 'local':
-                      onLocalSearch();
-                    case 'memory':
-                      onMemory();
-                    case 'diagnostics':
-                      onDiagnostics();
-                    case 'clear':
-                      onClearConversation();
-                  }
-                },
-                itemBuilder: (BuildContext context) => <PopupMenuEntry<String>>[
-                  const PopupMenuItem<String>(value: 'local', child: Text(ChatS.menuLocalSearch)),
-                  const PopupMenuItem<String>(value: 'memory', child: Text(ChatS.menuMemory)),
-                  // t153：诊断入口在 **release 构建里隐藏**（调试用途），代码保留。
-                  if (_showDebug)
-                    const PopupMenuItem<String>(
-                        value: 'diagnostics', child: Text(ChatS.menuDiagnostics)),
-                  const PopupMenuDivider(),
-                  const PopupMenuItem<String>(value: 'clear', child: Text(ChatS.menuClear)),
-                ],
               ),
             ],
           ),

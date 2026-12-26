@@ -1558,7 +1558,7 @@ class _CoverDrawer extends StatelessWidget {
         child: AnimatedContainer(
           duration: tokens.fast,
           curve: tokens.ease,
-          height: 42,
+          height: 44,
           decoration: BoxDecoration(
             color: selected ? tokens.accentWash : Colors.transparent,
             borderRadius: pillRadius,

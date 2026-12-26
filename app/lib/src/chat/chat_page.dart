@@ -594,6 +594,8 @@ class ChatPageState extends State<ChatPage> {
           if (chunk.isNotEmpty) {
             _pendingDelta.write(chunk);
             if (_deltaFlushTimer == null || !_deltaFlushTimer!.isActive) {
+              // Leading-edge flush: 首帧/空闲后立即可见（0ms TTFT），随后 32ms 内高频 chunk 合帧。
+              _flushPendingDelta();
               _deltaFlushTimer = Timer(
                 const Duration(milliseconds: 32),
                 _flushPendingDelta,
