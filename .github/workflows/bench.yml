@@ -59,10 +59,11 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: 安装 Go（与 server/go.mod 对齐）
+      - name: 安装 Go（最新 1.27.x 补丁版，与 server/go.mod 兼容）
         uses: actions/setup-go@v5
         with:
-          go-version-file: server/go.mod
+          go-version: '1.27.x'
+          check-latest: true
           cache-dependency-path: server/go.sum
 
       # 真迁移：与生产同一份文件、同一个 -1 单事务约束
