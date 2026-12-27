@@ -35,6 +35,9 @@ class ChatTopBar extends StatelessWidget {
     required this.onInfo,
     this.showDebugEntries,
     required this.onClearConversation,
+    this.streaming = false,
+    this.onNewChat,
+    this.onHistory,
     this.leading,
     this.trailing,
     this.compact = false,
@@ -69,6 +72,15 @@ class ChatTopBar extends StatelessWidget {
   /// 清空当前对话历史（t112：二次确认在页面里做）
   final VoidCallback onClearConversation;
 
+  /// 流式生成中（驱动 StatusPill 呼吸状态圆点）。
+  final bool streaming;
+
+  /// 开启新对话回调（可选）。
+  final VoidCallback? onNewChat;
+
+  /// 打开历史会话面板回调（可选）。
+  final VoidCallback? onHistory;
+
   /// t25 F4/F6：手机档把汉堡/设置按钮并入这一行（不再额外一条 _PhoneAppBar）。
   final Widget? leading;
   final Widget? trailing;
@@ -89,6 +101,9 @@ class ChatTopBar extends StatelessWidget {
         (keyDegraded || !isReadyOrStreaming) ? StatusTone.warning : StatusTone.accent;
     final double barHeight = compact ? kCompactStatusHeight : 48;
 
+    final double iconBtnSize = compact ? 36 : 34;
+    final double menuBtnSize = compact ? 36 : 36;
+
     return DecoratedBox(
       decoration: BoxDecoration(
         color: t.canvas,
@@ -108,10 +123,47 @@ class ChatTopBar extends StatelessWidget {
                   child: StatusPill(
                     label: statusLabel,
                     tone: pillTone,
+                    pulsing: streaming,
                   ),
                 ),
               ),
               const SizedBox(width: 6),
+              if (onNewChat != null) ...<Widget>[
+                IconButton(
+                  key: const Key('chat-new-session'),
+                  tooltip: SessionS.newChat,
+                  onPressed: onNewChat,
+                  iconSize: 18,
+                  padding: EdgeInsets.zero,
+                  constraints: BoxConstraints.tightFor(
+                    width: iconBtnSize,
+                    height: iconBtnSize,
+                  ),
+                  style: IconButton.styleFrom(
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  icon: Icon(Icons.add_comment_outlined, color: t.inkSoft),
+                ),
+                const SizedBox(width: 2),
+              ],
+              if (onHistory != null) ...<Widget>[
+                IconButton(
+                  key: const Key('chat-history-button'),
+                  tooltip: SessionS.historyTooltip,
+                  onPressed: onHistory,
+                  iconSize: 19,
+                  padding: EdgeInsets.zero,
+                  constraints: BoxConstraints.tightFor(
+                    width: iconBtnSize,
+                    height: iconBtnSize,
+                  ),
+                  style: IconButton.styleFrom(
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  icon: Icon(Icons.history, color: t.inkSoft),
+                ),
+                const SizedBox(width: 2),
+              ],
               // t25 F6：手机档的 ⚙ 设置快捷入口（与 ⓘ/⋮ 同排）。
               if (trailing != null) ...<Widget>[trailing!, const SizedBox(width: 2)],
               // t132：搜索/Key/状态信息统一收进 ⓘ（不再占一整条横幅）。
@@ -122,8 +174,8 @@ class ChatTopBar extends StatelessWidget {
                 iconSize: 19,
                 padding: EdgeInsets.zero,
                 constraints: BoxConstraints.tightFor(
-                  width: compact ? 40 : 36,
-                  height: compact ? 40 : 36,
+                  width: iconBtnSize,
+                  height: iconBtnSize,
                 ),
                 style: IconButton.styleFrom(
                   tapTargetSize: MaterialTapTargetSize.shrinkWrap,
@@ -135,8 +187,8 @@ class ChatTopBar extends StatelessWidget {
               ),
               const SizedBox(width: 2),
               SizedBox(
-                width: compact ? 40 : 36,
-                height: compact ? 40 : 36,
+                width: menuBtnSize,
+                height: menuBtnSize,
                 child: PopupMenuButton<String>(
                   key: const Key('chat-menu'),
                   tooltip: ChatS.more,
