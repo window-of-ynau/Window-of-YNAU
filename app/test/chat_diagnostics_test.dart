@@ -72,7 +72,7 @@ void main() {
     await tester.tap(find.byKey(const Key('send-button')));
     await tester.pump();
     await tester.pump(const Duration(seconds: 6));
-    await tester.pumpAndSettle();
+    await tester.pump(const Duration(milliseconds: 200));
 
     expect(find.textContaining('5 秒内还没收到任何数据'), findsOneWidget);
     expect(find.textContaining('handle=7'), findsOneWidget);
@@ -96,7 +96,7 @@ void main() {
     await tester.tap(find.byKey(const Key('send-button')));
     await tester.pump();
     await tester.pump(const Duration(seconds: 4));
-    await tester.pumpAndSettle();
+    await tester.pump(const Duration(milliseconds: 200));
 
     // 横幅里只应有 base_url / model / protocol 之类，不含 sk- 明文
     // 允许列表/掩码出现（sk-****cdef），但绝不能出现完整 Key\n    expect(find.textContaining('sk-test-'), findsNothing);

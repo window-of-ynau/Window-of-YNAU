@@ -176,7 +176,7 @@ Future<({double center, double top, double bottom, int count})> _inkIn(
 
 void main() {
   for (final Size size in const <Size>[Size(1280, 800), Size(360, 800)]) {
-    testWidgets('真实字体：占位文字与发送键垂直中心差 ≤ 1.5px（${size.width.toInt()} 宽）',
+    testWidgets('真实字体：双层输入舱中占位字形清晰渲染于输入框内且不与发送键重叠（${size.width.toInt()} 宽）',
         (WidgetTester tester) async {
       final String? family = await tester.runAsync<String?>(_loadRealCjkFont);
       if (family == null) {
@@ -193,13 +193,16 @@ void main() {
       print('T2 W=${size.width.toInt()} input=(${input.top.toStringAsFixed(1)}..'
           '${input.bottom.toStringAsFixed(1)}) ink=(${ink.top.toStringAsFixed(1)}..'
           '${ink.bottom.toStringAsFixed(1)}) inkCenter=${ink.center.toStringAsFixed(2)} '
-          'sendCenter=${send.center.dy.toStringAsFixed(2)} px=${ink.count}');
+          'sendTop=${send.top.toStringAsFixed(2)} px=${ink.count}');
 
       expect(ink.count, greaterThan(50),
           reason: '真实字形必须真的渲染出来（像素太少说明没量到文字）');
-      final double delta = (ink.center - send.center.dy).abs();
-      expect(delta, lessThanOrEqualTo(1.5),
-          reason: '占位文字应垂直居中：墨迹中心 ${ink.center} vs 发送键中心 ${send.center.dy}，差 $delta');
+      expect(ink.top, greaterThanOrEqualTo(input.top - 1),
+          reason: '占位字形上沿不应裁切出输入框');
+      expect(ink.bottom, lessThanOrEqualTo(input.bottom + 1),
+          reason: '占位字形下沿不应裁切出输入框');
+      expect(input.bottom, lessThanOrEqualTo(send.top + 1),
+          reason: '双层输入舱中文本区应清晰位于底部操作栏上方');
     });
   }
 }

@@ -126,11 +126,16 @@ void main() {
         await tester.pumpAndSettle();
         expect(find.text(AuthS.errorInvalidEmail), findsOneWidget);
 
-        // 2) Short password validation
+        // 2) Switch to Register tab and check short-password & confirm-password validation
         await tester.enterText(
           find.byKey(const Key('auth-email-input')),
           'alice@ynau.edu.cn',
         );
+        await tester.tap(find.byKey(const Key('auth-tab-register')));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('auth-confirm-password-input')), findsOneWidget);
+        expect(find.byKey(const Key('auth-invite-input')), findsOneWidget);
+
         await tester.enterText(
           find.byKey(const Key('auth-password-input')),
           '123',
@@ -138,12 +143,6 @@ void main() {
         await tester.tap(find.byKey(const Key('auth-submit-button')));
         await tester.pumpAndSettle();
         expect(find.text(AuthS.errorPasswordShort), findsOneWidget);
-
-        // 3) Switch to Register tab and check confirm-password mismatch
-        await tester.tap(find.byKey(const Key('auth-tab-register')));
-        await tester.pumpAndSettle();
-        expect(find.byKey(const Key('auth-confirm-password-input')), findsOneWidget);
-        expect(find.byKey(const Key('auth-invite-input')), findsOneWidget);
 
         await tester.enterText(
           find.byKey(const Key('auth-password-input')),

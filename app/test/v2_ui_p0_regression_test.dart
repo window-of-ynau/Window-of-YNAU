@@ -115,7 +115,7 @@ void main() {
         // 在 ChatPage 发送一条消息，验证 baseUrl / secret_key / model / protocol 全链路贯通
         await tester.enterText(find.byKey(const Key('composer-input')), '测试供应商贯通');
         await tester.tap(find.byKey(const Key('send-button')));
-        await tester.pumpAndSettle();
+        await tester.pump(const Duration(milliseconds: 300));
 
         expect(backend.requests, hasLength(1));
         final Map<String, dynamic> sent = backend.requests.single;
@@ -172,7 +172,7 @@ void main() {
 
         await tester.enterText(find.byKey(const Key('composer-input')), '验证 legacy 回退');
         await tester.tap(find.byKey(const Key('send-button')));
-        await tester.pumpAndSettle();
+        await tester.pump(const Duration(milliseconds: 300));
 
         expect(backend.requests, hasLength(1));
         expect(backend.requests.single['secret_key'], SecretService.byokKeyName);
@@ -249,11 +249,13 @@ void main() {
         await tester.pump();
         expect(find.text('生成到一半…'), findsOneWidget);
 
-        // 通过顶栏更多菜单点击「清空当前对话」并确认
+        // 通过顶栏更多菜单点击「清空当前对话」并确认（流式进行中顶栏状态点持续脉动，分两帧推进菜单动画）
         await tester.tap(find.byIcon(Icons.more_vert));
-        await tester.pumpAndSettle();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 400));
         await tester.tap(find.text(ChatS.menuClear));
-        await tester.pumpAndSettle();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 400));
         await tester.tap(find.text('清空'));
         await tester.pumpAndSettle();
 

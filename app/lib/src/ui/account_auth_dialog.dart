@@ -76,7 +76,8 @@ class _AccountAuthDialogState extends State<AccountAuthDialog> {
       setState(() => _error = AuthS.errorInvalidEmail);
       return;
     }
-    if (password.length < 6) {
+    if (password.isEmpty ||
+        (_tab == AccountAuthTab.register && password.length < 6)) {
       setState(() => _error = AuthS.errorPasswordShort);
       return;
     }

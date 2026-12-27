@@ -26,6 +26,7 @@ import 'src/capabilities/reading/reading_service.dart';
 import 'src/capabilities/tutor/tutor_page.dart';
 import 'src/capabilities/tutor/tutor_service.dart';
 import 'src/core/app_paths.dart';
+import 'src/core/chat_session_store.dart';
 import 'src/core/core_status.dart';
 import 'src/core/db/personal_database.dart';
 import 'src/core/kb/kb_engine.dart';
@@ -363,9 +364,11 @@ class _HomeShellState extends State<HomeShell> {
 
   final ValueNotifier<String?> _externalPromptNotifier =
       ValueNotifier<String?>(null);
+  final ValueNotifier<int> _newChatSignal = ValueNotifier<int>(0);
 
   PersonalDatabase? _workbenchDb;
   bool _ownsFallbackDb = false;
+  ChatSessionStore? _chatSessionStore;
   ReadingService? _readingService;
   TutorService? _tutorService;
   PaperRepository? _paperRepo;
@@ -438,6 +441,9 @@ class _HomeShellState extends State<HomeShell> {
     }
     return _workbenchDb!;
   }
+
+  ChatSessionStore _ensureChatSessionStore() =>
+      _chatSessionStore ??= ChatSessionStore(database: _ensureWorkbenchDb());
 
   ReadingService _ensureReadingService() =>
       _readingService ??= ReadingService(_ensureWorkbenchDb());
@@ -622,6 +628,8 @@ class _HomeShellState extends State<HomeShell> {
                 providerStore: _providers,
                 secrets: _secrets,
                 auth: _auth,
+                sessionStore: _ensureChatSessionStore(),
+                newChatSignal: _newChatSignal,
                 statusLeading: phoneMenu,
                 statusTrailing: phoneSettings,
                 externalPromptNotifier: _externalPromptNotifier,
@@ -784,6 +792,10 @@ class _HomeShellState extends State<HomeShell> {
             _openSettings,
         const SingleActivator(LogicalKeyboardKey.comma, meta: true):
             _openSettings,
+        const SingleActivator(LogicalKeyboardKey.keyN, control: true):
+            _triggerNewChat,
+        const SingleActivator(LogicalKeyboardKey.keyN, meta: true):
+            _triggerNewChat,
       },
       child: Focus(
         autofocus: true,
@@ -902,15 +914,24 @@ class _HomeShellState extends State<HomeShell> {
     }
   }
 
+  void _triggerNewChat() {
+    if (_selectedTarget.kind != _NavTargetKind.chat) {
+      setState(() => _selectedTarget = const _NavTarget.chat());
+    }
+    _newChatSignal.value += 1;
+  }
+
   @override
   void dispose() {
     _academicSearchClient?.close();
     _kbPackController?.dispose();
     _kbPackEngine?.dispose();
+    _chatSessionStore?.dispose();
     if (_ownsFallbackDb) {
       _workbenchDb?.close();
     }
     _auth?.dispose();
+    _newChatSignal.dispose();
     _externalPromptNotifier.dispose();
     _chatSettings.dispose();
     _providers.dispose();
@@ -945,6 +966,8 @@ class _ChatPane extends StatelessWidget {
     required this.providerStore,
     this.secrets,
     this.auth,
+    this.sessionStore,
+    this.newChatSignal,
     this.statusLeading,
     this.statusTrailing,
     this.externalPromptNotifier,
@@ -955,6 +978,8 @@ class _ChatPane extends StatelessWidget {
   final ProviderStore providerStore;
   final SecretService? secrets;
   final AuthService? auth;
+  final ChatSessionStore? sessionStore;
+  final ValueListenable<int>? newChatSignal;
   final Widget? statusLeading;
   final Widget? statusTrailing;
   final ValueListenable<String?>? externalPromptNotifier;
@@ -967,6 +992,8 @@ class _ChatPane extends StatelessWidget {
         providerStore: providerStore,
         secretService: secrets,
         authService: auth,
+        sessionStore: sessionStore,
+        newChatSignal: newChatSignal,
         statusLeading: statusLeading,
         statusTrailing: statusTrailing,
         externalPromptNotifier: externalPromptNotifier,

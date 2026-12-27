@@ -137,19 +137,18 @@ class _GentleEntranceState extends State<GentleEntrance>
     if (anim == null || MediaQuery.disableAnimationsOf(context)) {
       return widget.child;
     }
-    return AnimatedBuilder(
-      animation: anim,
-      child: widget.child,
-      builder: (BuildContext context, Widget? child) {
-        final double v = anim.value;
-        return Opacity(
-          opacity: v,
-          child: Transform.translate(
-            offset: Offset(0, widget.offsetY * (1 - v)),
+    return FadeTransition(
+      opacity: anim,
+      child: AnimatedBuilder(
+        animation: anim,
+        child: widget.child,
+        builder: (BuildContext context, Widget? child) {
+          return Transform.translate(
+            offset: Offset(0, widget.offsetY * (1 - anim.value)),
             child: child,
-          ),
-        );
-      },
+          );
+        },
+      ),
     );
   }
 }

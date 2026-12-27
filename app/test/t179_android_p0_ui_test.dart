@@ -90,14 +90,13 @@ void main() {
       }
     });
 
-    testWidgets('(c) composer 单层：高度 ≥52、圆角、只 1px 边框、输入框无自身边框',
+    testWidgets('(c) composer 单层外框：高度 ≥52、圆角、只 1px 边框、输入框无自身边框',
         (WidgetTester tester) async {
       await _pumpApp(tester, const Size(1280, 800));
       final Finder composer = find.byKey(const Key('composer'));
       final Rect rect = tester.getRect(composer);
       final AnimatedContainer box = tester.widget<AnimatedContainer>(composer);
-      expect(box.constraints?.minHeight, greaterThanOrEqualTo(52), reason: '单层胶囊高 ≥52');
-      expect(rect.height, greaterThanOrEqualTo(52));
+      expect(rect.height, greaterThanOrEqualTo(52), reason: '双层输入舱高度应 ≥52');
       final BoxDecoration? deco = box.decoration as BoxDecoration?;
       expect(deco, isNotNull);
       expect(deco!.borderRadius, isNotNull);

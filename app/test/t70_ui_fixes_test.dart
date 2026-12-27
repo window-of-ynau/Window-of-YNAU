@@ -132,11 +132,14 @@ void main() {
     await _pumpChat(tester, backend: _PartialStreamBackend(), keySet: true);
     await tester.enterText(find.byType(TextField).first, '你好');
     await tester.tap(find.byKey(const Key('send-button')));
-    await tester.pumpAndSettle();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
     await tester.tap(find.byIcon(Icons.more_vert));
-    await tester.pumpAndSettle();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
     await tester.tap(find.text('对话诊断'));
-    await tester.pumpAndSettle();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
     expect(find.textContaining('send_called=true'), findsOneWidget);
     expect(find.textContaining('events_received='), findsOneWidget);
   });
