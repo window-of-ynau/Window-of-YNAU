@@ -11,6 +11,7 @@ import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import 'src/brand/brand_config.dart';
 import 'src/campus/campus_entries.dart';
@@ -50,6 +51,8 @@ import 'src/theme/theme_controller.dart';
 import 'src/theme/paper_texture.dart';
 import 'src/theme/glass_performance.dart';
 import 'src/theme/yunong_tokens.dart';
+import 'src/ui/account_auth_dialog.dart';
+import 'src/ui/motion.dart';
 import 'src/ui/workbench_chrome.dart';
 
 Future<void> main(List<String> args) async {
@@ -470,7 +473,12 @@ class _HomeShellState extends State<HomeShell> {
       kbDir: kbDir,
     );
     _kbPackEngine = engine;
-    _kbPackController = KbPackController(engine: engine);
+    _kbPackController = KbPackController(
+      engine: engine,
+      serverBaseUrl: _auth?.serverBaseUrl,
+      accessTokenProvider:
+          _auth == null ? null : () async => _auth?.accessToken(),
+    );
     return _kbPackController!;
   }
 
@@ -632,12 +640,15 @@ class _HomeShellState extends State<HomeShell> {
       });
     }
     final int activeIndex = _mountedTargets.indexOf(activeTarget);
-    final Widget panes = IndexedStack(
-      index: activeIndex < 0 ? 0 : activeIndex,
-      children: <Widget>[
-        for (final _NavTarget target in _mountedTargets)
-          _mountedWidgets[target]!,
-      ],
+    final Widget panes = _PaneTransitionShell(
+      activeKey: activeTarget,
+      child: IndexedStack(
+        index: activeIndex < 0 ? 0 : activeIndex,
+        children: <Widget>[
+          for (final _NavTarget target in _mountedTargets)
+            _mountedWidgets[target]!,
+        ],
+      ),
     );
 
     final double sideWidth = tablet
@@ -660,21 +671,43 @@ class _HomeShellState extends State<HomeShell> {
                   tooltip: collapsed ? UiS.expandSidebar : UiS.collapseSidebar,
                   onTap: _toggleSidebar,
                 ),
-                if (!collapsed)
-                  Expanded(
-                    child: Padding(
-                      padding: const EdgeInsets.only(right: 12),
-                      child: Text(
-                        _brand.appName,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: Theme.of(context).textTheme.titleSmall?.copyWith(
-                              color: tokens.ink,
-                              fontWeight: FontWeight.w600,
+                Expanded(
+                  child: ClipRect(
+                    child: AnimatedOpacity(
+                      opacity: collapsed ? 0.0 : 1.0,
+                      duration: const Duration(milliseconds: 140),
+                      curve: Curves.easeOutCubic,
+                      child: ExcludeSemantics(
+                        excluding: collapsed,
+                        child: OverflowBox(
+                          alignment: Alignment.centerLeft,
+                          minWidth: 0,
+                          maxWidth: kSidebarWidth - kIconColumn,
+                          minHeight: 0,
+                          maxHeight: kStatusRowHeight,
+                          child: Padding(
+                            padding: const EdgeInsets.only(right: 12),
+                            child: Align(
+                              alignment: Alignment.centerLeft,
+                              child: Text(
+                                _brand.appName,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: Theme.of(context)
+                                    .textTheme
+                                    .titleSmall
+                                    ?.copyWith(
+                                      color: tokens.ink,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                              ),
                             ),
+                          ),
+                        ),
                       ),
                     ),
                   ),
+                ),
               ],
             ),
           ),
@@ -682,12 +715,13 @@ class _HomeShellState extends State<HomeShell> {
           child: _Sidebar(
             collapsed: collapsed,
             narrow: tablet,
-            width: sideWidth,
             selected: activeTarget,
             workbenchCapabilities: workbenchCapabilities,
             entries: entries,
+            auth: _auth,
             onSelect: _select,
             onToggle: _toggleSidebar,
+            onOpenAccount: _openAccountAuth,
             onOpenSettings: _openSettings,
           ),
         ),
@@ -709,16 +743,20 @@ class _HomeShellState extends State<HomeShell> {
       body = Row(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
-          SizedBox(
+          AnimatedContainer(
+            key: const Key('sidebar-animated-shell'),
+            duration: const Duration(milliseconds: 200),
+            curve: Curves.easeOutCubic,
             width: sideWidth,
+            color: tokens.surface,
             child: Material(
-              color: tokens.surface,
+              type: MaterialType.transparency,
               child: SafeArea(
                 top: true,
                 bottom: true,
                 left: false,
                 right: false,
-                child: rail,
+                child: ClipRect(child: rail),
               ),
             ),
           ),
@@ -736,23 +774,41 @@ class _HomeShellState extends State<HomeShell> {
       );
     }
 
-    return Scaffold(
-      key: _scaffoldKey,
-      // 手机档才挂抽屉；平板/桌面为 null。
-      drawer: phone
-          ? _CoverDrawer(
-              appName: _brand.appName,
-              selected: activeTarget,
-              workbenchCapabilities: workbenchCapabilities,
-              entries: entries,
-              onSelect: _select,
-              onOpenSettings: _openSettings,
-            )
-          : null,
-      drawerScrimColor: const Color(0x52000000),
-      drawerEdgeDragWidth: 20,
-      drawerEnableOpenDragGesture: true,
-      body: body,
+    return CallbackShortcuts(
+      bindings: <ShortcutActivator, VoidCallback>{
+        const SingleActivator(LogicalKeyboardKey.keyB, control: true):
+            _toggleSidebar,
+        const SingleActivator(LogicalKeyboardKey.keyB, meta: true):
+            _toggleSidebar,
+        const SingleActivator(LogicalKeyboardKey.comma, control: true):
+            _openSettings,
+        const SingleActivator(LogicalKeyboardKey.comma, meta: true):
+            _openSettings,
+      },
+      child: Focus(
+        autofocus: true,
+        skipTraversal: true,
+        child: Scaffold(
+          key: _scaffoldKey,
+          // 手机档才挂抽屉；平板/桌面为 null。
+          drawer: phone
+              ? _CoverDrawer(
+                  appName: _brand.appName,
+                  selected: activeTarget,
+                  workbenchCapabilities: workbenchCapabilities,
+                  entries: entries,
+                  auth: _auth,
+                  onSelect: _select,
+                  onOpenAccount: _openAccountAuth,
+                  onOpenSettings: _openSettings,
+                )
+              : null,
+          drawerScrimColor: const Color(0x52000000),
+          drawerEdgeDragWidth: 20,
+          drawerEnableOpenDragGesture: true,
+          body: body,
+        ),
+      ),
     );
   }
 
@@ -801,7 +857,7 @@ class _HomeShellState extends State<HomeShell> {
     }
     try {
       _auth = AuthService();
-      unawaited(_auth!.restore());
+      unawaited(_restoreAuthWithSavedServerUrl());
     } on Object {
       _auth = null;
     }
@@ -812,6 +868,40 @@ class _HomeShellState extends State<HomeShell> {
     unawaited(_providers.load());
   }
 
+  Future<void> _restoreAuthWithSavedServerUrl() async {
+    final AuthService? auth = _auth;
+    if (auth == null) {
+      return;
+    }
+    try {
+      final String? savedUrl = await widget.themeController.store
+          .get(AuthService.serverBaseUrlSettingsKey);
+      if (savedUrl != null && savedUrl.trim().isNotEmpty) {
+        auth.setServerBaseUrl(savedUrl);
+      }
+    } on Object {
+      // 读不到则回退默认服务端地址
+    }
+    await auth.restore();
+  }
+
+  Future<void> _openAccountAuth() async {
+    final AuthService? auth = _auth;
+    if (auth == null) {
+      return;
+    }
+    final bool ok = await showAccountAuthDialog(
+      context: context,
+      authService: auth,
+      settingsStore: widget.themeController.store,
+    );
+    if (ok && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text(AuthS.signedInToast)),
+      );
+    }
+  }
+
   @override
   void dispose() {
     _academicSearchClient?.close();
@@ -820,6 +910,7 @@ class _HomeShellState extends State<HomeShell> {
     if (_ownsFallbackDb) {
       _workbenchDb?.close();
     }
+    _auth?.dispose();
     _externalPromptNotifier.dispose();
     _chatSettings.dispose();
     _providers.dispose();
@@ -828,9 +919,10 @@ class _HomeShellState extends State<HomeShell> {
 
   void _openSettings() {
     Navigator.of(context).push(
-      MaterialPageRoute<void>(
+      SmoothPageRoute<void>(
         builder: (BuildContext context) => SettingsPage(
           controller: widget.themeController,
+          settingsStore: widget.themeController.store,
           chatSettings: _chatSettings,
           providerStore: _providers,
           authService: _auth,
@@ -1087,116 +1179,349 @@ class _IconColumnButton extends StatelessWidget {
   }
 }
 
+/// 切换工作台时的 150ms 轻柔过渡壳：保持内部 `IndexedStack` 懒挂载状态不丢失。
+class _PaneTransitionShell extends StatefulWidget {
+  const _PaneTransitionShell({
+    required this.activeKey,
+    required this.child,
+  });
+
+  final Object activeKey;
+  final Widget child;
+
+  @override
+  State<_PaneTransitionShell> createState() => _PaneTransitionShellState();
+}
+
+class _PaneTransitionShellState extends State<_PaneTransitionShell>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _controller = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 150),
+    value: 1.0,
+  );
+  late final Animation<double> _curved = CurvedAnimation(
+    parent: _controller,
+    curve: Curves.easeOutCubic,
+  );
+  late final Animation<double> _opacity =
+      Tween<double>(begin: 0.88, end: 1.0).animate(_curved);
+
+  @override
+  void didUpdateWidget(covariant _PaneTransitionShell oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.activeKey != widget.activeKey) {
+      if (MediaQuery.disableAnimationsOf(context)) {
+        _controller.value = 1.0;
+      } else {
+        _controller.forward(from: 0.0);
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (MediaQuery.disableAnimationsOf(context)) {
+      return widget.child;
+    }
+    return FadeTransition(
+      opacity: _opacity,
+      child: AnimatedBuilder(
+        animation: _curved,
+        child: widget.child,
+        builder: (BuildContext context, Widget? child) {
+          return Transform.translate(
+            offset: Offset(0, 4.0 * (1.0 - _curved.value)),
+            child: child,
+          );
+        },
+      ),
+    );
+  }
+}
+
 class _Sidebar extends StatelessWidget {
   const _Sidebar({
     required this.collapsed,
     required this.narrow,
-    required this.width,
     required this.selected,
     required this.workbenchCapabilities,
     required this.entries,
+    required this.auth,
     required this.onSelect,
     required this.onToggle,
+    required this.onOpenAccount,
     required this.onOpenSettings,
   });
 
   final bool collapsed;
 
-  /// 窄屏（<600）：恒定 rail，不需要文字区。
+  /// 平板（600–839）：恒定 rail，不需要文字区。
   final bool narrow;
 
-  /// 目标宽度（224 / 200 / 64）。
-  final double width;
   final _NavTarget selected;
   final List<CapabilityDescriptor> workbenchCapabilities;
   final List<CampusEntry> entries;
+  final AuthService? auth;
   final ValueChanged<_NavTarget> onSelect;
   final VoidCallback onToggle;
+  final VoidCallback onOpenAccount;
   final VoidCallback onOpenSettings;
 
   @override
   Widget build(BuildContext context) {
+    final bool railOnly = narrow || collapsed;
 
-    return AnimatedContainer(
+    return SizedBox(
       key: const Key('app-sidebar'),
-      duration: const Duration(milliseconds: 180),
-      curve: Curves.easeOutCubic,
-      width: width,
-      color: context.tokens.surface,
-      // 宽度动画期间内容始终按**当前目标宽度**布局再裁切，避免 ListTile 在中间宽度触发横向溢出。
-      //
-      // t132（阻塞一）根因：这里曾经固定把内容按 256 布局、rail 态（容器 64）再裁切 ——
-      // `IconButton` 在 256 宽度里**居中**，图标落在 x≈128，被 64px 裁切区切掉，
-      // 视觉上只剩一个纯色块（与主题无关，所以换主题也一样）。
-      // 现在 rail 态内容按 64 布局，图标回到可视区中央。
+      width: double.infinity,
       child: ClipRect(
-        child: OverflowBox(
-          alignment: Alignment.centerLeft,
-          minWidth: width,
-          maxWidth: width,
-          child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: <Widget>[
-          // t123：侧栏头部不再重复应用名，也不再放第二个「<」——顶栏汉堡就是唯一的折叠开关。
-
-          Expanded(
-            child: ListView(
-              padding: const EdgeInsets.only(top: 4),
-              children: <Widget>[
-                if (!narrow && !collapsed)
-                  const _DrawerSectionLabel(text: UiS.navSectionMain),
-                _SidebarItem(
-                  collapsed: narrow || collapsed,
-                  icon: Icons.chat_bubble_outline,
-                  label: UiS.navChat,
-                  selected: selected.kind == _NavTargetKind.chat,
-                  onTap: () => onSelect(const _NavTarget.chat()),
-                ),
-                if (workbenchCapabilities.isNotEmpty) ...<Widget>[
-                  if (!narrow && !collapsed)
-                    const _DrawerSectionLabel(text: CapabilityS.categoryLearning),
-                  for (final CapabilityDescriptor cap in workbenchCapabilities)
-                    _SidebarItem(
-                      buttonKey: _capabilityNavKey(cap.id),
-                      collapsed: narrow || collapsed,
-                      icon: cap.icon,
-                      label: cap.title,
-                      selected: selected == _NavTarget.capability(cap.id),
-                      onTap: () => onSelect(_NavTarget.capability(cap.id)),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
+            // t123：侧栏头部不再重复应用名，也不再放第二个「<」——顶栏汉堡就是唯一的折叠开关。
+            Expanded(
+              child: ListView(
+                padding: const EdgeInsets.only(top: 4),
+                children: <Widget>[
+                  _DrawerSectionLabel(
+                    text: UiS.navSectionMain,
+                    visible: !railOnly,
+                  ),
+                  _SidebarItem(
+                    collapsed: railOnly,
+                    icon: Icons.chat_bubble_outline,
+                    label: UiS.navChat,
+                    selected: selected.kind == _NavTargetKind.chat,
+                    onTap: () => onSelect(const _NavTarget.chat()),
+                  ),
+                  if (workbenchCapabilities.isNotEmpty) ...<Widget>[
+                    _DrawerSectionLabel(
+                      text: CapabilityS.categoryLearning,
+                      visible: !railOnly,
                     ),
-                ],
-                if (entries.isNotEmpty) ...<Widget>[
-                  if (!narrow && !collapsed)
+                    for (final CapabilityDescriptor cap in workbenchCapabilities)
+                      _SidebarItem(
+                        buttonKey: _capabilityNavKey(cap.id),
+                        collapsed: railOnly,
+                        icon: cap.icon,
+                        label: cap.title,
+                        selected: selected == _NavTarget.capability(cap.id),
+                        onTap: () => onSelect(_NavTarget.capability(cap.id)),
+                      ),
+                  ],
+                  if (entries.isNotEmpty) ...<Widget>[
                     _DrawerSectionLabel(
                       text: UiS.navSectionCampusCount(entries.length),
+                      visible: !railOnly,
                     ),
-                  for (final CampusEntry entry in entries)
-                    _SidebarItem(
-                      collapsed: narrow || collapsed,
-                      icon: entry.icon,
-                      label: entry.label,
-                      selected: selected == _NavTarget.campus(entry),
-                      onTap: () => onSelect(_NavTarget.campus(entry)),
-                    ),
+                    for (final CampusEntry entry in entries)
+                      _SidebarItem(
+                        collapsed: railOnly,
+                        icon: entry.icon,
+                        label: entry.label,
+                        selected: selected == _NavTarget.campus(entry),
+                        onTap: () => onSelect(_NavTarget.campus(entry)),
+                      ),
+                  ],
                 ],
-              ],
+              ),
             ),
-          ),
-          Padding(
-            padding: const EdgeInsets.only(bottom: 10),
-            child: _SidebarItem(
-              buttonKey: const Key('sidebar-settings'),
-              collapsed: narrow || collapsed,
-              icon: Icons.settings_outlined,
-              label: UiS.navSettings,
-              selected: false,
-              onTap: onOpenSettings,
+            if (auth != null)
+              ListenableBuilder(
+                listenable: auth!,
+                builder: (BuildContext context, Widget? _) =>
+                    _SidebarAccountItem(
+                  collapsed: railOnly,
+                  auth: auth!,
+                  onOpenAccount: onOpenAccount,
+                  onOpenSettings: onOpenSettings,
+                ),
+              ),
+            Padding(
+              padding: const EdgeInsets.only(bottom: 10),
+              child: _SidebarItem(
+                buttonKey: const Key('sidebar-settings'),
+                collapsed: railOnly,
+                icon: Icons.settings_outlined,
+                label: UiS.navSettings,
+                selected: false,
+                onTap: onOpenSettings,
+              ),
             ),
-          ),
           ],
         ),
       ),
-    ),
+    );
+  }
+}
+
+/// 侧栏自有账号入口（双轨解耦：未登录呼出登录/注册弹层，已登录展示头像与打码邮箱并跳设置页）。
+class _SidebarAccountItem extends StatelessWidget {
+  const _SidebarAccountItem({
+    required this.collapsed,
+    required this.auth,
+    required this.onOpenAccount,
+    required this.onOpenSettings,
+  });
+
+  final bool collapsed;
+  final AuthService auth;
+  final VoidCallback onOpenAccount;
+  final VoidCallback onOpenSettings;
+
+  @override
+  Widget build(BuildContext context) {
+    final YunongTokens tokens = context.tokens;
+    final bool signedIn = auth.signedIn;
+    final String email = auth.maskedEmail;
+    final String initial =
+        email.isNotEmpty ? email.substring(0, 1).toUpperCase() : 'U';
+    final String title = signedIn
+        ? (email.isNotEmpty ? email : AuthS.sidebarSignedIn)
+        : AuthS.sidebarGuestTitle;
+    final String? subtitle = signedIn
+        ? (auth.profile?.planActive == true
+            ? AuthS.sidebarPlanActive
+            : AuthS.sidebarSignedIn)
+        : null;
+    final VoidCallback onTap = signedIn ? onOpenSettings : onOpenAccount;
+    final BorderRadius pillRadius = BorderRadius.circular(10);
+
+    final Widget iconWidget = signedIn
+        ? Container(
+            width: 24,
+            height: 24,
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              color: tokens.accentWash,
+              shape: BoxShape.circle,
+              border: Border.all(
+                color: tokens.accent.withValues(alpha: 0.35),
+                width: 1,
+              ),
+            ),
+            child: Text(
+              initial,
+              style: TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w700,
+                color: tokens.accent,
+                height: 1.0,
+              ),
+            ),
+          )
+        : Icon(Icons.person_outline, color: tokens.inkSoft);
+
+    final Widget button = SizedBox(
+      width: 40,
+      height: 40,
+      child: IconButton(
+        key: const Key('sidebar-account'),
+        padding: EdgeInsets.zero,
+        iconSize: 20,
+        constraints: const BoxConstraints.tightFor(width: 40, height: 40),
+        style: IconButton.styleFrom(
+          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+          hoverColor: Colors.transparent,
+          highlightColor: Colors.transparent,
+        ),
+        tooltip: title,
+        onPressed: onTap,
+        icon: iconWidget,
+      ),
+    );
+
+    final Widget leadingIconArea = SizedBox(
+      width: 48,
+      height: 40,
+      child: Center(child: button),
+    );
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          onTap: onTap,
+          borderRadius: pillRadius,
+          child: SizedBox(
+            height: 40,
+            child: Row(
+              children: <Widget>[
+                leadingIconArea,
+                Expanded(
+                  child: ClipRect(
+                    child: AnimatedOpacity(
+                      opacity: collapsed ? 0.0 : 1.0,
+                      duration: const Duration(milliseconds: 140),
+                      curve: Curves.easeOutCubic,
+                      child: ExcludeSemantics(
+                        excluding: collapsed,
+                        child: OverflowBox(
+                          alignment: Alignment.centerLeft,
+                          minWidth: 0,
+                          maxWidth: _HomeShellState.kSidebarWidth - 64,
+                          minHeight: 0,
+                          maxHeight: 40,
+                          child: Padding(
+                            padding: const EdgeInsets.only(left: 4, right: 10),
+                            child: Align(
+                              alignment: Alignment.centerLeft,
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: <Widget>[
+                                  Text(
+                                    title,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: Theme.of(context)
+                                        .textTheme
+                                        .bodyMedium
+                                        ?.copyWith(
+                                          color: signedIn
+                                              ? tokens.ink
+                                              : tokens.inkSoft,
+                                          fontWeight: signedIn
+                                              ? FontWeight.w600
+                                              : FontWeight.w500,
+                                          height: 1.2,
+                                        ),
+                                  ),
+                                  if (subtitle != null)
+                                    Text(
+                                      subtitle,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        color: auth.profile?.planActive == true
+                                            ? tokens.accent
+                                            : tokens.inkSoft,
+                                        height: 1.2,
+                                      ),
+                                    ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
     );
   }
 }
@@ -1269,32 +1594,55 @@ class _SidebarItem extends StatelessWidget {
           child: InkWell(
             onTap: onTap,
             borderRadius: pillRadius,
-            child: collapsed
-                ? leadingIconArea
-                : Row(
-                    children: <Widget>[
-                      leadingIconArea,
-                      Expanded(
-                        child: Padding(
-                          padding: const EdgeInsets.only(left: 4, right: 10),
-                          child: Text(
-                            label,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: Theme.of(context)
-                                .textTheme
-                                .bodyMedium
-                                ?.copyWith(
-                                  color: selected ? tokens.ink : tokens.inkSoft,
-                                  fontWeight: selected
-                                      ? FontWeight.w600
-                                      : FontWeight.w500,
+            child: SizedBox(
+              height: 40,
+              child: Row(
+                children: <Widget>[
+                  leadingIconArea,
+                  Expanded(
+                    child: ClipRect(
+                      child: AnimatedOpacity(
+                        opacity: collapsed ? 0.0 : 1.0,
+                        duration: const Duration(milliseconds: 140),
+                        curve: Curves.easeOutCubic,
+                        child: ExcludeSemantics(
+                          excluding: collapsed,
+                          child: OverflowBox(
+                            alignment: Alignment.centerLeft,
+                            minWidth: 0,
+                            maxWidth: _HomeShellState.kSidebarWidth - 64,
+                            minHeight: 0,
+                            maxHeight: 40,
+                            child: Padding(
+                              padding: const EdgeInsets.only(left: 4, right: 10),
+                              child: Align(
+                                alignment: Alignment.centerLeft,
+                                child: Text(
+                                  label,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: Theme.of(context)
+                                      .textTheme
+                                      .bodyMedium
+                                      ?.copyWith(
+                                        color: selected
+                                            ? tokens.ink
+                                            : tokens.inkSoft,
+                                        fontWeight: selected
+                                            ? FontWeight.w600
+                                            : FontWeight.w500,
+                                      ),
                                 ),
+                              ),
+                            ),
                           ),
                         ),
                       ),
-                    ],
+                    ),
                   ),
+                ],
+              ),
+            ),
           ),
         ),
       ),
@@ -1303,22 +1651,45 @@ class _SidebarItem extends StatelessWidget {
 }
 
 class _DrawerSectionLabel extends StatelessWidget {
-  const _DrawerSectionLabel({required this.text});
+  const _DrawerSectionLabel({
+    required this.text,
+    this.visible = true,
+  });
 
   final String text;
+  final bool visible;
 
   @override
   Widget build(BuildContext context) {
     final YunongTokens t = context.tokens;
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(20, 14, 16, 4),
-      child: Text(
-        text,
-        style: Theme.of(context).textTheme.labelSmall?.copyWith(
-          color: t.inkFaint,
-          fontSize: 10.5,
-          fontWeight: FontWeight.w600,
-          letterSpacing: 0.9,
+    return ClipRect(
+      child: AnimatedAlign(
+        duration: const Duration(milliseconds: 180),
+        curve: Curves.easeOutCubic,
+        alignment: Alignment.topLeft,
+        heightFactor: visible ? 1.0 : 0.0,
+        child: AnimatedOpacity(
+          duration: const Duration(milliseconds: 130),
+          curve: Curves.easeOutCubic,
+          opacity: visible ? 1.0 : 0.0,
+          child: ExcludeSemantics(
+            excluding: !visible,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(20, 14, 16, 4),
+              child: Text(
+                text,
+                maxLines: 1,
+                softWrap: false,
+                overflow: TextOverflow.clip,
+                style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                      color: t.inkFaint,
+                      fontSize: 10.5,
+                      fontWeight: FontWeight.w600,
+                      letterSpacing: 0.9,
+                    ),
+              ),
+            ),
+          ),
         ),
       ),
     );
@@ -1378,7 +1749,9 @@ class _CoverDrawer extends StatelessWidget {
     required this.selected,
     required this.workbenchCapabilities,
     required this.entries,
+    required this.auth,
     required this.onSelect,
+    required this.onOpenAccount,
     required this.onOpenSettings,
   });
 
@@ -1386,7 +1759,9 @@ class _CoverDrawer extends StatelessWidget {
   final _NavTarget selected;
   final List<CapabilityDescriptor> workbenchCapabilities;
   final List<CampusEntry> entries;
+  final AuthService? auth;
   final ValueChanged<_NavTarget> onSelect;
+  final VoidCallback onOpenAccount;
   final VoidCallback onOpenSettings;
 
   @override
@@ -1503,6 +1878,32 @@ class _CoverDrawer extends StatelessWidget {
                     ],
                   ),
                 ),
+                if (auth != null)
+                  ListenableBuilder(
+                    listenable: auth!,
+                    builder: (BuildContext context, Widget? _) {
+                      final bool signedIn = auth!.signedIn;
+                      final String email = auth!.maskedEmail;
+                      final String label = signedIn
+                          ? (email.isNotEmpty ? email : AuthS.sidebarSignedIn)
+                          : AuthS.sidebarGuestTitle;
+                      return _drawerAccountRow(
+                        context,
+                        tokens,
+                        signedIn: signedIn,
+                        email: email,
+                        label: label,
+                        onTap: () {
+                          close();
+                          if (signedIn) {
+                            onOpenSettings();
+                          } else {
+                            onOpenAccount();
+                          }
+                        },
+                      );
+                    },
+                  ),
                 Padding(
                   padding: const EdgeInsets.only(bottom: 12),
                   child: _drawerRow(
@@ -1522,6 +1923,89 @@ class _CoverDrawer extends StatelessWidget {
             ),
           );
         }),
+      ),
+    );
+  }
+
+  Widget _drawerAccountRow(
+    BuildContext context,
+    YunongTokens tokens, {
+    required bool signedIn,
+    required String email,
+    required String label,
+    required VoidCallback onTap,
+  }) {
+    final BorderRadius pillRadius = BorderRadius.circular(10);
+    final String initial =
+        email.isNotEmpty ? email.substring(0, 1).toUpperCase() : 'U';
+    return Semantics(
+      button: true,
+      label: label,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+        child: SizedBox(
+          height: 44,
+          child: Material(
+            color: Colors.transparent,
+            child: InkWell(
+              key: const Key('drawer-item-account'),
+              borderRadius: pillRadius,
+              onTap: onTap,
+              child: Row(
+                children: <Widget>[
+                  const SizedBox(width: 10),
+                  if (signedIn)
+                    Container(
+                      width: 24,
+                      height: 24,
+                      alignment: Alignment.center,
+                      decoration: BoxDecoration(
+                        color: tokens.accentWash,
+                        shape: BoxShape.circle,
+                        border: Border.all(
+                          color: tokens.accent.withValues(alpha: 0.35),
+                          width: 1,
+                        ),
+                      ),
+                      child: Text(
+                        initial,
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w700,
+                          color: tokens.accent,
+                          height: 1.0,
+                        ),
+                      ),
+                    )
+                  else
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 2),
+                      child: Icon(
+                        Icons.person_outline,
+                        size: 20,
+                        color: tokens.inkSoft,
+                      ),
+                    ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      label,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 14,
+                        color: signedIn ? tokens.ink : tokens.inkSoft,
+                        fontWeight:
+                            signedIn ? FontWeight.w600 : FontWeight.w500,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                ],
+              ),
+            ),
+          ),
+        ),
       ),
     );
   }
