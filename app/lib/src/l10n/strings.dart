@@ -53,8 +53,65 @@ class UiS {
   static const String navSettings = '设置';
   static const String assistantLabel = 'AI 助理';
   static const String userLabel = '你';
+  static const String shortcutSendHint = 'Enter 发送 · Shift+Enter 换行';
 
   static String navSectionCampusCount(int count) => '$navSectionCampus · $count';
+}
+
+class AuthS {
+  const AuthS._();
+
+  static const String dialogTitle = '云端账号';
+  static const String dialogSubtitle =
+      '免费本地功能与自带 API Key 无需登录；自有账号用于云端套餐、托管搜索与加密知识包同步（与校务登录独立）。';
+  static const String tabLogin = '登录';
+  static const String tabRegister = '注册';
+  static const String fieldEmail = '邮箱';
+  static const String hintEmail = 'name@example.com';
+  static const String fieldPassword = '密码';
+  static const String hintPassword = '至少 6 位字符';
+  static const String fieldConfirmPassword = '确认密码';
+  static const String fieldInviteCode = '邀请码（可选）';
+  static const String hintInviteCode = '如服务器开启邀请制再填写';
+  static const String showPassword = '显示密码';
+  static const String hidePassword = '隐藏密码';
+  static const String advancedServerLabel = '云端服务地址设置';
+  static const String fieldServerUrl = '服务端 Base URL';
+  static const String hintServerUrl = 'http://127.0.0.1:8080';
+  static const String actionLogin = '登录';
+  static const String actionRegister = '创建账号';
+  static const String actionSignOut = '退出登录';
+  static const String actionSignInOrRegister = '登录 / 注册';
+  static const String sidebarGuestTitle = '登录 / 注册';
+  static const String sidebarGuestSubtitle = '本地与 BYOK 免登录可用';
+  static const String sidebarPlanActive = '套餐生效中';
+  static const String sidebarSignedIn = '已登录自有账号';
+  static const String signOutConfirmTitle = '退出云端账号？';
+  static const String signOutConfirmBody =
+      '退出后仅清除云端登录令牌，本地对话、笔记、课表与 BYOK 配置不受影响。';
+  static const String signedOutToast = '已退出云端账号';
+  static const String signedInToast = '账号已登录';
+  static const String errorInvalidEmail = '请输入有效的邮箱地址';
+  static const String errorPasswordShort = '密码长度至少 6 位';
+  static const String errorPasswordMismatch = '两次输入的密码不一致';
+  static const String errorUnexpected = '操作未完成，请稍后重试';
+  static const String errorRegisterUnsupported = '当前环境暂不支持注册';
+  static const String errorInviteRequired = '当前开放阶段需要填写有效邀请码';
+  static const String errorEmailExists = '该邮箱已注册，请直接登录';
+  static const String errorRateLimited = '请求过于频繁，请稍后再试';
+}
+
+class SessionS {
+  const SessionS._();
+
+  static const String newChat = '新对话';
+  static const String historyTooltip = '历史会话';
+  static const String historyTitle = '历史会话';
+  static const String historyEmptyTitle = '还没有历史会话';
+  static const String historyEmptySub = '发送第一条消息后，会话会自动保存在本地数据库';
+  static const String deleteSession = '删除会话';
+  static const String untitledSession = '未命名对话';
+  static const String localSearchTooltip = '搜索本地资料（不联网）';
 }
 
 class ChatS {

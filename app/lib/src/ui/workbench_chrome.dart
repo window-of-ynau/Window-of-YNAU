@@ -3,6 +3,7 @@
 import 'package:flutter/material.dart';
 
 import '../theme/yunong_tokens.dart';
+import 'motion.dart';
 
 /// 单行扁平页头：取代双层堆叠顶栏，支持左侧手机菜单、标题、居中分段切换与右侧操作。
 class WorkbenchHeader extends StatelessWidget {
@@ -399,11 +400,13 @@ class StatusPill extends StatelessWidget {
     required this.label,
     this.tone = StatusTone.neutral,
     this.showDot = true,
+    this.pulsing = false,
   });
 
   final String label;
   final StatusTone tone;
   final bool showDot;
+  final bool pulsing;
 
   @override
   Widget build(BuildContext context) {
@@ -441,11 +444,7 @@ class StatusPill extends StatelessWidget {
         mainAxisSize: MainAxisSize.min,
         children: <Widget>[
           if (showDot) ...<Widget>[
-            Container(
-              width: 6,
-              height: 6,
-              decoration: BoxDecoration(color: dot, shape: BoxShape.circle),
-            ),
+            PulsingStatusDot(color: dot, size: 6, pulsing: pulsing),
             const SizedBox(width: 6),
           ],
           Flexible(
