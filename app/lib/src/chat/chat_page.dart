@@ -13,10 +13,14 @@ import 'package:flutter/services.dart';
 import '../theme/glass_panel.dart';
 import '../theme/yunong_tokens.dart';
 import '../ui/markdown_view.dart';
+import '../ui/motion.dart';
+import '../ui/workbench_chrome.dart';
 
 import '../core/app_paths.dart';
 import '../core/auth_service.dart';
 import '../core/chat_service.dart';
+import '../core/chat_session_store.dart';
+import '../core/db/personal_database.dart';
 import '../core/local_search_service.dart';
 import '../core/memory_service.dart';
 import '../core/search_service.dart';
@@ -41,8 +45,11 @@ import '../l10n/strings.dart';
 /// 让 Key 落到系统安全存储、永不回显。本轮的 UI 已经按"不回显"设计。
 /// 一条气泡。
 class ChatBubble {
-  ChatBubble({required this.fromUser, required String text})
-      : textNotifier = ValueNotifier<String>(text),
+  ChatBubble({
+    required this.fromUser,
+    required String text,
+    this.animateEntrance = true,
+  })  : textNotifier = ValueNotifier<String>(text),
         isTool = false,
         toolName = null,
         toolArgs = null,
@@ -59,11 +66,13 @@ class ChatBubble {
     this.toolStatus = ToolCallStatus.running,
     this.toolSummary,
     this.toolError,
+    this.animateEntrance = true,
   })  : fromUser = false,
         textNotifier = ValueNotifier<String>(''),
         isTool = true;
 
   final bool fromUser;
+  final bool animateEntrance;
   final ValueNotifier<String> textNotifier;
   String get text => textNotifier.value;
   set text(String v) => textNotifier.value = v;
@@ -93,6 +102,8 @@ class ChatPage extends StatefulWidget {
     this.authService,
     this.dbPath = '',
     this.providerStore,
+    this.sessionStore,
+    this.newChatSignal,
     this.statusLeading,
     this.statusTrailing,
     this.externalPromptNotifier,
@@ -118,6 +129,12 @@ class ChatPage extends StatefulWidget {
 
   /// t172：测试可注入（默认自己建一个）。
   final ProviderStore? providerStore;
+
+  /// 多会话持久化仓库（默认按 dbPath 懒打开，测试可直接注入）。
+  final ChatSessionStore? sessionStore;
+
+  /// 外部触发新建对话信号（值递增时清空当前会话并开启新草稿）。
+  final ValueListenable<int>? newChatSignal;
 
   /// t25 F4/F6：手机档并入 ChatTopBar 的汉堡/设置按钮（由 HomeShell 注入）。
   final Widget? statusLeading;
@@ -208,6 +225,9 @@ class ChatPageState extends State<ChatPage> {
   final ValueNotifier<bool> _showScrollToBottom = ValueNotifier<bool>(false);
 
   final List<ChatBubble> _bubbles = <ChatBubble>[];
+  ChatSessionStore? _sessionStore;
+  bool _ownsSessionStore = false;
+  bool _persistedCurrentReply = false;
   final StringBuffer _pendingDelta = StringBuffer();
   Timer? _deltaFlushTimer;
   ChatStream? _stream;
@@ -229,10 +249,13 @@ class ChatPageState extends State<ChatPage> {
   void initState() {
     super.initState();
     _channel = _settings.channel;
+    _sessionStore = _resolveSessionStore();
     _syncModelWithActiveProvider(notify: false);
     // 共享设置源变化（例如在设置页保存了 Key）→ 立即刷新本页状态
     widget.chatSettings?.addListener(_onSharedSettingsChanged);
     _providers.addListener(_onProviderStoreChanged);
+    _auth.addListener(_onAuthChanged);
+    widget.newChatSignal?.addListener(_onNewChatSignal);
     widget.externalPromptNotifier?.addListener(_onExternalPromptChanged);
     _inputFocus.addListener(_onInputFocusChanged);
     _scroll.addListener(_onScrollChanged);
@@ -246,6 +269,23 @@ class ChatPageState extends State<ChatPage> {
     unawaited(_refreshSearchStatus());
   }
 
+  ChatSessionStore? _resolveSessionStore() {
+    if (widget.sessionStore != null) {
+      return widget.sessionStore;
+    }
+    final String path = widget.dbPath.trim();
+    if (path.isEmpty) {
+      return null;
+    }
+    try {
+      final PersonalDatabase db = PersonalDatabasePool.open(path);
+      _ownsSessionStore = true;
+      return ChatSessionStore(database: db);
+    } on Object {
+      return null;
+    }
+  }
+
   @override
   void didUpdateWidget(covariant ChatPage oldWidget) {
     super.didUpdateWidget(oldWidget);
@@ -254,6 +294,27 @@ class ChatPageState extends State<ChatPage> {
       widget.externalPromptNotifier?.addListener(_onExternalPromptChanged);
       _consumeExternalPromptIfPresent(notify: false);
     }
+    if (oldWidget.newChatSignal != widget.newChatSignal) {
+      oldWidget.newChatSignal?.removeListener(_onNewChatSignal);
+      widget.newChatSignal?.addListener(_onNewChatSignal);
+    }
+    if (oldWidget.sessionStore != widget.sessionStore) {
+      if (_ownsSessionStore) {
+        _sessionStore?.dispose();
+        _ownsSessionStore = false;
+      }
+      _sessionStore = _resolveSessionStore();
+    }
+  }
+
+  void _onAuthChanged() {
+    if (mounted) {
+      setState(() {});
+    }
+  }
+
+  void _onNewChatSignal() {
+    _startNewConversation();
   }
 
   void _onInputFocusChanged() {
@@ -347,11 +408,19 @@ class ChatPageState extends State<ChatPage> {
     _disposeBubbles();
     widget.chatSettings?.removeListener(_onSharedSettingsChanged);
     _providers.removeListener(_onProviderStoreChanged);
+    _auth.removeListener(_onAuthChanged);
+    widget.newChatSignal?.removeListener(_onNewChatSignal);
     widget.externalPromptNotifier?.removeListener(_onExternalPromptChanged);
     _inputFocus.removeListener(_onInputFocusChanged);
     _scroll.removeListener(_onScrollChanged);
     if (widget.providerStore == null) {
       _providers.dispose();
+    }
+    if (widget.authService == null) {
+      _auth.dispose();
+    }
+    if (_ownsSessionStore) {
+      _sessionStore?.dispose();
     }
     _localQuery.dispose();
     _input.dispose();
@@ -511,6 +580,7 @@ class ChatPageState extends State<ChatPage> {
       return;
     }
     _input.clear();
+    _persistedCurrentReply = false;
     setState(() {
       _bubbles.add(ChatBubble(fromUser: true, text: text));
       final reply = ChatBubble(fromUser: false, text: '');
@@ -520,6 +590,11 @@ class ChatPageState extends State<ChatPage> {
       _promptTokens = null;
       _completionTokens = null;
     });
+    _sessionStore?.appendMessage(
+      role: 'user',
+      content: text,
+      firstPromptHint: text,
+    );
     _showScrollToBottom.value = false;
     _scrollToBottom();
 
@@ -670,6 +745,7 @@ class ChatPageState extends State<ChatPage> {
           return;
         }
         _flushPendingDelta();
+        _persistLatestAssistantReply();
         _watchdogTimer?.cancel();
         _watchdogTimer = null;
         _streamSub = null;
@@ -701,12 +777,230 @@ class ChatPageState extends State<ChatPage> {
     );
   }
 
+  void _persistLatestAssistantReply() {
+    if (_persistedCurrentReply) {
+      return;
+    }
+    for (int i = _bubbles.length - 1; i >= 0; i -= 1) {
+      final ChatBubble bubble = _bubbles[i];
+      if (!bubble.fromUser && !bubble.isTool) {
+        if (bubble.text.trim().isNotEmpty) {
+          _persistedCurrentReply = true;
+          _sessionStore?.appendMessage(
+            role: 'assistant',
+            content: bubble.text,
+          );
+        }
+        break;
+      }
+    }
+  }
+
   void _stop() {
     _cancelActiveStream(flushPending: true);
+    _persistLatestAssistantReply();
     setState(() {
       _streaming = false;
       _slowHint = null;
     });
+  }
+
+  void _startNewConversation() {
+    _cancelActiveStream(flushPending: false);
+    _showScrollToBottom.value = false;
+    _sessionStore?.startNewSession();
+    if (!mounted) {
+      return;
+    }
+    setState(() {
+      _disposeBubbles();
+      _streaming = false;
+      _stream = null;
+      _error = null;
+      _slowHint = null;
+      _promptTokens = null;
+      _completionTokens = null;
+    });
+  }
+
+  void _switchToSession(String sessionId) {
+    final ChatSessionStore? store = _sessionStore;
+    if (store == null) {
+      return;
+    }
+    _cancelActiveStream(flushPending: false);
+    final List<MessageRecord> records = store.selectSession(sessionId);
+    _showScrollToBottom.value = false;
+    if (!mounted) {
+      return;
+    }
+    setState(() {
+      _disposeBubbles();
+      for (final MessageRecord rec in records) {
+        _bubbles.add(ChatBubble(
+          fromUser: rec.role == 'user',
+          text: rec.content,
+          animateEntrance: false,
+        ));
+      }
+      _streaming = false;
+      _stream = null;
+      _error = null;
+      _slowHint = null;
+      _promptTokens = null;
+      _completionTokens = null;
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) {
+        _scrollToBottom();
+      }
+    });
+  }
+
+  String _formatSessionTime(String iso) {
+    final String trimmed = iso.trim();
+    if (trimmed.length >= 16) {
+      return trimmed.substring(0, 16).replaceFirst('T', ' ');
+    }
+    return trimmed;
+  }
+
+  Future<void> _openHistorySheet() async {
+    final ChatSessionStore? store = _sessionStore;
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      backgroundColor: context.tokens.surface,
+      builder: (BuildContext sheetContext) {
+        final YunongTokens t = sheetContext.tokens;
+        final ThemeData sheetTheme = Theme.of(sheetContext);
+        final double maxHeight = MediaQuery.sizeOf(sheetContext).height * 0.72;
+        return SafeArea(
+          child: ConstrainedBox(
+            key: const Key('chat-history-sheet'),
+            constraints: BoxConstraints(maxHeight: maxHeight),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(18, 0, 12, 10),
+                  child: Row(
+                    children: <Widget>[
+                      Expanded(
+                        child: Text(
+                          SessionS.historyTitle,
+                          style: sheetTheme.textTheme.titleMedium?.copyWith(
+                            color: t.ink,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                      TextButton.icon(
+                        onPressed: () {
+                          Navigator.of(sheetContext).pop();
+                          _startNewConversation();
+                        },
+                        icon: const Icon(Icons.add_comment_outlined, size: 16),
+                        label: const Text(SessionS.newChat),
+                      ),
+                    ],
+                  ),
+                ),
+                Divider(height: 1, color: t.hairline),
+                if (store == null)
+                  const EmptyStateView(
+                    icon: Icons.history,
+                    title: SessionS.historyEmptyTitle,
+                    subtitle: SessionS.historyEmptySub,
+                  )
+                else
+                  Flexible(
+                    child: ListenableBuilder(
+                      listenable: store,
+                      builder: (BuildContext listContext, Widget? _) {
+                        final List<SessionRecord> sessions = store.sessions;
+                        if (sessions.isEmpty) {
+                          return const EmptyStateView(
+                            icon: Icons.chat_bubble_outline,
+                            title: SessionS.historyEmptyTitle,
+                            subtitle: SessionS.historyEmptySub,
+                          );
+                        }
+                        return ListView.separated(
+                          shrinkWrap: true,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 8,
+                          ),
+                          itemCount: sessions.length,
+                          separatorBuilder: (_, __) => const SizedBox(height: 4),
+                          itemBuilder: (BuildContext itemContext, int index) {
+                            final SessionRecord s = sessions[index];
+                            final bool active = s.id == store.activeSessionId;
+                            final String title = s.title.trim().isEmpty
+                                ? SessionS.untitledSession
+                                : s.title;
+                            return Material(
+                              color: active ? t.accentWash : Colors.transparent,
+                              borderRadius: BorderRadius.circular(t.radiusS),
+                              clipBehavior: Clip.antiAlias,
+                              child: ListTile(
+                                dense: true,
+                                contentPadding: const EdgeInsets.fromLTRB(12, 2, 6, 2),
+                                leading: Icon(
+                                  Icons.chat_bubble_outline,
+                                  size: 17,
+                                  color: active ? t.accent : t.inkSoft,
+                                ),
+                                title: Text(
+                                  title,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: sheetTheme.textTheme.bodyMedium?.copyWith(
+                                    color: t.ink,
+                                    fontWeight: active ? FontWeight.w600 : FontWeight.w500,
+                                  ),
+                                ),
+                                subtitle: Text(
+                                  _formatSessionTime(s.updatedAt),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: sheetTheme.textTheme.bodySmall?.copyWith(
+                                    color: t.inkFaint,
+                                    fontSize: 11.5,
+                                  ),
+                                ),
+                                trailing: IconButton(
+                                  key: Key('delete-session-${s.id}'),
+                                  tooltip: SessionS.deleteSession,
+                                  iconSize: 18,
+                                  onPressed: () {
+                                    final bool wasActive = store.activeSessionId == s.id;
+                                    store.deleteSession(s.id);
+                                    if (wasActive && mounted) {
+                                      _startNewConversation();
+                                    }
+                                  },
+                                  icon: Icon(Icons.delete_outline, color: t.inkSoft),
+                                ),
+                                onTap: () {
+                                  Navigator.of(sheetContext).pop();
+                                  _switchToSession(s.id);
+                                },
+                              ),
+                            );
+                          },
+                        );
+                      },
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
   }
 
   /// t125：把已存配置/当前选择里的旧模型名静默迁到 `deepseek-flash`（不弹窗，只在诊断里记一行）。
@@ -771,6 +1065,7 @@ class ChatPageState extends State<ChatPage> {
     }
     // 必须先取消正在进行的流并重置流状态，再清空气泡列表，防止迟到帧在空列表上抛 StateError。
     _cancelActiveStream(flushPending: false);
+    _sessionStore?.clearActiveSession();
     _showScrollToBottom.value = false;
     setState(() {
       _disposeBubbles();
@@ -1047,6 +1342,9 @@ class ChatPageState extends State<ChatPage> {
           onInfo: () => unawaited(_showInfoDialog()),
           // t112：Key 与套餐账号入口已移到设置页
           onClearConversation: () => unawaited(_clearConversation()),
+          streaming: _streaming,
+          onNewChat: _startNewConversation,
+          onHistory: () => unawaited(_openHistorySheet()),
           leading: widget.statusLeading,
           trailing: widget.statusTrailing,
           compact: widget.statusLeading != null &&
@@ -1209,7 +1507,11 @@ class ChatPageState extends State<ChatPage> {
                               child: Center(
                                 child: ConstrainedBox(
                                   constraints: const BoxConstraints(maxWidth: 780),
-                                  child: content,
+                                  child: GentleEntrance(
+                                    key: ObjectKey(bubble),
+                                    enabled: bubble.animateEntrance,
+                                    child: content,
+                                  ),
                                 ),
                               ),
                             );
@@ -1277,7 +1579,7 @@ class ChatPageState extends State<ChatPage> {
                 ),
         ),
 
-        // 居中限宽（780px）呼吸感输入区；开启玻璃档位时用 GlassPanel 包裹。
+        // 居中限宽（760px）呼吸感双层悬浮输入卡；开启玻璃档位时用 GlassPanel 包裹。
         Builder(builder: (BuildContext ctx) {
           final YunongTokens tokens = ctx.tokens;
           final bool narrowHere = MediaQuery.sizeOf(ctx).width < 600;
@@ -1287,7 +1589,7 @@ class ChatPageState extends State<ChatPage> {
             padding: EdgeInsets.fromLTRB(hPad, 6, hPad, narrowHere ? 10 : 16),
             child: Center(
               child: ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 780),
+                constraints: const BoxConstraints(maxWidth: 760),
                 child: tokens.glass != null
                     ? GlassPanel(
                         role: GlassRole.composer,
@@ -1311,7 +1613,7 @@ class ChatPageState extends State<ChatPage> {
     );
   }
 
-  /// composer：居中呼吸感圆角输入条，聚焦边框与发送态均由 ValueNotifier 局部刷新。
+  /// composer：和谐双层悬浮输入卡（上层全宽输入 + 下层柔和工具栏），聚焦边框与发送态均由 ValueNotifier 局部刷新。
   Widget _composer({required bool compact}) {
     final YunongTokens tokens = context.tokens;
     final bool canSend = !_streaming && _channelState.ready;
@@ -1323,98 +1625,150 @@ class ChatPageState extends State<ChatPage> {
           key: const Key('composer'),
           duration: tokens.fast,
           curve: tokens.ease,
-          constraints: const BoxConstraints(minHeight: 54),
           padding: EdgeInsets.fromLTRB(
-            compact ? 14 : 16,
-            10,
-            compact ? 8 : 10,
-            10,
+            compact ? 14 : 18,
+            compact ? 8 : 14,
+            compact ? 10 : 14,
+            compact ? 6 : 10,
           ),
           decoration: BoxDecoration(
             color: tokens.surface,
-            borderRadius: BorderRadius.circular(tokens.radiusL),
+            borderRadius: BorderRadius.circular(18),
             border: Border.all(
               color: focused ? tokens.focusRing : tokens.controlBorder,
-              width: tokens.borderWidth,
+              width: 1,
             ),
-            boxShadow: tokens.shadowFloat,
+            boxShadow: focused
+                ? <BoxShadow>[
+                    BoxShadow(
+                      color: tokens.focusRing.withValues(alpha: 0.14),
+                      blurRadius: 14,
+                      offset: const Offset(0, 4),
+                    ),
+                    ...tokens.shadowFloat,
+                  ]
+                : tokens.shadowFloat,
           ),
           child: child,
         );
       },
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.center,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
-          Expanded(
-            child: Focus(
-              onKeyEvent: (FocusNode node, KeyEvent event) => _handleInputKey(event),
-              child: TextField(
-                key: const Key('composer-input'),
-                controller: _input,
-                focusNode: _inputFocus,
-                minLines: 1,
-                maxLines: 5,
-                onSubmitted: (_) => _send(),
-                style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                      fontSize: 14.5,
-                      color: tokens.ink,
-                    ),
-                textAlignVertical: TextAlignVertical.center,
-                decoration: InputDecoration(
-                  hintText: ChatS.inputHint,
-                  hintMaxLines: 1,
-                  hintStyle: TextStyle(color: tokens.inkFaint, fontSize: 14),
-                  filled: false,
-                  isDense: true,
-                  isCollapsed: true,
-                  contentPadding: EdgeInsets.zero,
-                  border: InputBorder.none,
-                  enabledBorder: InputBorder.none,
-                  focusedBorder: InputBorder.none,
-                ),
+          // Tier 1：全宽无遮挡输入区（无嵌套容器、打字零整页 setState）
+          Focus(
+            onKeyEvent: (FocusNode node, KeyEvent event) => _handleInputKey(event),
+            child: TextField(
+              key: const Key('composer-input'),
+              controller: _input,
+              focusNode: _inputFocus,
+              minLines: compact ? 1 : 2,
+              maxLines: 6,
+              onSubmitted: (_) => _send(),
+              style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                    fontSize: compact ? 14 : 14.5,
+                    height: compact ? 1.25 : 1.45,
+                    color: tokens.ink,
+                  ),
+              decoration: InputDecoration(
+                hintText: ChatS.inputHint,
+                hintMaxLines: 1,
+                hintStyle: TextStyle(color: tokens.inkFaint, fontSize: 14),
+                filled: false,
+                isDense: true,
+                isCollapsed: true,
+                contentPadding: EdgeInsets.zero,
+                border: InputBorder.none,
+                enabledBorder: InputBorder.none,
+                focusedBorder: InputBorder.none,
               ),
             ),
           ),
-          SizedBox(width: compact ? 6 : 8),
-          Flexible(
-            flex: 0,
-            child: ModelSelector(
-              providers: _providers.providers,
-              activeProviderId: _providers.activeId,
-              models: _models,
-              model: _model,
-              effort: _effort,
-              signedIn: _auth.signedIn,
-              accountLabel: _auth.signedIn ? _auth.maskedEmail : '',
-              onProviderChanged: (String id) => unawaited(_providers.setActive(id)),
-              onModelChanged: (String value) => setState(() => _model = value),
-              onEffortChanged: (String value) => setState(() => _effort = value),
-              onUseCloud: () => unawaited(_signInCloud()),
-              onPresetSelected: (ProviderPreset preset) async {
-                await _providers.selectPreset(preset);
-                final List<String> models = _providers.activeModels;
-                if (mounted && models.isNotEmpty) {
-                  setState(() => _model = models.first);
-                }
-              },
-            ),
-          ),
-          SizedBox(width: compact ? 6 : 8),
-          // 只有发送/停止按钮随打字局部刷新，彻底消除打字时的整页 setState。
-          ValueListenableBuilder<TextEditingValue>(
-            valueListenable: _input,
-            builder: (BuildContext context, TextEditingValue value, Widget? _) {
-              final bool hasText = value.text.trim().isNotEmpty;
-              final bool highlight = _streaming || (canSend && hasText);
-              return _RoundActionButton(
-                key: _streaming ? const Key('stop-button') : const Key('send-button'),
-                tooltip: _streaming ? ChatS.stopTooltip : ChatS.sendTooltip,
-                icon: _streaming ? Icons.stop : Icons.arrow_upward,
-                onPressed: _streaming ? _stop : (canSend ? _send : null),
-                background: highlight ? tokens.accent : tokens.surfaceAlt,
-                foreground: highlight ? tokens.onAccent : tokens.inkSoft,
-              );
-            },
+          SizedBox(height: compact ? 4 : 10),
+          // Tier 2：轻盈底部工具栏（左：模型胶囊 + 本地搜索；右：快捷键提示 + 圆形动作键）
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: <Widget>[
+              Expanded(
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    Flexible(
+                      child: ModelSelector(
+                        providers: _providers.providers,
+                        activeProviderId: _providers.activeId,
+                        models: _models,
+                        model: _model,
+                        effort: _effort,
+                        signedIn: _auth.signedIn,
+                        accountLabel: _auth.signedIn ? _auth.maskedEmail : '',
+                        onProviderChanged: (String id) => unawaited(_providers.setActive(id)),
+                        onModelChanged: (String value) => setState(() => _model = value),
+                        onEffortChanged: (String value) => setState(() => _effort = value),
+                        onUseCloud: () => unawaited(_signInCloud()),
+                        onPresetSelected: (ProviderPreset preset) async {
+                          await _providers.selectPreset(preset);
+                          final List<String> models = _providers.activeModels;
+                          if (mounted && models.isNotEmpty) {
+                            setState(() => _model = models.first);
+                          }
+                        },
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    Tooltip(
+                      message: SessionS.localSearchTooltip,
+                      child: Material(
+                        color: _localPanelOpen ? tokens.accentWash : Colors.transparent,
+                        shape: const CircleBorder(),
+                        clipBehavior: Clip.antiAlias,
+                        child: InkWell(
+                          key: const Key('composer-local-search'),
+                          onTap: () => setState(() => _localPanelOpen = !_localPanelOpen),
+                          child: SizedBox(
+                            width: 32,
+                            height: 32,
+                            child: Icon(
+                              Icons.manage_search_outlined,
+                              size: 18,
+                              color: _localPanelOpen ? tokens.accent : tokens.inkSoft,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 8),
+              if (!compact) ...<Widget>[
+                Text(
+                  UiS.shortcutSendHint,
+                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                        color: tokens.inkFaint,
+                        fontSize: 11.5,
+                      ),
+                ),
+                const SizedBox(width: 10),
+              ],
+              // 只有发送/停止按钮随打字局部刷新，彻底消除打字时的整页 setState。
+              ValueListenableBuilder<TextEditingValue>(
+                valueListenable: _input,
+                builder: (BuildContext context, TextEditingValue value, Widget? _) {
+                  final bool hasText = value.text.trim().isNotEmpty;
+                  final bool highlight = _streaming || (canSend && hasText);
+                  return _RoundActionButton(
+                    key: _streaming ? const Key('stop-button') : const Key('send-button'),
+                    tooltip: _streaming ? ChatS.stopTooltip : ChatS.sendTooltip,
+                    icon: _streaming ? Icons.stop : Icons.arrow_upward,
+                    onPressed: _streaming ? _stop : (canSend ? _send : null),
+                    background: highlight ? tokens.accent : tokens.surfaceAlt,
+                    foreground: highlight ? tokens.onAccent : tokens.inkSoft,
+                  );
+                },
+              ),
+            ],
           ),
         ],
       ),
@@ -1422,7 +1776,7 @@ class ChatPageState extends State<ChatPage> {
   }
 }
 
-/// t172：composer 里的圆形动作按钮（发送 / 停止），直径 36，无文字。
+/// t172：composer 里的圆形动作按钮（发送 / 停止），直径 36，带按压微回弹与平滑图标过渡。
 class _RoundActionButton extends StatelessWidget {
   const _RoundActionButton({
     super.key,
@@ -1441,16 +1795,38 @@ class _RoundActionButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final Widget button = SizedBox(
-      width: 36,
-      height: 36,
-      child: Material(
-        color: background,
-        shape: const CircleBorder(),
-        clipBehavior: Clip.antiAlias,
-        child: InkWell(
-          onTap: onPressed,
-          child: Icon(icon, size: 19, color: foreground),
+    final YunongTokens tokens = context.tokens;
+    final Widget button = TactilePress(
+      enabled: onPressed != null,
+      child: AnimatedContainer(
+        duration: tokens.fast,
+        curve: tokens.ease,
+        width: 36,
+        height: 36,
+        decoration: BoxDecoration(
+          color: background,
+          shape: BoxShape.circle,
+        ),
+        child: Material(
+          type: MaterialType.transparency,
+          shape: const CircleBorder(),
+          clipBehavior: Clip.antiAlias,
+          child: InkWell(
+            onTap: onPressed,
+            child: Center(
+              child: AnimatedSwitcher(
+                duration: tokens.fast,
+                switchInCurve: tokens.ease,
+                switchOutCurve: tokens.ease,
+                child: Icon(
+                  icon,
+                  key: ValueKey<IconData>(icon),
+                  size: 19,
+                  color: foreground,
+                ),
+              ),
+            ),
+          ),
         ),
       ),
     );
@@ -1461,11 +1837,18 @@ class _RoundActionButton extends StatelessWidget {
   }
 }
 
-/// 空态（三套主题结构一致：居中呼吸感问候 + 副标题 + 柔和建议胶囊）。
+/// 空态（三套主题结构一致：居中呼吸感问候 + 副标题 + 柔和建议卡片）。
 class _EmptyState extends StatelessWidget {
   const _EmptyState({required this.onPick});
 
   final ValueChanged<String> onPick;
+
+  static const List<IconData> _suggestionIcons = <IconData>[
+    Icons.article_outlined,
+    Icons.psychology_alt_outlined,
+    Icons.calendar_today_outlined,
+    Icons.edit_note_outlined,
+  ];
 
   @override
   Widget build(BuildContext context) {
@@ -1474,35 +1857,53 @@ class _EmptyState extends StatelessWidget {
 
     return Center(
       child: SingleChildScrollView(
-        padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 24),
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 640),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.center,
-            children: <Widget>[
-              Text(
-                ChatS.emptyHeadline,
-                textAlign: TextAlign.center,
-                style: theme.textTheme.displaySmall?.copyWith(color: t.ink),
-              ),
-              const SizedBox(height: 10),
-              Text(
-                ChatS.emptySubtitle,
-                textAlign: TextAlign.center,
-                style: theme.textTheme.bodyMedium?.copyWith(color: t.inkSoft),
-              ),
-              const SizedBox(height: 22),
-              Wrap(
-                alignment: WrapAlignment.center,
-                spacing: 8,
-                runSpacing: 8,
-                children: <Widget>[
-                  for (final String text in ChatS.v2Suggestions)
-                    _SuggestionChip(label: text, onTap: () => onPick(text)),
-                ],
-              ),
-            ],
+        padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 24),
+        child: GentleEntrance(
+          offsetY: 8,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 640),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: <Widget>[
+                Text(
+                  ChatS.emptyHeadline,
+                  textAlign: TextAlign.center,
+                  style: theme.textTheme.displaySmall?.copyWith(color: t.ink),
+                ),
+                const SizedBox(height: 10),
+                Text(
+                  ChatS.emptySubtitle,
+                  textAlign: TextAlign.center,
+                  style: theme.textTheme.bodyMedium?.copyWith(color: t.inkSoft),
+                ),
+                const SizedBox(height: 24),
+                LayoutBuilder(
+                  builder: (BuildContext context, BoxConstraints box) {
+                    final bool twoColumns = box.maxWidth >= 520;
+                    const double gap = 10;
+                    final double cardWidth = twoColumns
+                        ? (box.maxWidth - gap) / 2
+                        : box.maxWidth;
+                    return Wrap(
+                      spacing: gap,
+                      runSpacing: gap,
+                      children: <Widget>[
+                        for (int i = 0; i < ChatS.v2Suggestions.length; i += 1)
+                          SizedBox(
+                            width: cardWidth,
+                            child: _SuggestionChip(
+                              icon: _suggestionIcons[i % _suggestionIcons.length],
+                              label: ChatS.v2Suggestions[i],
+                              onTap: () => onPick(ChatS.v2Suggestions[i]),
+                            ),
+                          ),
+                      ],
+                    );
+                  },
+                ),
+              ],
+            ),
           ),
         ),
       ),
@@ -1510,32 +1911,84 @@ class _EmptyState extends StatelessWidget {
   }
 }
 
-/// 建议 chip：1px 细线边框 + 柔和表面填充。
-class _SuggestionChip extends StatelessWidget {
-  const _SuggestionChip({required this.label, required this.onTap});
+/// 建议卡片：1px 细线边框 + 轻柔悬停底色过渡 + 按压微回弹。
+class _SuggestionChip extends StatefulWidget {
+  const _SuggestionChip({
+    required this.icon,
+    required this.label,
+    required this.onTap,
+  });
 
+  final IconData icon;
   final String label;
   final VoidCallback onTap;
 
   @override
+  State<_SuggestionChip> createState() => _SuggestionChipState();
+}
+
+class _SuggestionChipState extends State<_SuggestionChip> {
+  bool _hovered = false;
+
+  @override
   Widget build(BuildContext context) {
     final YunongTokens t = context.tokens;
-    return Material(
-      color: t.surface,
-      shape: StadiumBorder(
-        side: BorderSide(color: t.hairline, width: t.borderWidth),
-      ),
-      clipBehavior: Clip.antiAlias,
-      child: InkWell(
-        onTap: onTap,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-          child: Text(
-            label,
-            style: Theme.of(context)
-                .textTheme
-                .bodySmall
-                ?.copyWith(color: t.inkSoft),
+    return TactilePress(
+      scale: 0.98,
+      child: MouseRegion(
+        onEnter: (_) => setState(() => _hovered = true),
+        onExit: (_) => setState(() => _hovered = false),
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 130),
+          curve: t.ease,
+          decoration: BoxDecoration(
+            color: _hovered ? t.surfaceAlt : t.surface,
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(
+              color: _hovered ? t.controlBorder : t.hairline,
+              width: t.borderWidth,
+            ),
+          ),
+          child: Material(
+            type: MaterialType.transparency,
+            borderRadius: BorderRadius.circular(14),
+            clipBehavior: Clip.antiAlias,
+            child: InkWell(
+              onTap: widget.onTap,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.center,
+                  children: <Widget>[
+                    Container(
+                      width: 28,
+                      height: 28,
+                      decoration: BoxDecoration(
+                        color: _hovered ? t.accentWash : t.surfaceAlt,
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: Icon(
+                        widget.icon,
+                        size: 15,
+                        color: _hovered ? t.accent : t.inkSoft,
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Text(
+                        widget.label,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                              color: t.ink,
+                              height: 1.35,
+                            ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
           ),
         ),
       ),
