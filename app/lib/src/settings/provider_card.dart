@@ -9,6 +9,7 @@ import '../core/provider_store.dart';
 import '../core/secret_service.dart';
 import '../l10n/strings.dart';
 import '../theme/yunong_tokens.dart';
+import '../ui/motion.dart';
 import '../ui/workbench_chrome.dart';
 
 class ProviderCard extends StatefulWidget {
@@ -64,7 +65,7 @@ class _ProviderCardState extends State<ProviderCard> {
   }
 
   Future<void> _edit({ProviderConfig? provider}) async {
-    final _ProviderDraft? draft = await showDialog<_ProviderDraft>(
+    final _ProviderDraft? draft = await showSmoothDialog<_ProviderDraft>(
       context: context,
       builder: (BuildContext context) =>
           _ProviderDialog(provider: provider, store: widget.store),
@@ -107,9 +108,16 @@ class _ProviderCardState extends State<ProviderCard> {
   }
 
   Future<void> _delete(ProviderConfig provider) async {
-    final bool? ok = await showDialog<bool>(
+    final YunongTokens t = context.tokens;
+    final bool? ok = await showSmoothDialog<bool>(
       context: context,
       builder: (BuildContext context) => AlertDialog(
+        backgroundColor: t.surface,
+        surfaceTintColor: Colors.transparent,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(t.radiusL),
+          side: BorderSide(color: t.hairline, width: t.borderWidth),
+        ),
         title: Text(SettingsS.deleteProviderTitle(provider.name)),
         content: const Text(SettingsS.deleteConfirmBody),
         actions: <Widget>[
@@ -361,64 +369,109 @@ class _ProviderDialogState extends State<_ProviderDialog> {
   @override
   Widget build(BuildContext context) {
     final ThemeData theme = Theme.of(context);
+    final YunongTokens t = context.tokens;
     return AlertDialog(
       key: const Key('provider-dialog'),
-      title: Text(widget.provider == null ? SettingsS.addProvider : SettingsS.editProvider),
-      content: SingleChildScrollView(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: <Widget>[
-            // #77：内置预设只在「添加」时出现；编辑已有配置不显示，避免误解为改名。
-            if (widget.provider == null) ...<Widget>[
-              Align(
-                alignment: Alignment.centerLeft,
-                child: Text(SettingsS.builtinPresets, style: theme.textTheme.labelLarge),
-              ),
-              const SizedBox(height: 4),
-              for (final ProviderPreset preset in ProviderPreset.all)
-                _presetTile(theme, preset),
-              Padding(
-                padding: const EdgeInsets.symmetric(vertical: 6),
-                child: Divider(height: 1, color: theme.dividerColor),
-              ),
-              Align(
-                alignment: Alignment.centerLeft,
-                child: Text(SettingsS.orCustom, style: theme.textTheme.labelLarge),
-              ),
-              const SizedBox(height: 4),
-            ],
-            TextField(
-              key: const Key('provider-name'),
-              controller: _name,
-              decoration: const InputDecoration(labelText: SettingsS.fieldName),
+      backgroundColor: t.surface,
+      surfaceTintColor: Colors.transparent,
+      insetPadding: const EdgeInsets.symmetric(horizontal: 20, vertical: 24),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(t.radiusL),
+        side: BorderSide(color: t.hairline, width: t.borderWidth),
+      ),
+      title: Text(
+        widget.provider == null ? SettingsS.addProvider : SettingsS.editProvider,
+      ),
+      content: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 460),
+        child: SizedBox(
+          width: 460,
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: <Widget>[
+                // #77：内置预设只在「添加」时出现；编辑已有配置不显示，避免误解为改名。
+                if (widget.provider == null) ...<Widget>[
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: Text(
+                      SettingsS.builtinPresets,
+                      style: theme.textTheme.labelLarge?.copyWith(
+                        color: t.inkSoft,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  for (final ProviderPreset preset in ProviderPreset.all)
+                    _presetTile(theme, t, preset),
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 10),
+                    child: Divider(
+                      height: t.borderWidth,
+                      thickness: t.borderWidth,
+                      color: t.hairline,
+                    ),
+                  ),
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: Text(
+                      SettingsS.orCustom,
+                      style: theme.textTheme.labelLarge?.copyWith(
+                        color: t.inkSoft,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                ],
+                TextField(
+                  key: const Key('provider-name'),
+                  controller: _name,
+                  decoration: const InputDecoration(
+                    labelText: SettingsS.fieldName,
+                  ),
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  key: const Key('provider-base-url'),
+                  controller: _baseUrl,
+                  decoration: const InputDecoration(
+                    labelText: SettingsS.fieldBaseUrl,
+                  ),
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  key: const Key('provider-api-key'),
+                  controller: _key,
+                  focusNode: _keyFocus,
+                  obscureText: true,
+                  decoration: InputDecoration(
+                    labelText: SettingsS.fieldApiKey,
+                    hintText: widget.provider == null
+                        ? ''
+                        : SettingsS.keepBlankIfSaved,
+                  ),
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  key: const Key('provider-models'),
+                  controller: _models,
+                  decoration: const InputDecoration(
+                    labelText: SettingsS.fieldModels,
+                  ),
+                ),
+              ],
             ),
-            TextField(
-              key: const Key('provider-base-url'),
-              controller: _baseUrl,
-              decoration: const InputDecoration(labelText: SettingsS.fieldBaseUrl),
-            ),
-            TextField(
-              key: const Key('provider-api-key'),
-              controller: _key,
-              focusNode: _keyFocus,
-              obscureText: true,
-              decoration: InputDecoration(
-                labelText: SettingsS.fieldApiKey,
-                hintText: widget.provider == null ? '' : SettingsS.keepBlankIfSaved,
-              ),
-            ),
-            TextField(
-              key: const Key('provider-models'),
-              controller: _models,
-              decoration: const InputDecoration(
-                labelText: SettingsS.fieldModels,
-              ),
-            ),
-          ],
+          ),
         ),
       ),
       actions: <Widget>[
-        TextButton(onPressed: () => Navigator.pop(context), child: const Text(SettingsS.cancel)),
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text(SettingsS.cancel),
+        ),
         FilledButton(
           onPressed: () {
             final String name = _name.text.trim();
@@ -435,8 +488,8 @@ class _ProviderDialogState extends State<_ProviderDialog> {
             String? presetId;
             final String? selected = _selectedPresetId;
             if (selected != null) {
-              final ProviderPreset preset =
-                  ProviderPreset.all.firstWhere((ProviderPreset item) => item.id == selected);
+              final ProviderPreset preset = ProviderPreset.all
+                  .firstWhere((ProviderPreset item) => item.id == selected);
               final bool unchanged = name == preset.displayName &&
                   baseUrl == preset.baseUrl &&
                   models.length == 1 &&
@@ -462,40 +515,69 @@ class _ProviderDialogState extends State<_ProviderDialog> {
     );
   }
 
-  /// 一个内置预设行：显示名 + baseUrl；已添加的置灰并标「已添加」。
-  Widget _presetTile(ThemeData theme, ProviderPreset preset) {
+  /// 一个内置预设行：圆角轻悬停行，显示名 + baseUrl；已添加的置灰并标「已添加」。
+  Widget _presetTile(ThemeData theme, YunongTokens t, ProviderPreset preset) {
     final String configId = 'preset-${preset.id}';
     final bool added = widget.store.hasProvider(configId);
     final bool selected = !added && _selectedPresetId == preset.id;
-    return ListTile(
-      key: Key('preset-${preset.id}'),
-      dense: true,
-      contentPadding: EdgeInsets.zero,
-      enabled: !added,
-      onTap: added ? null : () => _applyPreset(preset),
-      leading: Icon(
-        selected ? Icons.check_circle : Icons.bolt_outlined,
-        size: 20,
-        color: added ? theme.disabledColor : (selected ? theme.colorScheme.primary : null),
-      ),
-      title: Text(
-        preset.displayName,
-        style: theme.textTheme.bodyMedium?.copyWith(
-          color: added ? theme.disabledColor : null,
-          fontWeight: FontWeight.w500,
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 4),
+      child: ListTile(
+        key: Key('preset-${preset.id}'),
+        dense: true,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(t.radiusS),
+          side: BorderSide(
+            color: selected
+                ? t.accent.withValues(alpha: 0.45)
+                : Colors.transparent,
+            width: 1,
+          ),
         ),
+        tileColor: selected ? t.accentWash : Colors.transparent,
+        hoverColor: t.surfaceAlt,
+        contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
+        enabled: !added,
+        onTap: added ? null : () => _applyPreset(preset),
+        leading: Icon(
+          selected ? Icons.check_circle : Icons.bolt_outlined,
+          size: 19,
+          color: added
+              ? theme.disabledColor
+              : (selected ? t.accent : t.inkSoft),
+        ),
+        title: Text(
+          preset.displayName,
+          style: theme.textTheme.bodyMedium?.copyWith(
+            color: added ? theme.disabledColor : t.ink,
+            fontWeight: FontWeight.w500,
+          ),
+        ),
+        subtitle: Text(
+          preset.baseUrl,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: theme.textTheme.bodySmall?.copyWith(
+            color: added ? theme.disabledColor : t.inkSoft,
+          ),
+        ),
+        trailing: added
+            ? Text(
+                SettingsS.alreadyAdded,
+                key: Key('preset-added-${preset.id}'),
+                style: theme.textTheme.bodySmall
+                    ?.copyWith(color: theme.disabledColor),
+              )
+            : (selected
+                ? Text(
+                    SettingsS.selected,
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: t.accent,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  )
+                : null),
       ),
-      subtitle: Text(preset.baseUrl, maxLines: 1, overflow: TextOverflow.ellipsis),
-      trailing: added
-          ? Text(
-              SettingsS.alreadyAdded,
-              key: Key('preset-added-${preset.id}'),
-              style: theme.textTheme.bodySmall?.copyWith(color: theme.disabledColor),
-            )
-          : (selected
-              ? Text(SettingsS.selected,
-                  style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.primary))
-              : null),
     );
   }
 }
