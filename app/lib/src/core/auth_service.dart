@@ -584,10 +584,20 @@ class HttpAuthApi implements AuthAccountApi {
       final String? serverCode = errObj?['code'] as String?;
       final String? serverMsg = errObj?['message'] as String?;
 
-      if (serverCode == 'INVITE_REQUIRED' || serverCode == 'INVALID_INVITE') {
+      if (serverCode == 'INVITE_REQUIRED' ||
+          serverCode == 'INVITE_INVALID' ||
+          serverCode == 'INVALID_INVITE') {
         throw AuthException(
           serverCode!,
           serverMsg ?? AuthS.errorInviteRequired,
+        );
+      }
+      if (serverCode == 'TOKEN_REUSED' ||
+          serverCode == 'TOKEN_EXPIRED' ||
+          serverCode == 'USER_DISABLED') {
+        throw AuthException(
+          serverCode!,
+          serverMsg ?? AuthS.errorUnexpected,
         );
       }
       if (serverCode == 'EMAIL_EXISTS' || response.statusCode == 409) {
