@@ -29,6 +29,7 @@ class TimetablePage extends StatefulWidget {
     this.fetcher,
     this.initialTerm = '2026-2027-1',
     this.fixtureLoader,
+    this.clock,
   });
 
   final TimetableService service;
@@ -42,6 +43,8 @@ class TimetablePage extends StatefulWidget {
   final SchoolFetcher? fetcher;
 
   final String initialTerm;
+
+  final DateTime Function()? clock;
 
   @override
   State<TimetablePage> createState() => _TimetablePageState();
@@ -137,6 +140,8 @@ class _TimetablePageState extends State<TimetablePage> {
       _courses = const <StoredCourse>[];
       _warnings = const <String>[];
       _failure = null;
+      _selectedWeek = null;
+      _weekcount = null;
       _termStartDraft = suggestedTermStart(_currentTerm);
     });
     unawaited(_loadCoursesFromDb());
@@ -352,17 +357,31 @@ class _TimetablePageState extends State<TimetablePage> {
     );
   }
 
+  DateTime get _now => (widget.clock ?? DateTime.now)();
+
   /// 今天所在周（用学期锚点算）；算不出来返回 null。
   int? get _todayWeek {
     final draft = _termStartDraft;
     if (draft == null) {
       return null;
     }
-    final week = currentWeek(termStart: draft, today: DateTime.now());
+    final week = currentWeek(termStart: draft, today: _now);
     if (week == null || week < 1) {
       return null;
     }
     return week;
+  }
+
+  int? get _maxCourseWeek {
+    int? maxWeek;
+    for (final StoredCourse course in _courses) {
+      for (final int w in expandWeeks(course.weeks)) {
+        if (maxWeek == null || w > maxWeek) {
+          maxWeek = w;
+        }
+      }
+    }
+    return maxWeek;
   }
 
   /// 视图默认周：当前周优先；算不出来 / 超出总周数时回第 1 周。
@@ -371,14 +390,14 @@ class _TimetablePageState extends State<TimetablePage> {
     if (week == null) {
       return 1;
     }
-    final total = _weekcount;
+    final total = _weekcount ?? _maxCourseWeek;
     if (total != null && week > total) {
       return 1;
     }
     return week;
   }
 
-  int get _week => _selectedWeek ??= _resolveInitialWeek();
+  int get _week => _selectedWeek ?? _resolveInitialWeek();
 
   void _changeWeek(int delta) {
     final next = _week + delta;
@@ -425,7 +444,7 @@ class _TimetablePageState extends State<TimetablePage> {
   }
 
   /// 今天所在列（1=周一 … 7=周日）：只有"查看的是本周 + 已确认学期开始日"才给。
-  int? get _todayColumn => _isThisWeek ? DateTime.now().weekday : null;
+  int? get _todayColumn => _isThisWeek ? _now.weekday : null;
 
   /// 今天第一节的节次：进入/切到本周时滚到那里。今天没课就不滚（返回 null）。
   int? get _todayFirstPeriod {
@@ -971,10 +990,10 @@ class _TimetablePageState extends State<TimetablePage> {
     if (draft == null) {
       return null;
     }
-    return currentWeek(termStart: draft, today: DateTime.now());
+    return currentWeek(termStart: draft, today: _now);
   }
   Future<void> _editTermStart() async {
-    final initial = _termStartDraft ?? DateTime.now();
+    final initial = _termStartDraft ?? _now;
     final picked = await showDatePicker(
       context: context,
       initialDate: initial,
