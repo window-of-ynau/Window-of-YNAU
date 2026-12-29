@@ -220,13 +220,15 @@ class _PulsingStatusDotState extends State<PulsingStatusDot>
 
   void _sync() {
     if (widget.pulsing) {
-      _controller ??= AnimationController(
+      final AnimationController ctrl = _controller ??= AnimationController(
         vsync: this,
         duration: const Duration(milliseconds: 950),
-      )..repeat(reverse: true);
+      );
+      if (!ctrl.isAnimating) {
+        ctrl.repeat(reverse: true);
+      }
     } else {
-      _controller?.dispose();
-      _controller = null;
+      _controller?.stop();
     }
   }
 
@@ -253,7 +255,7 @@ class _PulsingStatusDotState extends State<PulsingStatusDot>
   @override
   Widget build(BuildContext context) {
     final AnimationController? ctrl = _controller;
-    if (ctrl == null || MediaQuery.disableAnimationsOf(context)) {
+    if (!widget.pulsing || ctrl == null || MediaQuery.disableAnimationsOf(context)) {
       return Container(
         width: widget.size,
         height: widget.size,
