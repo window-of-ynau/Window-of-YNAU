@@ -452,7 +452,7 @@ jobs:
         with:
           flutter-version: '3.47.4'
           cache: true
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v6
       - name: 缓存 Gradle 分发压缩包（免每次重下 200 MB）
         uses: actions/cache@v5
         with:

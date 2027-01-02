@@ -205,7 +205,7 @@ jobs:
           flutter-version: '3.47.4'
           cache: true
       - name: 缓存 Gradle 依赖与构建产物
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v6
       - name: flutter pub get
         working-directory: app
         run: flutter pub get
