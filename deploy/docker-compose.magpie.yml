@@ -1,0 +1,38 @@
+# 云农之窗 v2 · 统一上游网关（MagPie）叠加编排
+#
+# 用法：
+#   docker compose --env-file deploy/.env -f deploy/docker-compose.yml -f deploy/docker-compose.magpie.yml up -d --build
+#
+# 说明：
+#   - magpie 容器仅加入 Compose 内部/出站网络（不映射宿主机端口），由 yunong-server 通过 http://magpie:3425 访问。
+#   - 因服务间走 Docker 内网私有地址，需显式设置 YUNONG_ALLOW_PRIVATE_UPSTREAM=true。
+#   - 如需多节点容灾，可在 UPSTREAM_GATEWAY_URL 中以逗号分隔多个网关地址并调高 UPSTREAM_MAX_ATTEMPTS（1..4）。
+
+services:
+  magpie:
+    image: ${MAGPIE_IMAGE:?请先在 deploy/.env 或环境中设置 MAGPIE_IMAGE（headless/custom MagPie 镜像）}
+    restart: unless-stopped
+    expose:
+      - "3425"
+    environment:
+      MAGPIE_HOST: 0.0.0.0
+      MAGPIE_PORT: "3425"
+      MAGPIE_API_KEY: ${UPSTREAM_GATEWAY_KEY:-}
+    networks:
+      - internal
+      - edge
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+  server:
+    depends_on:
+      magpie:
+        condition: service_started
+    environment:
+      UPSTREAM_GATEWAY_URL: ${UPSTREAM_GATEWAY_URL:-http://magpie:3425}
+      UPSTREAM_GATEWAY_KEY: ${UPSTREAM_GATEWAY_KEY:-}
+      UPSTREAM_SEND_SESSION_HEADER: ${UPSTREAM_SEND_SESSION_HEADER:-true}
+      UPSTREAM_MAX_ATTEMPTS: ${UPSTREAM_MAX_ATTEMPTS:-1}
+      YUNONG_ALLOW_PRIVATE_UPSTREAM: "true"

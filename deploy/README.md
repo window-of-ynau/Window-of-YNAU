@@ -12,6 +12,7 @@
 |---|---|
 | `Dockerfile.server` | 多阶段构建：`golang:1-bookworm` 静态编译 `yunong-server` → `debian:bookworm-slim` 运行，非 root（uid/gid `10001`），仅含二进制与 CA 证书 |
 | `docker-compose.yml` | `db`（`pgvector/pgvector:pg16`，仅内网）+ `migrate`（一次性单事务迁移）+ `server`（`8080`，只读根文件系统 + `cap_drop: ALL`） |
+| `docker-compose.magpie.yml` | Compose 叠加模板：挂载内网 headless/自定义 MagPie 统一上游网关（不暴露宿主机端口） |
 | `migrate.sh` | 按 `schema_migrations` 幂等单事务执行 `server/migrations/*.sql` |
 | `.env.example` | 环境变量模板；复制为 `deploy/.env` 后填写，`.env` 永不进 Git |
 
@@ -39,6 +40,27 @@ docker compose --env-file deploy/.env -f deploy/docker-compose.yml logs -f serve
 ```
 
 默认只监听宿主机 `127.0.0.1:8080`；真机内网联调可临时设 `SERVER_BIND=0.0.0.0`，**生产公网务必走 HTTPS 反代**。
+
+---
+
+## 统一上游网关接入（MagPie 叠加模式）
+
+需要通过 MagPie 等统一网关收敛多协议（Chat / Embedding / Rerank）、会话亲和与预响应头故障切换时，可叠加 `docker-compose.magpie.yml` 启动：
+
+```bash
+# 在 deploy/.env 中填写 MAGPIE_IMAGE 与 UPSTREAM_GATEWAY_KEY 后启动
+docker compose --env-file deploy/.env -f deploy/docker-compose.yml -f deploy/docker-compose.magpie.yml up -d --build
+```
+
+关键环境变量：
+
+| 变量名 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `UPSTREAM_GATEWAY_URL` | 空（直连模式） | 统一网关基地址，支持逗号分隔多个节点（如 `http://magpie-a:3425,http://magpie-b:3425`）；仅作为各能力未配置专用 URL 时的回退，专用 `UPSTREAM_*_URL` 与 `UPSTREAM_BASE_URL` 优先级更高 |
+| `UPSTREAM_GATEWAY_KEY` | 空 | 统一网关鉴权密钥（仅服务端持有，日志中自动脱敏为 `[REDACTED]`） |
+| `UPSTREAM_SEND_SESSION_HEADER` | 配置了网关 URL 时为 `true`，否则 `false` | 启用后向网关透传 `X-Magpie-Session` 与 `X-Request-ID`，用于同会话路由亲和 |
+| `UPSTREAM_MAX_ATTEMPTS` | 单节点 `1`，多节点 `2`（范围 `[1, 4]`） | 写 SSE 响应头前（或 Search/Embedding/Rerank 建连/408/429/5xx）失败时的最大尝试次数；已写入 SSE `event: meta` 后绝不重试 |
+| `YUNONG_ALLOW_PRIVATE_UPSTREAM` | `false` | 容器内网访问 `http://magpie:3425` 等私有地址时必须设为 `true` |
 
 ---
 

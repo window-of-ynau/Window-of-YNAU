@@ -113,10 +113,14 @@ func NewDefaultDependencies(cfg config.Config, store pg.Store, logger *slog.Logg
 		}
 	})
 
-	upstreamPool := &ConfigUpstreamPool{Config: cfg}
+	userAgent := "Yunong-Server/" + cfg.Version
+	upstreamPool := NewConfigUpstreamPool(cfg)
 
 	chatProxy := proxy.NewChatProxy(proxy.ChatProxyConfig{
 		Pool:              upstreamPool,
+		UserAgent:         userAgent,
+		SendSessionHeader: cfg.UpstreamSendSessionHeader,
+		MaxAttempts:       cfg.UpstreamMaxAttempts,
 		AllowPrivate:      cfg.AllowPrivateUpstream,
 		FirstEventTimeout: cfg.UpstreamFirstEventTimeout,
 		IdleTimeout:       cfg.UpstreamIdleTimeout,
@@ -132,26 +136,32 @@ func NewDefaultDependencies(cfg config.Config, store pg.Store, logger *slog.Logg
 			Provider:     cfg.SearchProvider,
 			APIKey:       cfg.SearchUpstreamKey,
 			BaseURL:      cfg.SearchUpstreamURL,
+			UserAgent:    userAgent,
+			MaxAttempts:  cfg.UpstreamMaxAttempts,
 			AllowPrivate: cfg.AllowPrivateUpstream,
 			AuditSink:    auditSink,
 		})
 	}
 
 	var embedder proxy.Embedder
-	if strings.TrimSpace(cfg.UpstreamEmbeddingURL) != "" {
+	if strings.TrimSpace(cfg.UpstreamEmbeddingURL) != "" || len(cfg.UpstreamGatewayURLs) > 0 {
 		embedder = proxy.NewEmbeddingClient(proxy.EmbeddingClientConfig{
 			Pool:         upstreamPool,
 			DefaultModel: cfg.UpstreamEmbeddingModel,
+			UserAgent:    userAgent,
+			MaxAttempts:  cfg.UpstreamMaxAttempts,
 			AllowPrivate: cfg.AllowPrivateUpstream,
 			AuditSink:    auditSink,
 		})
 	}
 
 	var reranker proxy.Reranker
-	if strings.TrimSpace(cfg.UpstreamRerankURL) != "" {
+	if strings.TrimSpace(cfg.UpstreamRerankURL) != "" || len(cfg.UpstreamGatewayURLs) > 0 {
 		reranker = proxy.NewRerankClient(proxy.RerankClientConfig{
 			Pool:         upstreamPool,
 			DefaultModel: cfg.UpstreamRerankModel,
+			UserAgent:    userAgent,
+			MaxAttempts:  cfg.UpstreamMaxAttempts,
 			AllowPrivate: cfg.AllowPrivateUpstream,
 			AuditSink:    auditSink,
 		})

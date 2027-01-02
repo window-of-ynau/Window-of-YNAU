@@ -80,6 +80,8 @@ var (
 type EmbeddingClientConfig struct {
 	Pool             UpstreamPool
 	DefaultModel     string
+	UserAgent        string
+	MaxAttempts      int
 	Timeout          time.Duration
 	AllowPrivate     bool
 	HTTPClient       *http.Client
@@ -101,6 +103,7 @@ func NewEmbeddingClient(cfg EmbeddingClientConfig) *EmbeddingClient {
 	if cfg.MaxResponseBytes <= 0 {
 		cfg.MaxResponseBytes = defaultEmbeddingMaxBytes
 	}
+	cfg.MaxAttempts = clampMaxAttempts(cfg.MaxAttempts)
 	client := cfg.HTTPClient
 	if client == nil {
 		client = ssrf.NewSafeHTTPClient(ssrf.Options{
@@ -133,15 +136,38 @@ func (c *EmbeddingClient) Embed(ctx context.Context, req EmbedRequest) (*EmbedRe
 		reqModel = strings.TrimSpace(c.cfg.DefaultModel)
 	}
 
+	maxAttempts := clampMaxAttempts(c.cfg.MaxAttempts)
+	var lastErr *ProxyError
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		if ctx.Err() != nil {
+			if lastErr != nil {
+				return nil, lastErr
+			}
+			c.recordAudit(ctx, "error", "client_canceled")
+			return nil, &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgEmbeddingError}
+		}
+		res, perr, retryable := c.embedOnce(ctx, req, reqModel, attempt)
+		if perr == nil {
+			return res, nil
+		}
+		lastErr = perr
+		if !retryable || attempt >= maxAttempts || ctx.Err() != nil {
+			return nil, lastErr
+		}
+	}
+	return nil, lastErr
+}
+
+func (c *EmbeddingClient) embedOnce(ctx context.Context, req EmbedRequest, reqModel string, attempt int) (*EmbedResponse, *ProxyError, bool) {
 	lease, err := c.cfg.Pool.Acquire(ctx, UpstreamRequest{
 		Kind:     UpstreamEmbedding,
 		Protocol: string(UpstreamEmbedding),
 		Model:    reqModel,
-		Attempt:  1,
+		Attempt:  attempt,
 	})
 	if err != nil {
 		c.recordAudit(ctx, "error", "embedding_upstream_resolve_failed")
-		return nil, &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgEmbeddingError}
+		return nil, &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgEmbeddingError}, false
 	}
 
 	start := time.Now()
@@ -161,14 +187,14 @@ func (c *EmbeddingClient) Embed(ctx context.Context, req EmbedRequest) (*EmbedRe
 	if effectiveModel == "" {
 		report(UpstreamOutcome{Success: false, Retryable: false, ErrReason: "embedding_missing_model"})
 		c.recordAudit(ctx, "error", "embedding_missing_model")
-		return nil, &ProxyError{Status: http.StatusBadRequest, Code: ErrCodeValidation, Message: "embedding model 缺失"}
+		return nil, &ProxyError{Status: http.StatusBadRequest, Code: ErrCodeValidation, Message: "embedding model 缺失"}, false
 	}
 
 	endpointURL, err := resolveEmbeddingEndpointURL(target.URL, c.cfg.AllowPrivate)
 	if err != nil {
 		report(UpstreamOutcome{Success: false, Retryable: false, ErrReason: "embedding_invalid_url"})
 		c.recordAudit(ctx, "error", "embedding_invalid_url")
-		return nil, &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgEmbeddingError}
+		return nil, &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgEmbeddingError}, false
 	}
 
 	bodyMap := map[string]any{
@@ -182,16 +208,17 @@ func (c *EmbeddingClient) Embed(ctx context.Context, req EmbedRequest) (*EmbedRe
 	if err != nil {
 		report(UpstreamOutcome{Success: false, Retryable: false, ErrReason: "embedding_encode_failed"})
 		c.recordAudit(ctx, "error", "embedding_encode_failed")
-		return nil, &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgEmbeddingError}
+		return nil, &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgEmbeddingError}, false
 	}
 
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpointURL, bytes.NewReader(bodyBytes))
 	if err != nil {
 		report(UpstreamOutcome{Success: false, Retryable: false, ErrReason: "embedding_request_build_failed"})
 		c.recordAudit(ctx, "error", "embedding_request_build_failed")
-		return nil, &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgEmbeddingError}
+		return nil, &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgEmbeddingError}, false
 	}
 	applyJSONAuthHeaders(httpReq, target)
+	applyUserAgentHeader(httpReq, c.cfg.UserAgent)
 
 	resp, err := c.client.Do(httpReq)
 	if err != nil {
@@ -203,29 +230,41 @@ func (c *EmbeddingClient) Embed(ctx context.Context, req EmbedRequest) (*EmbedRe
 				ErrReason:  "embedding_upstream_timeout",
 			})
 			c.recordAudit(ctx, "error", "embedding_upstream_timeout")
-			return nil, &ProxyError{Status: http.StatusGatewayTimeout, Code: ErrCodeUpstreamTimeout, Message: PublicMsgEmbeddingTimeout}
+			return nil, &ProxyError{Status: http.StatusGatewayTimeout, Code: ErrCodeUpstreamTimeout, Message: PublicMsgEmbeddingTimeout}, true
 		}
 		if ctx.Err() != nil {
 			report(UpstreamOutcome{Success: false, StatusCode: 499, Retryable: false, ErrReason: "client_canceled"})
 			c.recordAudit(ctx, "error", "client_canceled")
-			return nil, &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgEmbeddingError}
+			return nil, &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgEmbeddingError}, false
 		}
 		report(UpstreamOutcome{Success: false, Retryable: true, ErrReason: "embedding_upstream_connect_error"})
 		c.recordAudit(ctx, "error", "embedding_upstream_connect_error")
-		return nil, &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgEmbeddingError}
+		return nil, &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgEmbeddingError}, true
 	}
 	defer resp.Body.Close()
 
+	servedProvider, servedModel := extractMagpieAttribution(resp)
+	reportWithAttribution := func(outcome UpstreamOutcome) {
+		if outcome.ServedProvider == "" {
+			outcome.ServedProvider = servedProvider
+		}
+		if outcome.ServedModel == "" {
+			outcome.ServedModel = servedModel
+		}
+		report(outcome)
+	}
+
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		reason := fmt.Sprintf("embedding_upstream_http_%d", resp.StatusCode)
-		report(UpstreamOutcome{
+		retryable := isRetryableStatus(resp.StatusCode)
+		reportWithAttribution(UpstreamOutcome{
 			Success:    false,
 			StatusCode: resp.StatusCode,
-			Retryable:  isRetryableStatus(resp.StatusCode),
+			Retryable:  retryable,
 			ErrReason:  reason,
 		})
 		c.recordAudit(ctx, "error", reason)
-		return nil, &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgEmbeddingError}
+		return nil, &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgEmbeddingError}, retryable
 	}
 
 	rawBody, err := ssrf.ReadBodyLimited(resp.Body, c.cfg.MaxResponseBytes)
@@ -234,14 +273,14 @@ func (c *EmbeddingClient) Embed(ctx context.Context, req EmbedRequest) (*EmbedRe
 		if errors.Is(err, ssrf.ErrBodyTooLarge) {
 			reason = "embedding_upstream_body_too_large"
 		}
-		report(UpstreamOutcome{
+		reportWithAttribution(UpstreamOutcome{
 			Success:    false,
 			StatusCode: resp.StatusCode,
 			Retryable:  false,
 			ErrReason:  reason,
 		})
 		c.recordAudit(ctx, "error", reason)
-		return nil, &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgEmbeddingError}
+		return nil, &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgEmbeddingError}, false
 	}
 
 	var payload struct {
@@ -256,14 +295,14 @@ func (c *EmbeddingClient) Embed(ctx context.Context, req EmbedRequest) (*EmbedRe
 		} `json:"usage"`
 	}
 	if err := json.Unmarshal(rawBody, &payload); err != nil || len(payload.Data) != len(req.Input) {
-		report(UpstreamOutcome{
+		reportWithAttribution(UpstreamOutcome{
 			Success:    false,
 			StatusCode: resp.StatusCode,
 			Retryable:  false,
 			ErrReason:  "embedding_upstream_parse_error",
 		})
 		c.recordAudit(ctx, "error", "embedding_upstream_parse_error")
-		return nil, &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgEmbeddingError}
+		return nil, &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgEmbeddingError}, false
 	}
 
 	sort.Slice(payload.Data, func(i, j int) bool {
@@ -272,14 +311,14 @@ func (c *EmbeddingClient) Embed(ctx context.Context, req EmbedRequest) (*EmbedRe
 	vectors := make([][]float32, len(payload.Data))
 	for i, item := range payload.Data {
 		if len(item.Embedding) == 0 {
-			report(UpstreamOutcome{
+			reportWithAttribution(UpstreamOutcome{
 				Success:    false,
 				StatusCode: resp.StatusCode,
 				Retryable:  false,
 				ErrReason:  "embedding_upstream_empty_vector",
 			})
 			c.recordAudit(ctx, "error", "embedding_upstream_empty_vector")
-			return nil, &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgEmbeddingError}
+			return nil, &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgEmbeddingError}, false
 		}
 		vectors[i] = item.Embedding
 	}
@@ -294,13 +333,13 @@ func (c *EmbeddingClient) Embed(ctx context.Context, req EmbedRequest) (*EmbedRe
 		totalTok = payload.Usage.TotalTokens
 	}
 
-	report(UpstreamOutcome{Success: true, StatusCode: resp.StatusCode})
+	reportWithAttribution(UpstreamOutcome{Success: true, StatusCode: resp.StatusCode})
 	return &EmbedResponse{
 		Model:        respModel,
 		Vectors:      vectors,
 		PromptTokens: promptTok,
 		TotalTokens:  totalTok,
-	}, nil
+	}, nil, false
 }
 
 func (c *EmbeddingClient) recordAudit(ctx context.Context, decision, reason string) {
@@ -318,6 +357,8 @@ func (c *EmbeddingClient) recordAudit(ctx context.Context, decision, reason stri
 type RerankClientConfig struct {
 	Pool             UpstreamPool
 	DefaultModel     string
+	UserAgent        string
+	MaxAttempts      int
 	Timeout          time.Duration
 	AllowPrivate     bool
 	HTTPClient       *http.Client
@@ -339,6 +380,7 @@ func NewRerankClient(cfg RerankClientConfig) *RerankClient {
 	if cfg.MaxResponseBytes <= 0 {
 		cfg.MaxResponseBytes = defaultRerankMaxBytes
 	}
+	cfg.MaxAttempts = clampMaxAttempts(cfg.MaxAttempts)
 	client := cfg.HTTPClient
 	if client == nil {
 		client = ssrf.NewSafeHTTPClient(ssrf.Options{
@@ -375,15 +417,38 @@ func (c *RerankClient) Rerank(ctx context.Context, req RerankRequest) (*RerankRe
 		reqModel = strings.TrimSpace(c.cfg.DefaultModel)
 	}
 
+	maxAttempts := clampMaxAttempts(c.cfg.MaxAttempts)
+	var lastErr *ProxyError
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		if ctx.Err() != nil {
+			if lastErr != nil {
+				return nil, lastErr
+			}
+			c.recordAudit(ctx, "error", "client_canceled")
+			return nil, &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgRerankError}
+		}
+		res, perr, retryable := c.rerankOnce(ctx, req, query, reqModel, attempt)
+		if perr == nil {
+			return res, nil
+		}
+		lastErr = perr
+		if !retryable || attempt >= maxAttempts || ctx.Err() != nil {
+			return nil, lastErr
+		}
+	}
+	return nil, lastErr
+}
+
+func (c *RerankClient) rerankOnce(ctx context.Context, req RerankRequest, query, reqModel string, attempt int) (*RerankResponse, *ProxyError, bool) {
 	lease, err := c.cfg.Pool.Acquire(ctx, UpstreamRequest{
 		Kind:     UpstreamRerank,
 		Protocol: string(UpstreamRerank),
 		Model:    reqModel,
-		Attempt:  1,
+		Attempt:  attempt,
 	})
 	if err != nil {
 		c.recordAudit(ctx, "error", "rerank_upstream_resolve_failed")
-		return nil, &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgRerankError}
+		return nil, &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgRerankError}, false
 	}
 
 	start := time.Now()
@@ -403,14 +468,14 @@ func (c *RerankClient) Rerank(ctx context.Context, req RerankRequest) (*RerankRe
 	if effectiveModel == "" {
 		report(UpstreamOutcome{Success: false, Retryable: false, ErrReason: "rerank_missing_model"})
 		c.recordAudit(ctx, "error", "rerank_missing_model")
-		return nil, &ProxyError{Status: http.StatusBadRequest, Code: ErrCodeValidation, Message: "rerank model 缺失"}
+		return nil, &ProxyError{Status: http.StatusBadRequest, Code: ErrCodeValidation, Message: "rerank model 缺失"}, false
 	}
 
 	endpointURL, err := resolveRerankEndpointURL(target.URL, c.cfg.AllowPrivate)
 	if err != nil {
 		report(UpstreamOutcome{Success: false, Retryable: false, ErrReason: "rerank_invalid_url"})
 		c.recordAudit(ctx, "error", "rerank_invalid_url")
-		return nil, &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgRerankError}
+		return nil, &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgRerankError}, false
 	}
 
 	bodyMap := map[string]any{
@@ -425,16 +490,17 @@ func (c *RerankClient) Rerank(ctx context.Context, req RerankRequest) (*RerankRe
 	if err != nil {
 		report(UpstreamOutcome{Success: false, Retryable: false, ErrReason: "rerank_encode_failed"})
 		c.recordAudit(ctx, "error", "rerank_encode_failed")
-		return nil, &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgRerankError}
+		return nil, &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgRerankError}, false
 	}
 
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpointURL, bytes.NewReader(bodyBytes))
 	if err != nil {
 		report(UpstreamOutcome{Success: false, Retryable: false, ErrReason: "rerank_request_build_failed"})
 		c.recordAudit(ctx, "error", "rerank_request_build_failed")
-		return nil, &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgRerankError}
+		return nil, &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgRerankError}, false
 	}
 	applyJSONAuthHeaders(httpReq, target)
+	applyUserAgentHeader(httpReq, c.cfg.UserAgent)
 
 	resp, err := c.client.Do(httpReq)
 	if err != nil {
@@ -446,29 +512,41 @@ func (c *RerankClient) Rerank(ctx context.Context, req RerankRequest) (*RerankRe
 				ErrReason:  "rerank_upstream_timeout",
 			})
 			c.recordAudit(ctx, "error", "rerank_upstream_timeout")
-			return nil, &ProxyError{Status: http.StatusGatewayTimeout, Code: ErrCodeUpstreamTimeout, Message: PublicMsgRerankTimeout}
+			return nil, &ProxyError{Status: http.StatusGatewayTimeout, Code: ErrCodeUpstreamTimeout, Message: PublicMsgRerankTimeout}, true
 		}
 		if ctx.Err() != nil {
 			report(UpstreamOutcome{Success: false, StatusCode: 499, Retryable: false, ErrReason: "client_canceled"})
 			c.recordAudit(ctx, "error", "client_canceled")
-			return nil, &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgRerankError}
+			return nil, &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgRerankError}, false
 		}
 		report(UpstreamOutcome{Success: false, Retryable: true, ErrReason: "rerank_upstream_connect_error"})
 		c.recordAudit(ctx, "error", "rerank_upstream_connect_error")
-		return nil, &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgRerankError}
+		return nil, &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgRerankError}, true
 	}
 	defer resp.Body.Close()
 
+	servedProvider, servedModel := extractMagpieAttribution(resp)
+	reportWithAttribution := func(outcome UpstreamOutcome) {
+		if outcome.ServedProvider == "" {
+			outcome.ServedProvider = servedProvider
+		}
+		if outcome.ServedModel == "" {
+			outcome.ServedModel = servedModel
+		}
+		report(outcome)
+	}
+
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		reason := fmt.Sprintf("rerank_upstream_http_%d", resp.StatusCode)
-		report(UpstreamOutcome{
+		retryable := isRetryableStatus(resp.StatusCode)
+		reportWithAttribution(UpstreamOutcome{
 			Success:    false,
 			StatusCode: resp.StatusCode,
-			Retryable:  isRetryableStatus(resp.StatusCode),
+			Retryable:  retryable,
 			ErrReason:  reason,
 		})
 		c.recordAudit(ctx, "error", reason)
-		return nil, &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgRerankError}
+		return nil, &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgRerankError}, retryable
 	}
 
 	rawBody, err := ssrf.ReadBodyLimited(resp.Body, c.cfg.MaxResponseBytes)
@@ -477,14 +555,14 @@ func (c *RerankClient) Rerank(ctx context.Context, req RerankRequest) (*RerankRe
 		if errors.Is(err, ssrf.ErrBodyTooLarge) {
 			reason = "rerank_upstream_body_too_large"
 		}
-		report(UpstreamOutcome{
+		reportWithAttribution(UpstreamOutcome{
 			Success:    false,
 			StatusCode: resp.StatusCode,
 			Retryable:  false,
 			ErrReason:  reason,
 		})
 		c.recordAudit(ctx, "error", reason)
-		return nil, &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgRerankError}
+		return nil, &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgRerankError}, false
 	}
 
 	type rawRerankItem struct {
@@ -500,14 +578,14 @@ func (c *RerankClient) Rerank(ctx context.Context, req RerankRequest) (*RerankRe
 		} `json:"output"`
 	}
 	if err := json.Unmarshal(rawBody, &payload); err != nil {
-		report(UpstreamOutcome{
+		reportWithAttribution(UpstreamOutcome{
 			Success:    false,
 			StatusCode: resp.StatusCode,
 			Retryable:  false,
 			ErrReason:  "rerank_upstream_parse_error",
 		})
 		c.recordAudit(ctx, "error", "rerank_upstream_parse_error")
-		return nil, &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgRerankError}
+		return nil, &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgRerankError}, false
 	}
 
 	var items []rawRerankItem
@@ -517,27 +595,27 @@ func (c *RerankClient) Rerank(ctx context.Context, req RerankRequest) (*RerankRe
 	case payload.Output != nil && payload.Output.Results != nil:
 		items = payload.Output.Results
 	default:
-		report(UpstreamOutcome{
+		reportWithAttribution(UpstreamOutcome{
 			Success:    false,
 			StatusCode: resp.StatusCode,
 			Retryable:  false,
 			ErrReason:  "rerank_upstream_parse_error",
 		})
 		c.recordAudit(ctx, "error", "rerank_upstream_parse_error")
-		return nil, &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgRerankError}
+		return nil, &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgRerankError}, false
 	}
 
 	results := make([]RerankResult, 0, len(items))
 	for _, item := range items {
 		if item.Index < 0 || item.Index >= len(req.Documents) {
-			report(UpstreamOutcome{
+			reportWithAttribution(UpstreamOutcome{
 				Success:    false,
 				StatusCode: resp.StatusCode,
 				Retryable:  false,
 				ErrReason:  "rerank_upstream_invalid_index",
 			})
 			c.recordAudit(ctx, "error", "rerank_upstream_invalid_index")
-			return nil, &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgRerankError}
+			return nil, &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgRerankError}, false
 		}
 		var score float64
 		if item.RelevanceScore != nil {
@@ -556,11 +634,11 @@ func (c *RerankClient) Rerank(ctx context.Context, req RerankRequest) (*RerankRe
 		respModel = effectiveModel
 	}
 
-	report(UpstreamOutcome{Success: true, StatusCode: resp.StatusCode})
+	reportWithAttribution(UpstreamOutcome{Success: true, StatusCode: resp.StatusCode})
 	return &RerankResponse{
 		Model:   respModel,
 		Results: results,
-	}, nil
+	}, nil, false
 }
 
 func (c *RerankClient) recordAudit(ctx context.Context, decision, reason string) {

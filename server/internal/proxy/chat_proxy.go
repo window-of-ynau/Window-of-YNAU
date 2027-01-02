@@ -154,6 +154,9 @@ type ChatProxyConfig struct {
 	Resolver          UpstreamResolver // legacy backwards-compatible chat resolver
 	HTTPClient        *http.Client     // optional; defaults to ssrf.NewSafeHTTPClient
 	AllowPrivate      bool             // ONLY for local E2E mock upstreams; false in production
+	UserAgent         string           // optional User-Agent applied if not already set on request
+	SendSessionHeader bool             // when true, sends X-Magpie-Session and X-Request-ID upstream
+	MaxAttempts       int              // pre-header failover attempts, clamped to [1, 4] (default 1)
 	FirstEventTimeout time.Duration
 	IdleTimeout       time.Duration
 	HeartbeatInterval time.Duration
@@ -194,6 +197,7 @@ func NewChatProxy(cfg ChatProxyConfig) *ChatProxy {
 	} else if cfg.HeartbeatInterval == 0 {
 		cfg.HeartbeatInterval = defaultHeartbeatInterval
 	}
+	cfg.MaxAttempts = clampMaxAttempts(cfg.MaxAttempts)
 
 	pool := cfg.Pool
 	if pool == nil && cfg.Resolver != nil {
@@ -275,133 +279,40 @@ func (p *ChatProxy) Stream(ctx context.Context, w http.ResponseWriter, params St
 		return &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgUpstreamError}
 	}
 
-	lease, err := p.pool.Acquire(ctx, UpstreamRequest{
-		Kind:     codec.Kind(),
-		Protocol: codec.Protocol(),
-		Model:    req.Model,
-		Attempt:  1,
-	})
-	if err != nil {
-		p.recordAudit(ctx, params, "error", "upstream_resolve_failed")
-		return &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgUpstreamError}
-	}
-
-	start := time.Now()
-	var reportOnce sync.Once
-	report := func(outcome UpstreamOutcome) {
-		reportOnce.Do(func() {
-			outcome.Latency = time.Since(start)
-			lease.ReportOutcome(outcome)
-		})
-	}
-
-	target := lease.Target
-	effectiveModel := req.Model
-	if m := strings.TrimSpace(target.UpstreamModel); m != "" {
-		effectiveModel = m
-	}
-
-	endpointURL, err := codec.ResolveEndpoint(target.URL, effectiveModel)
-	if err == nil {
-		_, err = ssrf.ValidateURL(endpointURL, p.cfg.AllowPrivate)
-	}
-	if err != nil {
-		report(UpstreamOutcome{Success: false, Retryable: false, ErrReason: "upstream_invalid_url"})
-		p.recordAudit(ctx, params, "error", "upstream_invalid_url")
-		return &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgUpstreamError}
-	}
-
-	bodyBytes, err := codec.BuildBody(req, effectiveModel)
-	if err != nil {
-		report(UpstreamOutcome{Success: false, Retryable: false, ErrReason: "upstream_encode_failed"})
-		p.recordAudit(ctx, params, "error", "upstream_encode_failed")
-		return &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgUpstreamError}
-	}
-
-	upCtx, cancelUp := context.WithCancel(ctx)
-	defer cancelUp()
-
-	upReq, err := http.NewRequestWithContext(upCtx, http.MethodPost, endpointURL, bytes.NewReader(bodyBytes))
-	if err != nil {
-		report(UpstreamOutcome{Success: false, Retryable: false, ErrReason: "upstream_request_build_failed"})
-		p.recordAudit(ctx, params, "error", "upstream_request_build_failed")
-		return &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgUpstreamError}
-	}
-	codec.ApplyHeaders(upReq, target)
-
-	// Bound ONLY the open/response-header phase with FirstEventTimeout.
-	// Once headers arrive, openTimer is stopped and upCtx remains active for the stream.
-	var openTimedOut atomic.Bool
-	openTimer := time.AfterFunc(p.cfg.FirstEventTimeout, func() {
-		openTimedOut.Store(true)
-		cancelUp()
-	})
-	resp, err := p.client.Do(upReq)
-	openTimer.Stop()
-
-	if openTimedOut.Load() {
-		if resp != nil && resp.Body != nil {
-			_ = resp.Body.Close()
-		}
-		report(UpstreamOutcome{
-			Success:    false,
-			StatusCode: http.StatusGatewayTimeout,
-			Retryable:  true,
-			ErrReason:  "upstream_open_timeout",
-		})
-		p.recordAudit(ctx, params, "error", "upstream_open_timeout")
-		return &ProxyError{Status: http.StatusGatewayTimeout, Code: ErrCodeUpstreamTimeout, Message: PublicMsgUpstreamTimeout}
-	}
-	if err != nil {
+	var (
+		attemptRes *chatAttemptResult
+		lastErr    *ProxyError
+	)
+	maxAttempts := clampMaxAttempts(p.cfg.MaxAttempts)
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		if ctx.Err() != nil {
-			report(UpstreamOutcome{Success: false, StatusCode: 499, Retryable: false, ErrReason: "client_canceled"})
+			if lastErr != nil {
+				return lastErr
+			}
 			p.recordAudit(ctx, params, "error", "client_canceled")
 			return &ProxyError{Status: 499, Code: ErrCodeUpstreamError, Message: PublicMsgUpstreamError}
 		}
-		if isTimeoutErr(err) {
-			report(UpstreamOutcome{
-				Success:    false,
-				StatusCode: http.StatusGatewayTimeout,
-				Retryable:  true,
-				ErrReason:  "upstream_open_timeout",
-			})
-			p.recordAudit(ctx, params, "error", "upstream_open_timeout")
-			return &ProxyError{Status: http.StatusGatewayTimeout, Code: ErrCodeUpstreamTimeout, Message: PublicMsgUpstreamTimeout}
+		res, perr, retryable := p.openUpstreamAttempt(ctx, codec, req, params, attempt)
+		if perr == nil {
+			attemptRes = res
+			break
 		}
-		report(UpstreamOutcome{Success: false, Retryable: true, ErrReason: "upstream_connect_error"})
-		p.recordAudit(ctx, params, "error", "upstream_connect_error")
-		return &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgUpstreamError}
+		lastErr = perr
+		if !retryable || attempt >= maxAttempts || ctx.Err() != nil {
+			return lastErr
+		}
+	}
+	if attemptRes == nil {
+		return lastErr
 	}
 
-	// Validate upstream HTTP status BEFORE committing SSE response headers.
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		_ = resp.Body.Close()
-		reason := fmt.Sprintf("upstream_http_%d", resp.StatusCode)
-		report(UpstreamOutcome{
-			Success:    false,
-			StatusCode: resp.StatusCode,
-			Retryable:  isRetryableStatus(resp.StatusCode),
-			ErrReason:  reason,
-		})
-		p.recordAudit(ctx, params, "error", reason)
-		return &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgUpstreamError}
-	}
-
-	// Validate upstream Content-Type is text/event-stream (blocks SSO/captive-portal HTML hijacks).
-	contentType := strings.ToLower(resp.Header.Get("Content-Type"))
-	if !strings.Contains(contentType, "text/event-stream") {
-		_ = resp.Body.Close()
-		report(UpstreamOutcome{
-			Success:    false,
-			StatusCode: resp.StatusCode,
-			Retryable:  false,
-			ErrReason:  "upstream_non_sse",
-		})
-		p.recordAudit(ctx, params, "error", "upstream_non_sse")
-		return &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgUpstreamError}
-	}
+	resp := attemptRes.resp
+	upCtx := attemptRes.upCtx
+	cancelUp := attemptRes.cancelUp
+	report := attemptRes.report
 
 	// Commit SSE headers and emit `event: meta` as the guaranteed FIRST event.
+	// Once headers are written, NEVER retry.
 	WriteSSEHeaders(w)
 	sseWriter := NewSSEWriter(w)
 	if err := sseWriter.WriteEvent("meta", sseMetaPayload{
@@ -412,6 +323,7 @@ func (p *ChatProxy) Stream(ctx context.Context, w http.ResponseWriter, params St
 		Model:     req.Model,
 		Protocol:  req.Protocol,
 	}); err != nil {
+		cancelUp()
 		_ = resp.Body.Close()
 		report(UpstreamOutcome{
 			Success:    false,
@@ -642,6 +554,180 @@ func (p *ChatProxy) Stream(ctx context.Context, w http.ResponseWriter, params St
 			}
 		}
 	}
+}
+
+type chatAttemptResult struct {
+	resp     *http.Response
+	upCtx    context.Context
+	cancelUp context.CancelFunc
+	report   func(UpstreamOutcome)
+}
+
+func (p *ChatProxy) openUpstreamAttempt(
+	ctx context.Context,
+	codec ChatProtocolCodec,
+	req ChatRequest,
+	params StreamParams,
+	attempt int,
+) (*chatAttemptResult, *ProxyError, bool) {
+	lease, err := p.pool.Acquire(ctx, UpstreamRequest{
+		Kind:      codec.Kind(),
+		Protocol:  codec.Protocol(),
+		Model:     req.Model,
+		Attempt:   attempt,
+		SessionID: req.SessionID,
+		RequestID: params.RequestID,
+	})
+	if err != nil {
+		p.recordAudit(ctx, params, "error", "upstream_resolve_failed")
+		return nil, &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgUpstreamError}, false
+	}
+
+	start := time.Now()
+	var reportOnce sync.Once
+	report := func(outcome UpstreamOutcome) {
+		reportOnce.Do(func() {
+			outcome.Latency = time.Since(start)
+			lease.ReportOutcome(outcome)
+		})
+	}
+
+	target := lease.Target
+	effectiveModel := req.Model
+	if m := strings.TrimSpace(target.UpstreamModel); m != "" {
+		effectiveModel = m
+	}
+
+	endpointURL, err := codec.ResolveEndpoint(target.URL, effectiveModel)
+	if err == nil {
+		_, err = ssrf.ValidateURL(endpointURL, p.cfg.AllowPrivate)
+	}
+	if err != nil {
+		report(UpstreamOutcome{Success: false, Retryable: false, ErrReason: "upstream_invalid_url"})
+		p.recordAudit(ctx, params, "error", "upstream_invalid_url")
+		return nil, &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgUpstreamError}, false
+	}
+
+	bodyBytes, err := codec.BuildBody(req, effectiveModel)
+	if err != nil {
+		report(UpstreamOutcome{Success: false, Retryable: false, ErrReason: "upstream_encode_failed"})
+		p.recordAudit(ctx, params, "error", "upstream_encode_failed")
+		return nil, &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgUpstreamError}, false
+	}
+
+	upCtx, cancelUp := context.WithCancel(ctx)
+	upReq, err := http.NewRequestWithContext(upCtx, http.MethodPost, endpointURL, bytes.NewReader(bodyBytes))
+	if err != nil {
+		cancelUp()
+		report(UpstreamOutcome{Success: false, Retryable: false, ErrReason: "upstream_request_build_failed"})
+		p.recordAudit(ctx, params, "error", "upstream_request_build_failed")
+		return nil, &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgUpstreamError}, false
+	}
+	codec.ApplyHeaders(upReq, target)
+	applyUserAgentHeader(upReq, p.cfg.UserAgent)
+	if p.cfg.SendSessionHeader {
+		if sid := sanitizeHeaderValue(req.SessionID); sid != "" {
+			upReq.Header.Set("X-Magpie-Session", sid)
+		}
+		if rid := sanitizeHeaderValue(params.RequestID); rid != "" {
+			upReq.Header.Set("X-Request-ID", rid)
+		}
+	}
+
+	// Bound ONLY the open/response-header phase with FirstEventTimeout.
+	// Once headers arrive, openTimer is stopped and upCtx remains active for the stream.
+	var openTimedOut atomic.Bool
+	openTimer := time.AfterFunc(p.cfg.FirstEventTimeout, func() {
+		openTimedOut.Store(true)
+		cancelUp()
+	})
+	resp, err := p.client.Do(upReq)
+	openTimer.Stop()
+
+	if openTimedOut.Load() {
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		cancelUp()
+		report(UpstreamOutcome{
+			Success:    false,
+			StatusCode: http.StatusGatewayTimeout,
+			Retryable:  true,
+			ErrReason:  "upstream_open_timeout",
+		})
+		p.recordAudit(ctx, params, "error", "upstream_open_timeout")
+		return nil, &ProxyError{Status: http.StatusGatewayTimeout, Code: ErrCodeUpstreamTimeout, Message: PublicMsgUpstreamTimeout}, true
+	}
+	if err != nil {
+		cancelUp()
+		if ctx.Err() != nil {
+			report(UpstreamOutcome{Success: false, StatusCode: 499, Retryable: false, ErrReason: "client_canceled"})
+			p.recordAudit(ctx, params, "error", "client_canceled")
+			return nil, &ProxyError{Status: 499, Code: ErrCodeUpstreamError, Message: PublicMsgUpstreamError}, false
+		}
+		if isTimeoutErr(err) {
+			report(UpstreamOutcome{
+				Success:    false,
+				StatusCode: http.StatusGatewayTimeout,
+				Retryable:  true,
+				ErrReason:  "upstream_open_timeout",
+			})
+			p.recordAudit(ctx, params, "error", "upstream_open_timeout")
+			return nil, &ProxyError{Status: http.StatusGatewayTimeout, Code: ErrCodeUpstreamTimeout, Message: PublicMsgUpstreamTimeout}, true
+		}
+		report(UpstreamOutcome{Success: false, Retryable: true, ErrReason: "upstream_connect_error"})
+		p.recordAudit(ctx, params, "error", "upstream_connect_error")
+		return nil, &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgUpstreamError}, true
+	}
+
+	servedProvider, servedModel := extractMagpieAttribution(resp)
+	reportWithAttribution := func(outcome UpstreamOutcome) {
+		if outcome.ServedProvider == "" {
+			outcome.ServedProvider = servedProvider
+		}
+		if outcome.ServedModel == "" {
+			outcome.ServedModel = servedModel
+		}
+		report(outcome)
+	}
+
+	// Validate upstream HTTP status BEFORE committing SSE response headers.
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		_ = resp.Body.Close()
+		cancelUp()
+		reason := fmt.Sprintf("upstream_http_%d", resp.StatusCode)
+		retryable := isRetryableStatus(resp.StatusCode)
+		reportWithAttribution(UpstreamOutcome{
+			Success:    false,
+			StatusCode: resp.StatusCode,
+			Retryable:  retryable,
+			ErrReason:  reason,
+		})
+		p.recordAudit(ctx, params, "error", reason)
+		return nil, &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgUpstreamError}, retryable
+	}
+
+	// Validate upstream Content-Type is text/event-stream (blocks SSO/captive-portal HTML hijacks).
+	contentType := strings.ToLower(resp.Header.Get("Content-Type"))
+	if !strings.Contains(contentType, "text/event-stream") {
+		_ = resp.Body.Close()
+		cancelUp()
+		reportWithAttribution(UpstreamOutcome{
+			Success:    false,
+			StatusCode: resp.StatusCode,
+			Retryable:  false,
+			ErrReason:  "upstream_non_sse",
+		})
+		p.recordAudit(ctx, params, "error", "upstream_non_sse")
+		return nil, &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgUpstreamError}, false
+	}
+
+	return &chatAttemptResult{
+		resp:     resp,
+		upCtx:    upCtx,
+		cancelUp: cancelUp,
+		report:   reportWithAttribution,
+	}, nil, false
 }
 
 func (p *ChatProxy) recordAudit(ctx context.Context, params StreamParams, decision, reason string) {
