@@ -27,7 +27,7 @@
 > **三项不可妥协的设计原则**：**凭据不出端**（校务 Cookie 留在本地 WebView，API Key 仅存系统安全存储）、**隐私在本地**（云端永不落库会话正文与学习笔记）、**商业知识包加密分发**（Ed25519 增量验签 + AES-256-GCM 磁盘零明文 + 24–72h 租约 DEK）。
 
 > [!NOTE]
-> 当前处于 **v2 预发布测试通道**（[`v2.0.0-alpha.1`](https://github.com/window-of-ynau/Window-of-YNAU/releases/tag/v2.0.0-alpha.1)）。v0.9 历史 Rust + Flutter 架构快照已永久归档于分支 `archive/v0.9-rust-era`。
+> 当前处于 **v2 预发布测试通道**（[`v2.0.0-alpha.2`](https://github.com/window-of-ynau/Window-of-YNAU/releases/tag/v2.0.0-alpha.2)）。v0.9 历史 Rust + Flutter 架构快照已永久归档于分支 `archive/v0.9-rust-era`。
 
 ---
 
@@ -181,8 +181,10 @@ python scripts/secret-scan.py --all
   - Wave 1–3 全量落地（纯 Dart 端侧 + 纯 Go 控制面 + 加密知识包租约 + 伴读/辅导/中英文论文工作台）
   - UI 重构与响应式布局、全栈边界/覆盖率测试（Go PG16 `78.6%` / Flutter `85.2%`）、1C/256M 与 1C1G/2C2G 容器压测、发版红队加固
   - 原子化 Pre-release 流水线上线（Releases 仅客户端，GHCR 仅服务端 `:preview`）
-- [ ] **近期质量与体验补齐**
-  - 清理临时校务探针（[#125](https://github.com/window-of-ynau/Window-of-YNAU/issues/125)）、校务非课表入口接入受限 WebView（[#126](https://github.com/window-of-ynau/Window-of-YNAU/issues/126)）、伴读本地文件导入（[#127](https://github.com/window-of-ynau/Window-of-YNAU/issues/127)）、CI 评测与依赖例行更新（[#123](https://github.com/window-of-ynau/Window-of-YNAU/issues/123) / [#124](https://github.com/window-of-ynau/Window-of-YNAU/issues/124) / [#128](https://github.com/window-of-ynau/Window-of-YNAU/issues/128)）
+- [x] **v2.0.0-alpha.2（当前预发布版）**
+  - 校务非课表入口（教务门户 / 成绩 / 图书馆内网 / 正版软件）接入本地受限 WebView（[#126](https://github.com/window-of-ynau/Window-of-YNAU/issues/126)）、伴读工作台支持本地 `.md` / `.txt` 导入（[#127](https://github.com/window-of-ynau/Window-of-YNAU/issues/127)）
+  - 服务端统一上游号池接缝 `UpstreamPool`、4 协议 `ChatProtocolCodec`（补齐 Google Gemini 原生流式）、`Embedder` / `Reranker` 通用接口与 `pg.Store` 窄接口拆分（[#140](https://github.com/window-of-ynau/Window-of-YNAU/issues/140)）；客户端同步补齐 Gemini 并拆分 `main.dart` 壳层（[#141](https://github.com/window-of-ynau/Window-of-YNAU/issues/141)）
+  - 移除 `redeem_codes` 冗余明文列（[#128](https://github.com/window-of-ynau/Window-of-YNAU/issues/128)）、修复并发闸门释放竞态（[#123](https://github.com/window-of-ynau/Window-of-YNAU/issues/123)）、CI 提速与依赖例行更新（[#124](https://github.com/window-of-ynau/Window-of-YNAU/issues/124) / [#125](https://github.com/window-of-ynau/Window-of-YNAU/issues/125)）
 - [ ] **下一阶段核心演进：混合语义 RAG 与分级分发（[ADR-22](docs/adr/0022-kb-hybrid-rag-and-mrl-distribution.md)）**
   - **Phase 0**：`Qwen3-Embedding-4B` 真实语料 A/B 量化实测（Hadamard+INT8 vs FP8-LUT，[#130](https://github.com/window-of-ynau/Window-of-YNAU/issues/130)）
   - **Phase 1**：PG16 `1024d halfvec` 热库 + MRL 动态切片下发 + `embed-query` / `rerank` 缓存接口（[#131](https://github.com/window-of-ynau/Window-of-YNAU/issues/131)）
