@@ -42,6 +42,9 @@ class ReadingS {
 
   static const String pageTitle = '伴读讲义';
   static const String addHandout = '导入讲义';
+  static const String importLocalFile = '导入本地文件';
+  static const String importingLocalFile = '正在读取…';
+  static const String importLocalFileHint = '导入本地 .md、.markdown 或 .txt 文件（最大 2 MB）';
   static const String searchHint = '搜索讲义与批注…';
   static const String searchAction = '搜索';
   static const String clearSearch = '清除搜索';
@@ -84,6 +87,17 @@ class ReadingS {
   static const String hideNotesPanel = '收起批注栏';
   static const String emptyNotesTitle = '暂无伴读批注';
   static const String noDocumentSelected = '请选择一份讲义开始阅读';
+
+  static String importFileSuccess(String title) => '已导入本地讲义《$title》';
+  static String importFileUtf8Warning(String title) =>
+      '已导入《$title》（检测到非 UTF-8 字符，已容错替换）';
+  static const String importErrorUnsupportedExtension =
+      '仅支持导入 .md、.markdown 或 .txt 文本文件';
+  static const String importErrorFileTooLarge = '文件大小超过 2 MB 上限，无法导入';
+  static const String importErrorEmptyFile = '文件内容为空，无法导入';
+  static const String importErrorBinaryOrUnreadable =
+      '检测到二进制或不可读内容，无法作为讲义导入';
+  static const String importErrorIo = '读取本地文件失败，请重试';
 
   static String sectionCount(int count) => '$count 节';
   static String noteCount(int count) => '$count 条批注';
