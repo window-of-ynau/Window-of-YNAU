@@ -10,6 +10,7 @@ import '../../l10n/learning_strings.dart';
 import '../../theme/yunong_tokens.dart';
 import '../../ui/markdown_view.dart';
 import '../../ui/workbench_chrome.dart';
+import 'reading_file_importer.dart';
 import 'reading_service.dart';
 
 /// Adaptive companion reading UI backed by [ReadingService].
@@ -21,6 +22,7 @@ class ReadingPage extends StatefulWidget {
     this.onAskAi,
     this.statusLeading,
     this.statusTrailing,
+    this.filePicker,
   });
 
   final ReadingService service;
@@ -28,6 +30,7 @@ class ReadingPage extends StatefulWidget {
   final void Function(String promptContext)? onAskAi;
   final Widget? statusLeading;
   final Widget? statusTrailing;
+  final Future<PickedReadingFile?> Function()? filePicker;
 
   @override
   State<ReadingPage> createState() => _ReadingPageState();
@@ -57,6 +60,7 @@ class _ReadingPageState extends State<ReadingPage> {
   bool _searchVisible = false;
   bool _notesPanelOpen = true;
   bool _loading = true;
+  bool _importingFile = false;
   String? _error;
 
   ReadingDocument? get _selectedDoc {
@@ -198,6 +202,100 @@ class _ReadingPageState extends State<ReadingPage> {
     }
   }
 
+  Future<void> _importLocalFile() async {
+    if (_importingFile) {
+      return;
+    }
+    setState(() => _importingFile = true);
+    try {
+      final Future<PickedReadingFile?> Function() picker =
+          widget.filePicker ?? ReadingFileImporter.pickFromSystem;
+      final PickedReadingFile? picked = await picker();
+      if (picked == null || !mounted) {
+        return;
+      }
+      final ReadingImportResult parsed =
+          ReadingFileImporter.parsePickedFile(picked);
+      final ReadingDocument created = widget.service.addDocument(
+        title: parsed.title,
+        courseTag: '',
+        body: parsed.body,
+      );
+      if (!mounted) {
+        return;
+      }
+      _reload(selectDocId: created.id);
+      if (!widget.isDesktop) {
+        setState(() => _mobileReadingOpen = true);
+      }
+      if (parsed.hadMalformedUtf8) {
+        _showSnackBar(
+          ReadingS.importFileUtf8Warning(created.title),
+          isWarning: true,
+        );
+      } else {
+        _showSnackBar(ReadingS.importFileSuccess(created.title));
+      }
+    } on ReadingImportException catch (err) {
+      if (mounted) {
+        _showSnackBar(_importErrorMessage(err.reason), isError: true);
+      }
+    } on Object {
+      if (mounted) {
+        _showSnackBar(ReadingS.importErrorIo, isError: true);
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _importingFile = false);
+      }
+    }
+  }
+
+  String _importErrorMessage(ReadingImportReason reason) {
+    switch (reason) {
+      case ReadingImportReason.unsupportedExtension:
+        return ReadingS.importErrorUnsupportedExtension;
+      case ReadingImportReason.fileTooLarge:
+        return ReadingS.importErrorFileTooLarge;
+      case ReadingImportReason.emptyFile:
+        return ReadingS.importErrorEmptyFile;
+      case ReadingImportReason.binaryOrUnreadable:
+        return ReadingS.importErrorBinaryOrUnreadable;
+      case ReadingImportReason.ioError:
+        return ReadingS.importErrorIo;
+    }
+  }
+
+  void _showSnackBar(
+    String message, {
+    bool isError = false,
+    bool isWarning = false,
+  }) {
+    final ScaffoldMessengerState? messenger =
+        ScaffoldMessenger.maybeOf(context);
+    if (messenger == null) {
+      return;
+    }
+    final YunongTokens t = context.tokens;
+    final ThemeData theme = Theme.of(context);
+    messenger.hideCurrentSnackBar();
+    messenger.showSnackBar(
+      SnackBar(
+        content: Text(
+          message,
+          style: isError
+              ? TextStyle(color: theme.colorScheme.onError)
+              : (isWarning ? TextStyle(color: t.warnFg) : null),
+        ),
+        backgroundColor: isError
+            ? theme.colorScheme.error
+            : (isWarning ? t.warnBg : null),
+        behavior: SnackBarBehavior.floating,
+        duration: Duration(seconds: isError || isWarning ? 4 : 3),
+      ),
+    );
+  }
+
   Future<void> _confirmDeleteDocument(ReadingDocument doc) async {
     final bool? confirmed = await showDialog<bool>(
       context: context,
@@ -323,93 +421,161 @@ class _ReadingPageState extends State<ReadingPage> {
     final YunongTokens t = context.tokens;
     final bool showMobileBack = !widget.isDesktop && _mobileReadingOpen;
 
-    return Material(
-      color: t.canvasGradient == null ? t.canvas : Colors.transparent,
-      child: SafeArea(
-        bottom: false,
-        child: Column(
-          children: <Widget>[
-            WorkbenchHeader(
-              leading: showMobileBack
-                  ? IconButton(
-                      key: const Key('reading-mobile-back'),
-                      tooltip: ReadingS.backToList,
-                      icon: const Icon(Icons.arrow_back, size: 20),
-                      constraints:
-                          const BoxConstraints.tightFor(width: 38, height: 38),
-                      padding: EdgeInsets.zero,
-                      onPressed: () =>
-                          setState(() => _mobileReadingOpen = false),
-                    )
-                  : widget.statusLeading,
-              title: showMobileBack && _selectedDoc != null
-                  ? _selectedDoc!.title
-                  : ReadingS.pageTitle,
-              actions: <Widget>[
-                IconButton(
-                  key: const Key('reading-search-toggle'),
-                  tooltip: ReadingS.searchAction,
-                  icon: Icon(
-                    _searchVisible ? Icons.close : Icons.search,
-                    size: 20,
-                    color: _searchVisible ? t.accent : t.inkSoft,
-                  ),
-                  constraints:
-                      const BoxConstraints.tightFor(width: 38, height: 38),
-                  padding: EdgeInsets.zero,
-                  onPressed: () {
-                    setState(() {
-                      _searchVisible = !_searchVisible;
-                      if (!_searchVisible) {
-                        _clearSearch();
-                      }
-                    });
-                  },
-                ),
-                if (widget.isDesktop && _documents.isNotEmpty)
-                  IconButton(
-                    key: const Key('reading-notes-toggle'),
-                    tooltip: _notesPanelOpen
-                        ? ReadingS.hideNotesPanel
-                        : ReadingS.showNotesPanel,
-                    icon: Icon(
-                      _notesPanelOpen
-                          ? Icons.view_sidebar
-                          : Icons.view_sidebar_outlined,
-                      size: 19,
-                      color: _notesPanelOpen ? t.accent : t.inkSoft,
-                    ),
+    final Widget body = SafeArea(
+      bottom: false,
+      child: Column(
+        children: <Widget>[
+          WorkbenchHeader(
+            leading: showMobileBack
+                ? IconButton(
+                    key: const Key('reading-mobile-back'),
+                    tooltip: ReadingS.backToList,
+                    icon: const Icon(Icons.arrow_back, size: 20),
                     constraints:
                         const BoxConstraints.tightFor(width: 38, height: 38),
                     padding: EdgeInsets.zero,
                     onPressed: () =>
-                        setState(() => _notesPanelOpen = !_notesPanelOpen),
-                  ),
+                        setState(() => _mobileReadingOpen = false),
+                  )
+                : widget.statusLeading,
+            title: showMobileBack && _selectedDoc != null
+                ? _selectedDoc!.title
+                : ReadingS.pageTitle,
+            actions: <Widget>[
+              IconButton(
+                key: const Key('reading-search-toggle'),
+                tooltip: ReadingS.searchAction,
+                icon: Icon(
+                  _searchVisible ? Icons.close : Icons.search,
+                  size: 20,
+                  color: _searchVisible ? t.accent : t.inkSoft,
+                ),
+                constraints:
+                    const BoxConstraints.tightFor(width: 38, height: 38),
+                padding: EdgeInsets.zero,
+                onPressed: () {
+                  setState(() {
+                    _searchVisible = !_searchVisible;
+                    if (!_searchVisible) {
+                      _clearSearch();
+                    }
+                  });
+                },
+              ),
+              if (widget.isDesktop && _documents.isNotEmpty)
                 IconButton(
-                  key: const Key('reading-add-handout'),
-                  tooltip: ReadingS.addHandout,
-                  icon: Icon(Icons.add, size: 21, color: t.ink),
+                  key: const Key('reading-notes-toggle'),
+                  tooltip: _notesPanelOpen
+                      ? ReadingS.hideNotesPanel
+                      : ReadingS.showNotesPanel,
+                  icon: Icon(
+                    _notesPanelOpen
+                        ? Icons.view_sidebar
+                        : Icons.view_sidebar_outlined,
+                    size: 19,
+                    color: _notesPanelOpen ? t.accent : t.inkSoft,
+                  ),
                   constraints:
                       const BoxConstraints.tightFor(width: 38, height: 38),
                   padding: EdgeInsets.zero,
-                  onPressed: _openAddHandoutDialog,
+                  onPressed: () =>
+                      setState(() => _notesPanelOpen = !_notesPanelOpen),
                 ),
-              ],
-              trailing: widget.statusTrailing,
-            ),
-            if (_searchVisible)
-              _ReadingSearchPanel(
-                controller: _searchController,
-                queryNotifier: _searchQueryNotifier,
-                hitsNotifier: _searchHitsNotifier,
-                onChanged: _runSearch,
-                onClear: _clearSearch,
-                onOpenHit: _openSearchHit,
+              _buildImportFileHeaderAction(t),
+              IconButton(
+                key: const Key('reading-add-handout'),
+                tooltip: ReadingS.addHandout,
+                icon: Icon(Icons.add, size: 21, color: t.ink),
+                constraints:
+                    const BoxConstraints.tightFor(width: 38, height: 38),
+                padding: EdgeInsets.zero,
+                onPressed: _openAddHandoutDialog,
               ),
-            Expanded(child: _buildBody(context, t)),
-          ],
-        ),
+            ],
+            trailing: widget.statusTrailing,
+          ),
+          if (_searchVisible)
+            _ReadingSearchPanel(
+              controller: _searchController,
+              queryNotifier: _searchQueryNotifier,
+              hitsNotifier: _searchHitsNotifier,
+              onChanged: _runSearch,
+              onClear: _clearSearch,
+              onOpenHit: _openSearchHit,
+            ),
+          Expanded(child: _buildBody(context, t)),
+        ],
       ),
+    );
+
+    if (Scaffold.maybeOf(context) == null) {
+      return Scaffold(
+        backgroundColor:
+            t.canvasGradient == null ? t.canvas : Colors.transparent,
+        body: body,
+      );
+    }
+
+    return Material(
+      color: t.canvasGradient == null ? t.canvas : Colors.transparent,
+      child: body,
+    );
+  }
+
+  Widget _buildImportFileHeaderAction(YunongTokens t) {
+    if (widget.isDesktop) {
+      return Padding(
+        padding: const EdgeInsets.only(right: 4),
+        child: Tooltip(
+          message: ReadingS.importLocalFileHint,
+          child: OutlinedButton.icon(
+            key: const Key('reading-import-file-btn'),
+            onPressed: _importingFile ? null : _importLocalFile,
+            style: OutlinedButton.styleFrom(
+              visualDensity: VisualDensity.compact,
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              side: BorderSide(color: t.hairline, width: t.borderWidth),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(t.radiusS),
+              ),
+            ),
+            icon: _importingFile
+                ? SizedBox(
+                    width: 14,
+                    height: 14,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 1.8,
+                      color: t.accent,
+                    ),
+                  )
+                : Icon(Icons.upload_file_outlined, size: 16, color: t.ink),
+            label: Text(
+              _importingFile
+                  ? ReadingS.importingLocalFile
+                  : ReadingS.importLocalFile,
+              style: TextStyle(fontSize: 12.5, color: t.ink),
+            ),
+          ),
+        ),
+      );
+    }
+
+    return IconButton(
+      key: const Key('reading-import-file-btn'),
+      tooltip: ReadingS.importLocalFile,
+      icon: _importingFile
+          ? SizedBox(
+              width: 16,
+              height: 16,
+              child: CircularProgressIndicator(
+                strokeWidth: 2,
+                color: t.accent,
+              ),
+            )
+          : Icon(Icons.upload_file_outlined, size: 20, color: t.ink),
+      constraints: const BoxConstraints.tightFor(width: 38, height: 38),
+      padding: EdgeInsets.zero,
+      onPressed: _importingFile ? null : _importLocalFile,
     );
   }
 
@@ -440,11 +606,34 @@ class _ReadingPageState extends State<ReadingPage> {
       icon: Icons.menu_book_outlined,
       title: ReadingS.emptyDocumentsTitle,
       subtitle: ReadingS.emptyDocumentsBody,
-      action: FilledButton.icon(
-        key: const Key('reading-empty-add'),
-        onPressed: _openAddHandoutDialog,
-        icon: const Icon(Icons.add, size: 18),
-        label: const Text(ReadingS.addHandout),
+      action: Wrap(
+        spacing: 10,
+        runSpacing: 10,
+        alignment: WrapAlignment.center,
+        children: <Widget>[
+          FilledButton.icon(
+            key: const Key('reading-empty-import-file'),
+            onPressed: _importingFile ? null : _importLocalFile,
+            icon: _importingFile
+                ? const SizedBox(
+                    width: 16,
+                    height: 16,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                : const Icon(Icons.upload_file_outlined, size: 18),
+            label: Text(
+              _importingFile
+                  ? ReadingS.importingLocalFile
+                  : ReadingS.importLocalFile,
+            ),
+          ),
+          OutlinedButton.icon(
+            key: const Key('reading-empty-add'),
+            onPressed: _openAddHandoutDialog,
+            icon: const Icon(Icons.add, size: 18),
+            label: const Text(ReadingS.addHandout),
+          ),
+        ],
       ),
     );
   }
