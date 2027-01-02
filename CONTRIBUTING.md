@@ -1,212 +1,153 @@
-# 贡献指南
+# 贡献指南（Contributing Guide）
 
-> 云农之窗：**凭据不出端，隐私在本地，知识在云端**。
-> 动手之前先读 `docs/04-ADR.md` 的前三条——三条信任域是所有设计的边界。
+> **云农之窗（Window of YNAU）核心信条**：凭据不出端，隐私在本地，商业知识包加密分发。  
+> 动手前请先通读 [docs/04-ADR.md](docs/04-ADR.md) 前三条以及 [ADR-21](docs/adr/0021-v2-dart-go-platform.md) / [ADR-22](docs/adr/0022-kb-hybrid-rag-and-mrl-distribution.md)。
 
 ---
-## 1. 分支策略
 
-| 分支 | 用途 | 规则 |
-|---|---|---|
-| `main` | 可发布版本 | 保护分支，**只能经 PR 合入**，禁止直接 push / force push |
-| `dev` | 日常集成分支 | CI 全绿才允许合入；功能分支默认从这里切 |
-| `feature/<短描述>` | 单个功能或修复 | 短生命周期，合入后删除 |
-| `release/1.x` | 发布后修复 | 只修 bug，不再加功能 |
-| `refactor/v1` | 1.0 大重构长分支 | 按 WBS 里程碑定期合入 `dev`，**禁止长期脱钩** |
+## 1. 协作流程与分支策略（Issue-First 可审计规范）
 
-流程：`feature/*` → PR → `dev` → 发布时 PR → `main` → 打 `v*` 标签触发发布工作流。
+1. **新功能 / 重大改动先提 Issue，再开 PR**：
+   - 先创建结构化 GitHub Issue 明确背景、范围与验收标准，设计排期与落地解耦、全程可审计；
+   - PR 描述使用 `Closes #<num>` 关联对应 Issue。
+2. **分支规则**：
+   - `main` 为受保护主干（强制线性历史 `required_linear_history`、10 项必过 CI 检查、仅接受 Squash Merge）；
+   - 功能与修复分支统一从 `main` 切出，命名如 `feat/<短描述>`、`fix/<短描述>`、`chore/<短描述>`、`docs/<短描述>`，合并后立即删除；
+   - `archive/v0.9-rust-era` 为旧 Rust 时代只读归档分支，禁止继续开发；
+   - `EXP` 为纯 Python 实验分支（见第 8 节）。
+3. **发版策略（默认 Pre-release）**：
+   - 常规迭代通过 SemVer 预发布标签（`vX.Y.Z-alpha.N` / `vX.Y.Z-beta.N` / `vX.Y.Z-rc.N`）触发自动发布 → GitHub Releases 标记为 **Pre-release**（仅客户端安装包），GHCR 推送 `:<tag>` 与 `:preview`（**绝不覆盖 `:latest`**）；
+   - 仅在明确批准正式发版时才打无后缀 `vX.Y.Z` 标签。
+
+---
+
 ## 2. Commit 约定（Conventional Commits）
 
 格式：`<type>(<scope>): <subject>`
 
-- **type**：`feat` / `fix` / `docs` / `refactor` / `test` / `perf` / `build` / `ci` / `chore`
-- **scope**：`core` / `server` / `shared` / `app` / `bench` / `docs` / `ci` / `deps`
-- **subject**：祈使句、不带句号，中英文皆可；正文写"为什么"，而不是复述 diff
-- **破坏性变更**：type 后加 `!`（如 `feat(shared)!: ...`），并在正文写 `BREAKING CHANGE:`
+- **type**：`feat` / `fix` / `docs` / `refactor` / `test` / `perf` / `bench` / `build` / `ci` / `chore`
+- **scope**：`app` / `server` / `kb` / `campus` / `deploy` / `docs` / `ci` / `deps` / `bench` / `adr`
+- **subject**：简洁祈使句、不带句号，中英文皆可；正文说明“为什么”而非复述 diff
+- **破坏性变更**：type 后加 `!`（如 `feat(kb)!: ...`），并在正文注明 `BREAKING CHANGE:`
 
 示例：
 
+```text
+feat(kb): 新增 YNKB2 LZ4 压缩与 Hadamard 8-bit 混合检索
+fix(server): 修复 /api/v1/chat/stream 限流响应缺少 Retry-After 头
+docs(adr): 落盘 ADR-22 商业知识库混合检索与 MRL 分发架构
+chore(deps): 升级 github.com/jackc/pgx/v5 至 v5.14.1
 ```
-feat(core): 课表解析支持单双周与连堂
-fix(server): 套餐通道超时后未释放并发名额
-docs(adr): 补充 ADR-11 关于多端同步派生数据的边界
-feat(shared)!: ChatRequest 增加 tool_call_id 字段
 
-BREAKING CHANGE: 端与服务端需同时升级，旧字段不再兼容
-```
-## 3. 本地检查（提 PR 前请全部跑一遍）
+---
 
-```bash
-# Rust workspace：格式 / 静态检查 / 单测
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+## 3. 本地开发环境与检查（v2 纯 Go + 纯 Dart）
 
-# Flutter 端（在 app/ 下执行）
-cd app
+### 必跑检查清单
+
+```powershell
+# 1. Go 服务端（格式化 / 静态检查 / 竞态单测 / 双二进制构建）
+cd server
+gofmt -l .
+go vet ./...
+go test -race -count=1 ./...
+go build ./cmd/server
+go build ./cmd/admin-cli
+
+# 2. Flutter 客户端（静态分析 + 全量单元/集成测试）
+cd ../app
 flutter pub get
 flutter analyze
 flutter test
 
-# 文档：markdown 表格与相对链接校验
+# 3. 仓库卫生门禁（文档表格与链接 + 密钥扫描）
+cd ..
 python scripts/check_docs.py docs
-
-# 可选：评测结果与基线对比（回归超 10% 会被 bench workflow 阻断）
-python bench/run.py --cases bench/cases/smoke.jsonl \
-  --baseline bench/baseline.json --out bench/results/local.json
+python scripts/secret-scan.py --all
 ```
 
-CI（`.github/workflows/ci.yml`）跑的就是上面这些，本地能过 CI 基本就能过。
-## 3.1 构建 Windows 客户端与 Docker 部署
+> [!TIP]
+> **端侧中文文案硬门禁**：`app/test/t7_i18n_strings_test.dart` 会严格校验 `app/lib/src/**` 中的裸中文数量。新增任何界面或提示中文文案，请一律放入 `app/lib/src/l10n/*.dart` 对应文件，避免触发回归失败。
 
-### 打包 Windows 客户端（一键）
+---
+
+## 4. 构建 Windows 客户端与本地 Docker 服务端
+
+### 构建 Windows 桌面客户端（纯 Flutter/Dart，零 Rust 依赖）
 
 ```powershell
-pwsh scripts/build-windows-app.ps1          # release
-pwsh scripts/build-windows-app.ps1 -Debug   # 更快
+pwsh scripts/build-windows-app.ps1          # Release 构建
+pwsh scripts/build-windows-app.ps1 -Debug   # Debug 快速验证
+pwsh scripts/build-windows-installer.ps1    # 打包 Inno Setup 安装程序（需 ISCC）
 ```
 
-它会做三件事，**不要只跑 `flutter build windows`**：
+Windows 本地构建前置条件：
 
-1. `cargo build -p yunong-core` 产出 `yunong_core.dll`；
-2. `flutter build windows`；
-3. 把 DLL 复制到 `yunong.exe` 同目录。
+| 条件 | 缺失时的表现 | 解决方法 |
+| :--- | :--- | :--- |
+| **Windows 开发者模式** | Flutter 创建插件符号链接失败 | 设置 → 系统 → 开发者选项 → 开启开发人员模式 |
+| **`nuget.exe` 在 PATH** | `MSB3073 … NUGET-NOTFOUND` | `winget install Microsoft.NuGet`（`flutter_inappwebview` Windows 依赖） |
+| **VS2022 C++ 桌面工具链** | 链接器报缺 `kernel32.lib` / `crypt32.lib` | Visual Studio Installer 勾选「使用 C++ 的桌面开发」（**无需 ATL、无需 Rust**） |
 
-漏掉第 3 步的现象是：App 能启动，但界面显示「端侧核心未就绪」——看着像功能缺失，其实是打包漏了。
-
-### Windows 构建的三个前置条件（都会以很隐晦的方式失败）
-
-| 条件 | 缺失时的表现 | 解决 |
-|---|---|---|
-| **Windows 开发者模式** | Flutter 建插件符号链接失败 | 设置 → 隐私和安全性 → 开发者选项 → 开发人员模式 |
-| **`nuget.exe` 在 PATH** | `MSB3073 … NUGET-NOTFOUND install nlohmann.json` | `winget install Microsoft.NuGet`（`flutter_inappwebview` 的 Windows 实现要用它） |
-| **VS2022 C++ 桌面工具链 + Rust MSVC** | 链接器报缺 `kernel32.lib` 之类 | VS Installer 勾"使用 C++ 的桌面开发" |
-
-### 用 Docker 跑服务端
+### 使用 Docker Compose 运行服务端 + PostgreSQL 16
 
 ```bash
-cp deploy/.env.example deploy/.env      # 填 POSTGRES_PASSWORD / DATABASE_URL / UPSTREAM_*
+cp deploy/.env.example deploy/.env
 docker compose --env-file deploy/.env -f deploy/docker-compose.yml up -d --build
 curl http://127.0.0.1:8080/healthz
 ```
 
-- 容器内监听地址由 compose 固定为 `YUNONG_BIND=0.0.0.0:8080`（默认 `127.0.0.1` 会让端口映射进来的流量失效）；
-- **升级必须先跑迁移再起新二进制**：启动时会校验 `usage_samples` 是否具备 `turn_id`/`estimated`，缺失直接拒绝启动并提示执行 `migrations/0003_usage_turn_estimated.sql`；
-- 数据库不映射端口，只在 compose 内网可达。
-## 3.2 密钥扫描：禁止写真实密钥
+- 服务端容器默认绑定 `YUNONG_BIND=0.0.0.0:8080`；PostgreSQL 仅在 compose 内部网络可达，不直接暴露宿主机端口。
+- 数据库迁移文件位于 `server/migrations/0001..NNNN_*.sql`：**只增不改**已合入迁移，且必须满足幂等（`IF NOT EXISTS`）与单事务可执行。
 
-**铁律：代码、测试、文档、示例、提交信息里都不许出现真实密钥/令牌/带密码的 DSN。**
-示例一律用 `sk-test-` 开头（扫描器对这个前缀放行），例如
-`sk-test-0123456789abcdef0123456789abcdef`。
+---
 
-这条不是建议：owner 的真实 API Key 曾被写进测试代码并推到 GitHub（已吊销 + 脱敏，留档在
-`deploy/README.md` 的"密钥泄露防护"一节）。现在有双保险：
+## 5. 密钥扫描与安全钩子（铁律）
 
-| 时机 | 工具 | 行为 |
-|---|---|---|
-| 提交前 | `.git/hooks/pre-commit` → `scripts/secret-scan.py --staged` | 命中即**拒绝提交** |
-| PR / push main | CI `密钥扫描（secret scanning）` job → `scripts/secret-scan.py --all` | 命中即红 |
+**代码、测试、文档、示例与提交信息中严禁出现真实密钥、Token 或含密码 DSN。** 示例值统一使用 `sk-test-` 前缀（扫描器白名单放行）。
 
-**一次性安装钩子**（每台开发机装一次，规则跟着仓库走，别手抄第二份）：
+每台开发机建议一次性安装仓库 pre-commit 钩子：
 
 ```bash
 bash scripts/install-hooks.sh                 # Linux / macOS / Git Bash
 powershell -File scripts/install-hooks.ps1    # Windows PowerShell
 ```
 
-规则（与 `scripts/secret-scan.py` 头部注释同一份）：
+| 阶段 | 工具 | 行为 |
+| :--- | :--- | :--- |
+| 本地 `git commit` | `.git/hooks/pre-commit` → `scripts/secret-scan.py --staged` | 命中即拒绝提交 |
+| PR / `push` | CI `密钥扫描（secret scanning）` + GitHub Push Protection | 命中即阻断 |
 
-| 规则 | 匹配 | 说明 |
-|---|---|---|
-| `sk-api-key` | `sk-` + ≥20 位字母数字 | **`sk-test-` 前缀放行**（示例值必须用它） |
-| `aws-access-key` | `AKIA` + 16 位 | AWS Access Key ID |
-| `github-token` | `ghp_` / `gho_` / `ghu_` / `ghs_` / `ghr_` + ≥20 位 | GitHub token |
-| `private-key` | `-----BEGIN … PRIVATE KEY-----` | 私钥块 |
-| `dsn-with-password` | `postgres://user:<≥16 位密码>@` 等 | 短口令（本地/CI 示例）不拦 |
-
-**误报**：`ALLOW_SECRET=1 git commit -m "..."`（会打 `::warning::`，别当习惯）。
-长期误报请改写示例，而不是常开这个开关。
-
-**真泄露了**：① 立刻去厂商控制台吊销/轮换；② 脱敏并清理历史；③ 在
-`deploy/README.md` 的"密钥泄露防护"一节留档（时间 / 影响 / 处置）。
-
-## 4. PR 要求
-
-- PR 描述请用仓库模板：变更说明 / 关联 ADR 或 issue / 验证方式 / 是否影响 `shared` / 自检清单。
-- 必须 CI 全绿（rust、flutter、docs、migrations 四个 job），并至少一位 CODEOWNERS 审查通过。
-- 一个 PR 只做一件事；顺手重构请单独提 PR，避免审查失焦。
-- 改动数据库需新增迁移文件 `crates/server/migrations/NNNN_描述.sql`，**只增不改**已合入的迁移。
-- 不允许提交：密钥、keystore、`key.properties`、`.env`、真实校务数据、会话正文。
-- 合并方式：压缩合并（squash），标题即 commit message，遵守第 2 节约定。
-## 5. ADR 先行原则
-
-**先定边界，再写代码。** 以下情形必须先提 ADR（或修订现有 ADR），在 `docs/04-ADR.md` 定稿后再动实现：
-
-- 凭据、Cookie、Session、BYOK Key 的存储位置或流转路径发生变化；
-- 云端是否会接触到正文/消息内容（ADR-02 的边界）；
-- `crates/shared` 的契约变更（ADR-13：三协议共用单一契约）；
-- 存储选型、并发与容量口径、许可证与数据权利。
-
-ADR 变更与代码变更**同 PR 或先后紧邻的 PR**；只改代码不改 ADR 会被要求返工。
-## 6. 代码风格
-
-- 由 `.editorconfig` 统一：UTF-8、LF、缩进 4 空格，`*.{yml,yaml,json,md}` 用 2 空格。
-- Rust：`rustfmt` 默认风格；公共 API 写中文文档注释，说明边界与失败语义。
-- Dart：`dart format` 默认风格；UI 与 `core` 之间只经 FFI 契约通信。
-- 注释写"为什么"，不写"做了什么"；不要留注释掉的死代码。
+如误报需临时放行（不建议常态使用），可通过 `ALLOW_SECRET=1 git commit ...` 并尽快改写示例值。若真实密钥不慎外泄，请立即按 [SECURITY.md](SECURITY.md) 第 2 节吊销轮换。
 
 ---
 
-### 角色边界（派活时必须遵守）
+## 6. PR 审查与 CI 必过项
 
-| 角色 | 职责范围 | 不做什么 |
-|---|---|---|
-| **lead-server** | `crates/server/**`、`migrations/**`、服务端接口与容器内行为 | 不写 Flutter / 端侧 UI |
-| **lead-client** | `app/**`、`crates/core/**` 中与端侧逻辑相关的部分 | 不写服务端 |
-| **designer** | 渲染与交互视觉，**辅助 lead-client** | 不改取数/合并/入库逻辑 |
-| **core-rust** | `crates/core/**`、必要的 `crates/shared` 提案 | 不写 Flutter |
-| **infra** | `.github/**`、`deploy/**`、`scripts/**`、发布 | 不写业务代码 |
-| **reviewer** | 只读评审、门禁复核、findings | 不改代码 |
+提交 PR 请完整填写 `.github/pull_request_template.md`，并确保 `main` 分支保护必需项 **`CI 门禁汇总`** 全绿（`ci.yml` 按变更路径分流并由汇总门禁收口）：
 
-派任务时按此边界点名分配；**跨边界任务必须先说明理由并获得确认**，不要"谁空谁上"。
+1. `文档与密钥扫描`（始终运行：`check_docs.py` + `secret-scan.py`）
+2. `Go（fmt / vet / race / build / govulncheck）`（改动 `server/**`）
+3. `PostgreSQL（迁移 + 真实 SQL 集成测试）`（改动 `server/**`）
+4. `服务端镜像（build + 冒烟 + 端到端闭环）`（改动 `server/**` / `deploy/**`）
+5. `Flutter（analyze / 全量与零跳过测试）`（改动 `app/**`）
+6. `Android APK（纯 Dart arm64-v8a）`（改动 `app/android/**` / `app/pubspec.*` 或 `push main`）
 
-因边界不清已产生过一次返工：课表可视化被派给 lead-server，其实现与 owner 拍板项冲突后被废弃。
-## Python / 实验分支（EXP）
+---
 
-> 写给**只写 Python** 的贡献者（包括 v0 Demo 的原作者）：
-> **你不需要会 Rust，也不需要会 Flutter。**
+## 7. ADR 先行原则与代码风格
 
-| 你想做的事 | 该去哪里 |
-|---|---|
-| 修 v0 Demo 的 bug、补文档、补测试 | `experiments/v0-legacy/`（历史留档，不参与构建） |
-| 做新实验（数据抓取、OCR、报告生成…） | `experiments/<你的特性>/` |
-| 改生产代码 | `crates/`（Rust）、`app/`（Flutter）—— 需要对应背景，走正常 PR 评审 |
+**先定边界，再写代码。** 凡涉及信任域/凭据边界、商业知识包加解密或分发格式、协议契约、存储选型或并发口径的重大变更，必须先在 `docs/adr/` 落盘或修订 ADR 并同步 `docs/04-ADR.md`。
 
-### 分支模型
+- **格式化**：遵循 `.editorconfig`（UTF-8 / LF）；Go 使用 `gofmt`，Dart 使用 `dart format`。
+- **模块解耦**：通用教育底座代码不得直接 `import` 特定高校适配器（如 `adapters/campus_ynau/`），保持白标可插拔性。
+- **测试导向**：优先补充边界条件测试与故障注入测试；新增服务端 SQL 行为须覆盖真实 PostgreSQL 16 集成测试。
 
-``````
-main ──┬────────────────────────────► 生产
-       └── EXP ─────────────────────► 实验（定期 git merge main 保持同步）
-``````
+---
 
-- `EXP` **不是孤立历史**，是从 `main` 分出来的长期分支，所以合并不会打架；
-- `experiments/` 里的代码**不参与 CI 构建**，不会把主线弄红；
-- 成熟实验由维护者评审后提升进主线。
+## 8. Python / 实验分支（`EXP`）
 
-### 三条硬性要求
+对于纯 Python 工具、评测基准或前沿实验（如语料清洗、量化小基准、非对称查询蒸馏脚本）：
 
-1. 不放凭据（Cookie / API Key / 学号 / 个人绝对路径）；
-2. 自带 `README.md`（怎么跑、能做什么、不能做什么）；
-3. 有依赖就写 `requirements.txt`。
-
-### 常用命令
-
-``````bash
-git switch EXP
-git merge main                     # 同步主线
-# 在 experiments/ 下写代码
-git add -A && git commit -m "exp: 说明"
-git push origin EXP
-``````
-
-详见 [experiments/README.md](experiments/README.md)。
+- 开发期辅助脚本（评测/构建/扫描）放在 `scripts/` 或 `bench/`，**不进入客户端安装包、不成为运行时硬依赖**；
+- 独立实验代码可放在 `EXP` 分支的 `experiments/<特性名>/` 目录（不参与主线构建），自带 `README.md` 与 `requirements.txt`，严禁放入凭据或真实校务数据。详见 [experiments/README.md](experiments/README.md)。

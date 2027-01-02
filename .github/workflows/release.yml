@@ -199,11 +199,13 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
-      - name: 安装 Flutter（stable + 缓存 SDK）
+      - name: 安装 Flutter（stable + SDK/pub 缓存）
         uses: subosito/flutter-action@v2
         with:
           flutter-version: '3.47.4'
           cache: true
+      - name: 缓存 Gradle 依赖与构建产物
+        uses: gradle/actions/setup-gradle@v4
       - name: flutter pub get
         working-directory: app
         run: flutter pub get
@@ -337,8 +339,26 @@ jobs:
         with:
           flutter-version: '3.47.4'
           cache: true
-      - name: 安装 nuget 与 Inno Setup 6
-        run: choco install nuget.commandline innosetup -y --no-progress
+      - name: 缓存 NuGet 依赖
+        uses: actions/cache@v5
+        with:
+          path: ${{ env.USERPROFILE }}\.nuget\packages
+          key: win-nuget-${{ hashFiles('app/pubspec.lock') }}
+          restore-keys: |
+            win-nuget-
+      - name: 按需安装 nuget 与 Inno Setup 6（跳过镜像已预装项）
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $need = @()
+          if (-not (Get-Command nuget -ErrorAction SilentlyContinue)) { $need += "nuget.commandline" }
+          if (-not (Get-Command iscc -ErrorAction SilentlyContinue) -and -not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { $need += "innosetup" }
+          if ($need.Count -gt 0) {
+            Write-Host "Installing missing tools: $($need -join ', ')"
+            choco install @need -y --no-progress
+          } else {
+            Write-Host "nuget 与 Inno Setup 6 均已预装，跳过 choco install"
+          }
       - name: 构建应用（纯 Flutter Windows）
         shell: pwsh
         run: |

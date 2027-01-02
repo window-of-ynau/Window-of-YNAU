@@ -778,6 +778,7 @@ Android 用系统 CookieManager（应用私有目录）。端侧代码**从不�
 | 19 | RAG 2.0：哈希驱动语料、搜索抽象与三档待遇 | 🔄 已由 ADR-21 修订（知识包改信封加密租约，搜索统一走代理/BYOK） |
 | 20 | 语言分层：Rust 内核 + Go 新增控制面 | ⛔ 已由 ADR-21 取代 |
 | 21 | v2 架构收敛：端侧纯 Dart、云端纯 Go、加密知识包租约与通用教育工作台底座 | ✅ 已定（2026-12，v2 主线基准） |
+| 22 | 商业知识库混合检索、MRL 分级分发与 RAG 量化误差补偿架构 | ✅ 已定（2027-01，待按 #130~#133 分期落地） |
 
 
 ---
@@ -1011,3 +1012,14 @@ ADR-19 决策 2 原文要求"同一标识至少 2 个不同账户引用才进候
 ### 一句话结论
 
 端侧去掉 Rust `cdylib` 全面收敛为**纯 Flutter/Dart**（Windows PC 全功能 + Android 轻量，不做 Flutter Web）；云端一步到位全面收敛为**纯 Go（`go-chi/chi/v5` + `pgx/v5` + PostgreSQL 16/pgvector）**；商业知识包采用**预编译 SQLCipher + Ed25519 增量签名 + 24~72h 租约 DEK**；免费用户纯 BYOK（模型 + 搜索 Key 自填，零云端成本），付费套餐享受模型代理 + 搜索代理 + 知识包实时增量同步；端侧融合类 DeepTutor 骨架（Turn / Tools+Capabilities / L1-L3 记忆 / DSH-DCP 零 LLM 压缩）与中英文论文写作，并通过白标配置与 `adapters/campus_ynau/` 解耦支持多高校与多教育场景复用。
+
+---
+
+## ADR-22 商业知识库混合检索、MRL 分级分发与 RAG 量化误差补偿架构
+
+**状态**：已定稿（2027-01-02，修订 ADR-09 / ADR-19 / ADR-21，排期见 #129~#133）  
+**完整正文与实施细则**：见 [docs/adr/0022-kb-hybrid-rag-and-mrl-distribution.md](adr/0022-kb-hybrid-rag-and-mrl-distribution.md)。
+
+### 一句话结论
+
+知识体系严格划分为 **L1 本地加密包（精选高频，单包 `<= 10,000` 条）/ L2 云端 PG16 厚库 / L3 实时联网与学术搜索**；全库文档母本统一锚定开源 **`Qwen3-Embedding-4B`**（离线 `2560d` 冷母本 → 云端 `1024d FP16 halfvec` → MRL 切片下发 PC `512d` / 可选 `1024d`、Android `256d` / 可选 `512d`）；端侧包升级为 **`LZ4` 压缩 + `YNKB2` 加密 + 全端统一单一 8-bit 量化**，通过 **RAG 检索侧量化误差补偿四件套（上下文补全与预分词 FTS5 + 随机 Hadamard 旋转与 `FP32` 非对称打分 + RRF 过采样 + `Qwen3-Reranker-0.6B` 按需原文精排）**抹平降维量化损失；Query 向量化采用两阶段零返工路线——Phase 1 走端云热词缓存 + `4B` Serverless API，Phase 2 冻结 `4B` 文档库并经非对称查询蒸馏训练对齐空间的 `yunong-query-0.6B`，配合 PC 首次启动独显探测提供可选本地离线隐私侧车。
