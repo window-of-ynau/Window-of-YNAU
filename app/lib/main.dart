@@ -549,6 +549,8 @@ class _HomeShellState extends State<HomeShell> {
           return _MemoryKbHubPane(
             learnerEngine: _ensureLearnerMemoryEngine(),
             kbController: _ensureKbPackController(),
+            auth: _auth,
+            onRequestSignIn: () => unawaited(_openAccountAuth()),
             statusLeading: phoneMenu,
             statusTrailing: phoneSettings,
           );
@@ -634,6 +636,7 @@ class _HomeShellState extends State<HomeShell> {
                 statusTrailing: phoneSettings,
                 externalPromptNotifier: _externalPromptNotifier,
                 onExternalPromptConsumed: _clearExternalPrompt,
+                kbEngineProvider: () => _kbPackEngine,
               )
             : _buildActiveNonChatPane(
                 target: target,
@@ -859,6 +862,7 @@ class _HomeShellState extends State<HomeShell> {
   /// 构造失败不影响启动：降级为 null（设置页里账号/Key 显示为暂不可用）。
   SecretService? _secrets;
   AuthService? _auth;
+  bool _wasSignedIn = false;
 
   void _initSharedServices() {
     try {
@@ -869,6 +873,8 @@ class _HomeShellState extends State<HomeShell> {
     }
     try {
       _auth = AuthService();
+      _wasSignedIn = _auth!.signedIn;
+      _auth!.addListener(_onAuthStateChanged);
       unawaited(_restoreAuthWithSavedServerUrl());
     } on Object {
       _auth = null;
@@ -878,6 +884,27 @@ class _HomeShellState extends State<HomeShell> {
       secrets: _secrets,
     );
     unawaited(_providers.load());
+  }
+
+  void _onAuthStateChanged() {
+    final AuthService? auth = _auth;
+    if (auth == null) {
+      return;
+    }
+    final bool nowSignedIn = auth.signedIn;
+    if (_wasSignedIn && !nowSignedIn) {
+      // Security invariant: signing out immediately locks all decrypted KB packs
+      // and revokes persisted DEK leases on device.
+      final KbPackEngine? engine = _kbPackEngine;
+      if (engine != null) {
+        unawaited(engine.lockAll(revokeLeases: true).then((_) {
+          if (mounted) {
+            unawaited(_kbPackController?.refresh(clearMessages: false));
+          }
+        }));
+      }
+    }
+    _wasSignedIn = nowSignedIn;
   }
 
   Future<void> _restoreAuthWithSavedServerUrl() async {
@@ -930,6 +957,7 @@ class _HomeShellState extends State<HomeShell> {
     if (_ownsFallbackDb) {
       _workbenchDb?.close();
     }
+    _auth?.removeListener(_onAuthStateChanged);
     _auth?.dispose();
     _newChatSignal.dispose();
     _externalPromptNotifier.dispose();
@@ -972,6 +1000,7 @@ class _ChatPane extends StatelessWidget {
     this.statusTrailing,
     this.externalPromptNotifier,
     this.onExternalPromptConsumed,
+    this.kbEngineProvider,
   });
 
   final ChatSettingsController chatSettings;
@@ -984,6 +1013,7 @@ class _ChatPane extends StatelessWidget {
   final Widget? statusTrailing;
   final ValueListenable<String?>? externalPromptNotifier;
   final VoidCallback? onExternalPromptConsumed;
+  final KbPackEngine? Function()? kbEngineProvider;
 
   @override
   Widget build(BuildContext context) => ChatPage(
@@ -998,6 +1028,7 @@ class _ChatPane extends StatelessWidget {
         statusTrailing: statusTrailing,
         externalPromptNotifier: externalPromptNotifier,
         onExternalPromptConsumed: onExternalPromptConsumed,
+        kbEngineProvider: kbEngineProvider,
       );
 }
 
@@ -1006,12 +1037,16 @@ class _MemoryKbHubPane extends StatefulWidget {
   const _MemoryKbHubPane({
     required this.learnerEngine,
     required this.kbController,
+    this.auth,
+    this.onRequestSignIn,
     this.statusLeading,
     this.statusTrailing,
   });
 
   final LearnerMemoryEngine learnerEngine;
   final KbPackController kbController;
+  final AuthService? auth;
+  final VoidCallback? onRequestSignIn;
   final Widget? statusLeading;
   final Widget? statusTrailing;
 
@@ -1055,7 +1090,16 @@ class _MemoryKbHubPaneState extends State<_MemoryKbHubPane> {
         Expanded(
           child: _tabIndex == 0
               ? LearnerProfilePanel(engine: widget.learnerEngine)
-              : KbPackPanel(controller: widget.kbController),
+              : (widget.auth != null
+                  ? ListenableBuilder(
+                      listenable: widget.auth!,
+                      builder: (BuildContext context, _) => KbPackPanel(
+                        controller: widget.kbController,
+                        signedIn: widget.auth!.signedIn,
+                        onRequestSignIn: widget.onRequestSignIn,
+                      ),
+                    )
+                  : KbPackPanel(controller: widget.kbController)),
         ),
       ],
     );

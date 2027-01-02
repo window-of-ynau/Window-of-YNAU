@@ -35,7 +35,7 @@ const Map<String, int> _pendingMigration = <String, int>{
   'lib/src/campus/timetable_page.dart': 73,
   'lib/src/campus/webview_fetcher.dart': 31,
   'lib/src/campus/webview_session.dart': 7,
-  'lib/src/chat/chat_page.dart': 40,
+  'lib/src/chat/chat_page.dart': 38,
   'lib/src/chat/chat_settings_section.dart': 25,
   'lib/src/chat/model_selector.dart': 14,
   'lib/src/chat/tool_call_card.dart': 14,

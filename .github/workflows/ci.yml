@@ -121,6 +121,7 @@ jobs:
             test/v2_auth_settings_motion_test.dart
             test/v2_boundary_fault_injection_test.dart
             test/v2_core_coverage_gaps_test.dart
+            test/v2_p1_kb_tool_and_auth_test.dart
           )
           if ! out=$(flutter test --reporter expanded "${files[@]}" 2>&1); then
             printf '%s\n' "$out" | tail -n 80

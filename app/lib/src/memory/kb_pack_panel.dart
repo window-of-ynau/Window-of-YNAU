@@ -62,14 +62,27 @@ class KbPackController extends ChangeNotifier {
     this.httpClient,
     this.serverBaseUrl,
     this.accessTokenProvider,
+    String? pinnedPubkeyB64,
     DateTime Function()? clock,
-  }) : _clock = clock ?? (() => DateTime.now().toUtc());
+  })  : _pinnedPubkeyB64 = _resolvePinnedPubkey(pinnedPubkeyB64),
+        _clock = clock ?? (() => DateTime.now().toUtc());
+
+  static const String _defaultPinnedPubkeyB64 = String.fromEnvironment(
+    'YUNONG_KB_SIGNING_PUBKEY',
+    defaultValue: '',
+  );
+
+  static String? _resolvePinnedPubkey(String? explicit) {
+    final String trimmed = (explicit ?? _defaultPinnedPubkeyB64).trim();
+    return trimmed.isEmpty ? null : trimmed;
+  }
 
   final KbPackEngine engine;
   final KbSyncClient? syncClient;
   final http.Client? httpClient;
   final String? serverBaseUrl;
   final Future<String?> Function()? accessTokenProvider;
+  final String? _pinnedPubkeyB64;
   final DateTime Function() _clock;
 
   List<KbPackItemView> _packs = const <KbPackItemView>[];
@@ -269,6 +282,7 @@ class KbPackController extends ChangeNotifier {
         final KbSyncResult res = await client.syncPack(
           engine,
           packId,
+          pinnedPubkeyB64: _pinnedPubkeyB64,
           packTitle: existing?.title ?? '',
         );
         _statusMessage = KbPackS.syncSuccess(
@@ -566,10 +580,14 @@ class KbPackPanel extends StatefulWidget {
     super.key,
     required this.controller,
     this.autoRefresh = true,
+    this.signedIn,
+    this.onRequestSignIn,
   });
 
   final KbPackController controller;
   final bool autoRefresh;
+  final bool? signedIn;
+  final VoidCallback? onRequestSignIn;
 
   @override
   State<KbPackPanel> createState() => _KbPackPanelState();
@@ -638,6 +656,10 @@ class _KbPackPanelState extends State<KbPackPanel> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: <Widget>[
+            if (widget.signedIn == false && widget.onRequestSignIn != null) ...<Widget>[
+              _buildSignInPrompt(tokens),
+              const SizedBox(height: 16),
+            ],
             _buildRedeemSection(tokens, theme, ctrl),
             const SizedBox(height: 16),
             _buildPacksSection(tokens, theme, ctrl),
@@ -646,6 +668,53 @@ class _KbPackPanelState extends State<KbPackPanel> {
             const SizedBox(height: 12),
           ],
         ),
+      ),
+    );
+  }
+
+  Widget _buildSignInPrompt(YunongTokens tokens) {
+    return Container(
+      key: const Key('kb_sign_in_banner'),
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+      decoration: BoxDecoration(
+        color: tokens.surface,
+        borderRadius: BorderRadius.circular(tokens.radiusM),
+        border: Border.all(color: tokens.hairline),
+      ),
+      child: Row(
+        children: <Widget>[
+          Icon(Icons.account_circle_outlined, size: 22, color: tokens.accent),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Text(
+                  KbPackS.signInToSyncTitle,
+                  style: TextStyle(
+                    color: tokens.ink,
+                    fontSize: tokens.bodySize,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  KbPackS.signInToSyncSubtitle,
+                  style: TextStyle(
+                    color: tokens.inkSoft,
+                    fontSize: tokens.metaSize,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 12),
+          FilledButton.tonal(
+            key: const Key('kb_sign_in_cta'),
+            onPressed: widget.onRequestSignIn,
+            child: const Text(KbPackS.signInToSyncButton),
+          ),
+        ],
       ),
     );
   }

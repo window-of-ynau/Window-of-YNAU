@@ -119,7 +119,16 @@ class IcsExportResult {
 }
 
 /// 导出文件名（纯函数，便于单测）：`云农之窗-课表-<term>.ics`。
-String icsFileName(String term) => '云农之窗-课表-$term.ics';
+/// 对 `term` 做路径穿越与非法文件名字符清理，防止越出导出目录。
+String icsFileName(String term) {
+  final String safe = term
+      .trim()
+      .replaceAll('..', '_')
+      .replaceAll(RegExp(r'[\\/:*?"<>|\x00-\x1F]+'), '_')
+      .replaceAll(RegExp(r'^_+|_+$'), '');
+  final String label = safe.isEmpty ? 'timetable' : safe;
+  return '云农之窗-课表-$label.ics';
+}
 
 /// 不静默覆盖：目标已存在时依次尝试 `… (2).ics`、`… (3).ics`（最多到 99）。
 ///

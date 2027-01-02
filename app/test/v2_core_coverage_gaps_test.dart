@@ -334,11 +334,12 @@ def unclosed():
           'memory_search',
           'memory_save',
           'memory_restore',
+          'kb_search',
           'timetable_query',
           'web_search',
         ]),
       );
-      expect(registry.protocolSpecs().length, 5);
+      expect(registry.protocolSpecs().length, 6);
       expect(registry.get('memory_search'), isNotNull);
       expect(registry.get('non_existent'), isNull);
 

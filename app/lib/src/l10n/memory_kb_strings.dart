@@ -192,6 +192,22 @@ class KbPackS {
   static const String noSearchHitsTitle = '未检索到匹配条目';
   static const String noSearchHits = '未在已解锁的知识包中检索到匹配条目';
 
+  static const String signInToSyncTitle = '登录自有账号以兑换或同步商业知识包';
+  static const String signInToSyncSubtitle = '免费本地功能无需登录；登录后可兑换激活码并获取 24–72h 本地解密租约。';
+  static const String signInToSyncButton = '登录 / 注册';
+
+  static const String toolKbSearchDescription =
+      '检索本地已解锁的加密商业知识包（离线 FTS5，不上传云端）。当用户询问教材、课程笔记或专业知识包内容时优先调用。';
+  static const String toolKbSearchQueryParam = '要检索的关键词或问题短语（必填，不能为空）';
+  static const String toolKbSearchPackIdParam = '可选：限定只在指定 pack_id 的知识包内检索';
+  static const String toolKbSearchLimitParam = '返回的最大结果条数（1-20，默认 5）';
+  static const String toolKbSearchBadQuery = 'kb_search 缺少有效的 query 参数';
+  static const String toolKbSearchBadPackId = 'kb_search 的 pack_id 必须是字符串';
+  static const String toolKbSearchBadLimit = 'kb_search 的 limit 必须为 1-20 的整数';
+  static const String toolKbSearchNoEngine = '当前会话未挂载本地加密知识包引擎';
+  static const String toolKbSearchNoUnlocked =
+      '当前没有已解锁的本地商业知识包；请先在「记忆与知识包」页解锁后再检索。';
+
   static String redeemSuccess(String planCode, String? expiryLabel) {
     final String plan = planCode.isEmpty ? '标准权益' : planCode;
     if (expiryLabel == null || expiryLabel.isEmpty) {

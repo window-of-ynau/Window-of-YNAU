@@ -7,6 +7,8 @@ import 'dart:convert';
 
 import '../../l10n/memory_kb_strings.dart';
 import '../db/personal_database.dart';
+import '../kb/kb_engine.dart';
+import '../kb/kb_models.dart';
 import '../model/model_client.dart';
 import '../model/protocol_adapter.dart';
 import 'context_compactor.dart';
@@ -25,6 +27,7 @@ class ToolExecutionContext {
     this.sessionId,
     this.turnId,
     this.blobStore,
+    this.kbEngine,
   });
 
   final CancelToken cancelToken;
@@ -32,6 +35,7 @@ class ToolExecutionContext {
   final String? sessionId;
   final String? turnId;
   final MemoryBlobStore? blobStore;
+  final KbPackEngine? kbEngine;
 }
 
 /// Outcome of a single tool invocation.
@@ -255,10 +259,39 @@ class BuiltinTools {
     validator: _validateMemoryRestore,
   );
 
+  static const ToolDefinition kbSearch = ToolDefinition(
+    name: 'kb_search',
+    description: KbPackS.toolKbSearchDescription,
+    platformSupport: PlatformSupport.all,
+    parametersSchema: const <String, dynamic>{
+      'type': 'object',
+      'properties': <String, dynamic>{
+        'query': <String, dynamic>{
+          'type': 'string',
+          'description': KbPackS.toolKbSearchQueryParam,
+        },
+        'pack_id': <String, dynamic>{
+          'type': 'string',
+          'description': KbPackS.toolKbSearchPackIdParam,
+        },
+        'limit': <String, dynamic>{
+          'type': 'integer',
+          'description': KbPackS.toolKbSearchLimitParam,
+          'minimum': 1,
+          'maximum': 20,
+        },
+      },
+      'required': <String>['query'],
+      'additionalProperties': false,
+    },
+    validator: _validateKbSearch,
+  );
+
   static List<ToolDefinition> get all => <ToolDefinition>[
         memorySearch,
         memorySave,
         memoryRestore,
+        kbSearch,
         timetableQuery,
         webSearch,
       ];
@@ -266,16 +299,106 @@ class BuiltinTools {
   /// Creates a [ToolRegistry] pre-populated with all built-in tool specs.
   static ToolRegistry createDefaultRegistry({
     bool includeWebSearch = true,
+    bool includeKbSearch = true,
   }) {
     final ToolRegistry registry = ToolRegistry();
     registry.register(memorySearch);
     registry.register(memorySave);
     registry.register(memoryRestore, handler: executeMemoryRestore);
+    if (includeKbSearch) {
+      registry.register(kbSearch, handler: executeKbSearch);
+    }
     registry.register(timetableQuery);
     if (includeWebSearch) {
       registry.register(webSearch);
     }
     return registry;
+  }
+
+  /// Built-in executor for `kb_search` querying locally unlocked encrypted
+  /// commercial knowledge packs via [ToolExecutionContext.kbEngine].
+  static Future<ToolExecutionResult> executeKbSearch(
+    String toolName,
+    Map<String, dynamic> args,
+    ToolExecutionContext context,
+  ) async {
+    final KbPackEngine? engine = context.kbEngine;
+    if (engine == null) {
+      return const ToolExecutionResult.failure(
+        errorCode: 'NOT_READY',
+        summary: KbPackS.toolKbSearchNoEngine,
+      );
+    }
+
+    final String query = ((args['query'] as String?) ?? '').trim();
+    final String packId = ((args['pack_id'] as String?) ?? '').trim();
+    final int limit = (args['limit'] as num?)?.toInt() ?? 5;
+
+    try {
+      final List<KbSearchHit> hits = packId.isNotEmpty
+          ? await engine.search(packId, query, limit: limit)
+          : await engine.searchAllUnlocked(query, limit: limit);
+      if (hits.isEmpty && packId.isEmpty) {
+        final List<InstalledKbPackRecord> installed = engine.listInstalledPacks();
+        bool anyUnlocked = false;
+        for (final InstalledKbPackRecord rec in installed) {
+          if (await engine.stateOf(rec.packId) == KbPackState.unlocked) {
+            anyUnlocked = true;
+            break;
+          }
+        }
+        if (!anyUnlocked) {
+          return const ToolExecutionResult.failure(
+            errorCode: 'PACK_LOCKED',
+            summary: KbPackS.toolKbSearchNoUnlocked,
+          );
+        }
+      }
+      final List<Map<String, dynamic>> payload = hits
+          .map(
+            (KbSearchHit h) => <String, dynamic>{
+              'pack_id': h.packId,
+              'entry_id': h.entryId,
+              'category': h.category,
+              'title': h.title,
+              'snippet': h.snippet,
+              'source_ref': h.sourceRef,
+              'tags': h.tags,
+              'score': h.score,
+            },
+          )
+          .toList(growable: false);
+      return ToolExecutionResult.success(
+        summary: hits.isEmpty
+            ? KbPackS.noSearchHits
+            : KbPackS.searchHitCount(hits.length),
+        data: <String, dynamic>{
+          'query': query,
+          'hits': payload,
+        },
+      );
+    } on KbException catch (err) {
+      return ToolExecutionResult.failure(
+        errorCode: err.code,
+        summary: KbPackS.errorForCode(err.code, err.message),
+      );
+    }
+  }
+
+  static String? _validateKbSearch(Map<String, dynamic> args) {
+    final Object? query = args['query'];
+    if (query is! String || query.trim().isEmpty) {
+      return KbPackS.toolKbSearchBadQuery;
+    }
+    final Object? packId = args['pack_id'];
+    if (packId != null && packId is! String) {
+      return KbPackS.toolKbSearchBadPackId;
+    }
+    final Object? limit = args['limit'];
+    if (limit != null && (limit is! int || limit < 1 || limit > 20)) {
+      return KbPackS.toolKbSearchBadLimit;
+    }
+    return null;
   }
 
   /// Built-in executor for `memory_restore` recovering DCP-pruned blobs via

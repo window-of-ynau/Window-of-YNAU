@@ -29,7 +29,6 @@ class _UnlockedPack {
     required this.signature,
     required this.title,
     required this.lease,
-    required this.dekBytes,
     required this.db,
     required this.entries,
   });
@@ -40,12 +39,10 @@ class _UnlockedPack {
   final String signature;
   final String title;
   final KbLease lease;
-  final Uint8List dekBytes;
   final Database db;
   final Map<String, KbEntry> entries;
 
   void wipeAndClose() {
-    dekBytes.fillRange(0, dekBytes.length, 0);
     entries.clear();
     db.close();
   }
@@ -299,11 +296,17 @@ ORDER BY pack_id ASC;
     // 5. Serialize, compress, AES-256-GCM encrypt, and write atomically (tmp + rename).
     final Uint8List compressedPlaintext =
         Uint8List.fromList(gzip.encode(utf8.encode(jsonEncode(nextDoc.toJson()))));
-    final Uint8List encryptedEnvelope = await _crypto.encryptPackPayload(
-      compressedPlaintext,
-      newDek,
-      packId: id,
-    );
+    final Uint8List encryptedEnvelope;
+    try {
+      encryptedEnvelope = await _crypto.encryptPackPayload(
+        compressedPlaintext,
+        newDek,
+        packId: id,
+      );
+    } finally {
+      // Zero raw DEK material immediately once encryption completes (never retain in RAM).
+      newDek.fillRange(0, newDek.length, 0);
+    }
     final String targetPath = packFilePath(id);
     await _atomicWriteBytes(targetPath, encryptedEnvelope);
 
@@ -330,7 +333,6 @@ ORDER BY pack_id ASC;
       signature: nextDoc.signature,
       title: nextDoc.title,
       lease: lease,
-      dekBytes: newDek,
       db: memDb,
       entries: mergedEntries,
     );
@@ -362,9 +364,9 @@ ORDER BY pack_id ASC;
     final _PackDocument doc;
     try {
       doc = await _decryptFileToDocument(file: file, packId: id, dek: dek);
-    } on Object {
+    } finally {
+      // Zero raw DEK immediately after decryption so it never lingers in RAM.
       dek.fillRange(0, dek.length, 0);
-      rethrow;
     }
 
     if (lease != null) {
@@ -385,7 +387,6 @@ ORDER BY pack_id ASC;
       signature: doc.signature,
       title: doc.title,
       lease: effectiveLease,
-      dekBytes: dek,
       db: memDb,
       entries: activeMap,
     );

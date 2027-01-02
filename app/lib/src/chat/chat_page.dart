@@ -12,6 +12,7 @@ import 'package:flutter/services.dart';
 
 import '../theme/glass_panel.dart';
 import '../theme/yunong_tokens.dart';
+import '../ui/account_auth_dialog.dart';
 import '../ui/markdown_view.dart';
 import '../ui/motion.dart';
 import '../ui/workbench_chrome.dart';
@@ -21,6 +22,7 @@ import '../core/auth_service.dart';
 import '../core/chat_service.dart';
 import '../core/chat_session_store.dart';
 import '../core/db/personal_database.dart';
+import '../core/kb/kb_engine.dart';
 import '../core/local_search_service.dart';
 import '../core/memory_service.dart';
 import '../core/search_service.dart';
@@ -108,6 +110,7 @@ class ChatPage extends StatefulWidget {
     this.statusTrailing,
     this.externalPromptNotifier,
     this.onExternalPromptConsumed,
+    this.kbEngineProvider,
   });
 
   final ChatService? service;
@@ -143,6 +146,7 @@ class ChatPage extends StatefulWidget {
   /// Optional external prompt handoff from learning workbenches (Reading/Tutor).
   final ValueListenable<String?>? externalPromptNotifier;
   final VoidCallback? onExternalPromptConsumed;
+  final KbPackEngine? Function()? kbEngineProvider;
 
   @override
   State<ChatPage> createState() => ChatPageState();
@@ -153,7 +157,11 @@ class ChatPageState extends State<ChatPage> {
   late final SecretService _secrets =
       widget.secretService ?? SecretService(dbPath: widget.dbPath);
   late final ChatService _service = widget.service ??
-      ChatService(secrets: _secrets, defaultDbPath: widget.dbPath);
+      ChatService(
+        secrets: _secrets,
+        defaultDbPath: widget.dbPath,
+        kbEngineProvider: widget.kbEngineProvider,
+      );
   late final ChatSettings _settings =
       widget.settings ?? widget.chatSettings?.settings ?? ChatSettings();
   SecretStatus _keyStatus = const SecretStatus(set: false, masked: '');
@@ -1017,29 +1025,19 @@ class ChatPageState extends State<ChatPage> {
     });
   }
 
-  /// 套餐通道登录（t123：入口在「模型选择器 → 套餐通道」）。
+  /// 套餐通道登录（t123：入口在「模型选择器 → 套餐通道」；v2 统一使用双 Tab 账号弹层）。
   Future<void> _signInCloud() async {
-    final result = await showDialog<({String email, String password})>(
+    final bool ok = await showAccountAuthDialog(
       context: context,
-      builder: (BuildContext context) => const CloudLoginDialog(),
+      authService: _auth,
     );
-    if (result == null || !mounted) {
+    if (!ok || !mounted) {
       return;
     }
-    try {
-      await _auth.signIn(email: result.email, password: result.password);
-      if (!mounted) {
-        return;
-      }
-      setState(() => _channel = 'cloud');
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('已登录套餐账号 ${_auth.maskedEmail}')),
-      );
-    } on AuthException catch (failure) {
-      _showError(failure.userHint);
-    } on Object {
-      _showError('登录失败，请稍后重试');
-    }
+    setState(() => _channel = 'cloud');
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text(AuthS.signedInToast)),
+    );
   }
   /// 清空当前对话历史（t112）：二次确认 → 清消息、复位输入框与统计、回到空态。
   Future<void> _clearConversation() async {

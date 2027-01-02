@@ -16,6 +16,7 @@ import 'dart:io';
 
 import '../chat_service.dart';
 import '../db/personal_database.dart';
+import '../kb/kb_engine.dart';
 import '../memory/learner_memory_engine.dart';
 import '../model/model_client.dart';
 import '../model/protocol_adapter.dart';
@@ -120,6 +121,7 @@ class DartChatBackend implements ChatBackend {
     this.toolExecutor,
     this.secretResolver,
     this.persistenceHook,
+    this.kbEngineProvider,
     this.dcpConfig,
     this.enableLearnerMemoryContext = true,
     this.maxToolRounds = 6,
@@ -134,6 +136,7 @@ class DartChatBackend implements ChatBackend {
   final ToolExecutor? toolExecutor;
   final SecretResolver? secretResolver;
   final TurnPersistenceHook? persistenceHook;
+  final KbPackEngine? Function()? kbEngineProvider;
   final DcpConfig? dcpConfig;
   final bool enableLearnerMemoryContext;
   final int maxToolRounds;
@@ -600,6 +603,7 @@ class DartChatBackend implements ChatBackend {
           sessionId: sessionId.isEmpty ? null : sessionId,
           turnId: turnId,
           blobStore: turnBlobStore,
+          kbEngine: kbEngineProvider?.call(),
         );
 
         for (final ProtocolToolCall tc in roundToolCalls) {

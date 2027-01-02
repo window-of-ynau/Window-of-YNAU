@@ -12,6 +12,7 @@ import 'dart:convert';
 
 import 'app_paths.dart';
 import 'db/personal_database.dart';
+import 'kb/kb_engine.dart';
 import 'search/dart_search_backend.dart';
 import 'secret_service.dart';
 import 'turn/tool_registry.dart';
@@ -628,6 +629,7 @@ DartChatBackend createDefaultChatBackend({
   DartSearchBackend? searchBackend,
   String? defaultDbPath,
   bool persistTurns = true,
+  KbPackEngine? Function()? kbEngineProvider,
 }) {
   final SecretService effectiveSecrets = secrets ?? SecretService();
   String? activeDbPath = defaultDbPath;
@@ -643,6 +645,7 @@ DartChatBackend createDefaultChatBackend({
             dbPathResolver: () => activeDbPath,
           )
         : null,
+    kbEngineProvider: kbEngineProvider,
   );
   // 若需要按单次请求动态绑定 db_path 进行 Turn 持久化，可在 ChatService 中同步 activeDbPath。
   return _DbAwareDartChatBackend(
@@ -688,11 +691,13 @@ class ChatService {
     SecretService? secrets,
     DartSearchBackend? searchBackend,
     String? defaultDbPath,
+    KbPackEngine? Function()? kbEngineProvider,
   }) : _backend = backend ??
             createDefaultChatBackend(
               secrets: secrets,
               searchBackend: searchBackend,
               defaultDbPath: defaultDbPath,
+              kbEngineProvider: kbEngineProvider,
             );
 
   final ChatBackend _backend;
