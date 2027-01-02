@@ -4,7 +4,7 @@ go 1.27.0
 
 require (
 	github.com/go-chi/chi/v5 v5.5.0
-	github.com/jackc/pgx/v5 v5.14.0
+	github.com/jackc/pgx/v5 v5.14.1
 	golang.org/x/crypto v0.62.0
 )
 
