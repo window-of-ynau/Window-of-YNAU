@@ -779,6 +779,7 @@ Android 用系统 CookieManager（应用私有目录）。端侧代码**从不�
 | 20 | 语言分层：Rust 内核 + Go 新增控制面 | ⛔ 已由 ADR-21 取代 |
 | 21 | v2 架构收敛：端侧纯 Dart、云端纯 Go、加密知识包租约与通用教育工作台底座 | ✅ 已定（2026-12，v2 主线基准） |
 | 22 | 商业知识库混合检索、MRL 分级分发与 RAG 量化误差补偿架构 | ✅ 已定（2027-01，待按 #130~#133 分期落地） |
+| 23 | 控制面与可插拔上游号池分层架构（支持 Headless MagPie / New API / 混合路由） | ✅ 已定（2027-01，控制面侧已落地 #140 / #146） |
 
 
 ---
@@ -1023,3 +1024,14 @@ ADR-19 决策 2 原文要求"同一标识至少 2 个不同账户引用才进候
 ### 一句话结论
 
 知识体系严格划分为 **L1 本地加密包（精选高频，单包 `<= 10,000` 条）/ L2 云端 PG16 厚库 / L3 实时联网与学术搜索**；全库文档母本统一锚定开源 **`Qwen3-Embedding-4B`**（离线 `2560d` 冷母本 → 云端 `1024d FP16 halfvec` → MRL 切片下发 PC `512d` / 可选 `1024d`、Android `256d` / 可选 `512d`）；端侧包升级为 **`LZ4` 压缩 + `YNKB2` 加密 + 全端统一单一 8-bit 量化**，通过 **RAG 检索侧量化误差补偿四件套（上下文补全与预分词 FTS5 + 随机 Hadamard 旋转与 `FP32` 非对称打分 + RRF 过采样 + `Qwen3-Reranker-0.6B` 按需原文精排）**抹平降维量化损失；Query 向量化采用两阶段零返工路线——Phase 1 走端云热词缓存 + `4B` Serverless API，Phase 2 冻结 `4B` 文档库并经非对称查询蒸馏训练对齐空间的 `yunong-query-0.6B`，配合 PC 首次启动独显探测提供可选本地离线隐私侧车。
+
+---
+
+## ADR-23 控制面与可插拔上游号池分层架构（支持 Headless MagPie / New API / 混合路由）
+
+**状态**：已定稿（2027-01-02，补充 ADR-03 / ADR-13 / ADR-21 / ADR-22；控制面侧已落地 #140 / #141 / #146）  
+**完整正文与实施细则**：见 [docs/adr/0023-pluggable-upstream-pool-gateway.md](adr/0023-pluggable-upstream-pool-gateway.md)。
+
+### 一句话结论
+
+将**云农 Go 商业控制面**（账号、套餐、并发闸门、加密知识包、托管搜索）与**上游号池层**彻底解耦，中间仅通过标准化 6 类 HTTP 协议契约（Completions / Responses / Anthropic Messages / Gemini / Embedding / Rerank）与 `UpstreamPool` 接缝衔接；默认推荐在内网挂载**保留 `plugin` 免费渠道生态的精简 Headless MagPie**（免费/临期渠道主吃 + Coding Plan / 官方 API 兜底），同时支持一键切换为 New API / One API / LiteLLM 或按能力混合路由，控制面零代码改动，并通过 `X-Magpie-Session` 亲和头与首包前可重试保障 Prompt Cache 命中率与高可用。
