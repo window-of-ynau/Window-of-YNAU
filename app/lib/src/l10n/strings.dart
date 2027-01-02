@@ -156,6 +156,31 @@ class CampusS {
   static const String captureCacheNever = 'cardId: 尚未抓取过（需要先成功抓取一次课表，之后这里会显示缓存值）';
   static const String redacted = '<已脱敏>';
 
+  static const String navBack = '后退';
+  static const String navForward = '前进';
+  static const String navReload = '刷新';
+  static const String navHome = '回到入口首页';
+  static const String localSessionBadge = '本机独立会话';
+  static const String localSessionTooltip =
+      '校务登录态与 Cookie 仅保存在本机 WebView 容器内，不上传云端';
+  static const String blockedTargetUnknown = '未知地址';
+  static const String dismissNotice = '关闭提示';
+  static const String preparingWebView = '正在准备本地校务会话…';
+  static const String loadErrorTitle = '页面暂时无法打开';
+  static const String networkErrorHint = '无法连接到校务系统，请检查网络连接后重试';
+  static const String certErrorHint = '校务系统安全证书异常，请检查网络环境或系统时间';
+  static const String libraryIntranetHint =
+      '图书馆系统位于校园内网（10.8.225.101:8013），校外访问请先连接学校 VPN';
+  static const String webViewUnavailableHint =
+      '当前环境未启用内嵌浏览器，无法在此直接加载网页';
+  static const String retryLoad = '重新加载';
+
+  static String blockedNavigationBanner(String target) =>
+      '已拦截非校方地址导航：$target';
+
+  static String httpErrorHint(int statusCode) =>
+      '校务页面返回错误状态（HTTP $statusCode），请稍后重试';
+
   static String captureCacheSummary(String maskedCardId, String capturedAtLabel, String years) =>
       'cardId: $maskedCardId（来自上次抓取，缓存于 $capturedAtLabel） · 学期: $years';
 
