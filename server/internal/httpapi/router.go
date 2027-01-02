@@ -43,6 +43,9 @@ type Dependencies struct {
 	AuthIPLimiter    *limiter.BucketLimiter
 	AuthEmailLimiter *limiter.BucketLimiter
 	RefreshIPLimiter *limiter.BucketLimiter
+	RedeemLimiter    *limiter.BucketLimiter
+	SearchLimiter    *limiter.BucketLimiter
+	KBLimiter        *limiter.BucketLimiter
 }
 
 // NewDefaultDependencies builds production-wired Dependencies from Config and pg.Store,
@@ -175,11 +178,32 @@ func NewDefaultDependencies(cfg config.Config, store pg.Store, logger *slog.Logg
 		TTL:     15 * time.Minute,
 		MaxKeys: 20000,
 	})
+	redeemLim := limiter.NewBucketLimiter(limiter.Config{
+		Rate:    0.2, // 12 attempts/min sustained per user
+		Burst:   5,
+		TTL:     15 * time.Minute,
+		MaxKeys: 20000,
+	})
+	searchLim := limiter.NewBucketLimiter(limiter.Config{
+		Rate:    0.5, // 30 searches/min sustained per user
+		Burst:   10,
+		TTL:     15 * time.Minute,
+		MaxKeys: 20000,
+	})
+	kbLim := limiter.NewBucketLimiter(limiter.Config{
+		Rate:    5.0, // 300 KB diff/lease calls/min sustained per user
+		Burst:   30,
+		TTL:     15 * time.Minute,
+		MaxKeys: 20000,
+	})
 
 	sweepCtx, cancelSweeps := context.WithCancel(context.Background())
 	authIPLim.StartBackgroundSweep(sweepCtx, 2*time.Minute)
 	authEmailLim.StartBackgroundSweep(sweepCtx, 2*time.Minute)
 	refreshIPLim.StartBackgroundSweep(sweepCtx, 2*time.Minute)
+	redeemLim.StartBackgroundSweep(sweepCtx, 2*time.Minute)
+	searchLim.StartBackgroundSweep(sweepCtx, 2*time.Minute)
+	kbLim.StartBackgroundSweep(sweepCtx, 2*time.Minute)
 
 	deps := &Dependencies{
 		Config:           cfg,
@@ -195,6 +219,9 @@ func NewDefaultDependencies(cfg config.Config, store pg.Store, logger *slog.Logg
 		AuthIPLimiter:    authIPLim,
 		AuthEmailLimiter: authEmailLim,
 		RefreshIPLimiter: refreshIPLim,
+		RedeemLimiter:    redeemLim,
+		SearchLimiter:    searchLim,
+		KBLimiter:        kbLim,
 	}
 
 	cleanup := func(ctx context.Context) error {
@@ -215,6 +242,15 @@ func NewRouter(d *Dependencies) http.Handler {
 	}
 	if d.RefreshIPLimiter == nil {
 		d.RefreshIPLimiter = limiter.NewBucketLimiter(limiter.Config{Rate: 2.0, Burst: 30})
+	}
+	if d.RedeemLimiter == nil {
+		d.RedeemLimiter = limiter.NewBucketLimiter(limiter.Config{Rate: 0.2, Burst: 5})
+	}
+	if d.SearchLimiter == nil {
+		d.SearchLimiter = limiter.NewBucketLimiter(limiter.Config{Rate: 0.5, Burst: 10})
+	}
+	if d.KBLimiter == nil {
+		d.KBLimiter = limiter.NewBucketLimiter(limiter.Config{Rate: 5.0, Burst: 30})
 	}
 
 	r := chi.NewRouter()
@@ -557,6 +593,11 @@ func (d *Dependencies) handleRedeem(w http.ResponseWriter, r *http.Request) {
 	reqID := RequestIDFromContext(r.Context())
 	sess, _ := SessionFromContext(r.Context())
 
+	if ok, retry := d.RedeemLimiter.AllowWithRetry("redeem:uid:" + sess.UserID); !ok {
+		writeRateLimited(w, reqID, retry)
+		return
+	}
+
 	var body struct {
 		Code string `json:"code"`
 	}
@@ -729,6 +770,11 @@ func (d *Dependencies) handleSearch(w http.ResponseWriter, r *http.Request) {
 	reqID := RequestIDFromContext(r.Context())
 	sess, _ := SessionFromContext(r.Context())
 
+	if ok, retry := d.SearchLimiter.AllowWithRetry("search:uid:" + sess.UserID); !ok {
+		writeRateLimited(w, reqID, retry)
+		return
+	}
+
 	if d.SearchProxy == nil || strings.TrimSpace(d.Config.SearchProvider) == "" {
 		WriteError(w, http.StatusServiceUnavailable, reqID, "SEARCH_NOT_CONFIGURED", "托管搜索服务尚未配置")
 		return
@@ -771,6 +817,11 @@ func (d *Dependencies) handleKBDiff(w http.ResponseWriter, r *http.Request) {
 	reqID := RequestIDFromContext(r.Context())
 	sess, _ := SessionFromContext(r.Context())
 
+	if ok, retry := d.KBLimiter.AllowWithRetry("kb:uid:" + sess.UserID); !ok {
+		writeRateLimited(w, reqID, retry)
+		return
+	}
+
 	if d.KB == nil {
 		WriteError(w, http.StatusServiceUnavailable, reqID, "KB_NOT_CONFIGURED", "知识包服务尚未配置")
 		return
@@ -798,6 +849,11 @@ func (d *Dependencies) handleKBDiff(w http.ResponseWriter, r *http.Request) {
 func (d *Dependencies) handleKBLease(w http.ResponseWriter, r *http.Request) {
 	reqID := RequestIDFromContext(r.Context())
 	sess, _ := SessionFromContext(r.Context())
+
+	if ok, retry := d.KBLimiter.AllowWithRetry("kb:uid:" + sess.UserID); !ok {
+		writeRateLimited(w, reqID, retry)
+		return
+	}
 
 	if d.KB == nil {
 		WriteError(w, http.StatusServiceUnavailable, reqID, "KB_NOT_CONFIGURED", "知识包服务尚未配置")

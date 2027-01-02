@@ -82,6 +82,12 @@ func (r *ChatRequest) Validate() *ProxyError {
 	if r.Round < 0 {
 		return &ProxyError{Status: http.StatusUnprocessableEntity, Code: ErrCodeValidation, Message: "round 不能为负数"}
 	}
+	if r.MaxOutputTokens < 0 || r.MaxOutputTokens > 32768 {
+		return &ProxyError{Status: http.StatusUnprocessableEntity, Code: ErrCodeValidation, Message: "max_output_tokens 超出允许范围（0-32768）"}
+	}
+	if r.Temperature != nil && (*r.Temperature < 0 || *r.Temperature > 2.0) {
+		return &ProxyError{Status: http.StatusUnprocessableEntity, Code: ErrCodeValidation, Message: "temperature 超出允许范围（0-2）"}
+	}
 	if r.Round == 0 {
 		r.Round = 1
 	}

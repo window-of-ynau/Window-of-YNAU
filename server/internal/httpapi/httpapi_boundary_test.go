@@ -484,3 +484,74 @@ func TestHTTPAPI_RecovererAndRealIPMiddlewares(t *testing.T) {
 		t.Fatalf("untrusted XFF extracted %v, want 192.0.2.77", captured)
 	}
 }
+
+func TestHTTPAPI_RedTeamHardening(t *testing.T) {
+	mockUp := startMockUpstream(t)
+	defer mockUp.Close()
+
+	h, _, _, cleanup := newTestHarness(t, mockUp.URL, func(c *config.Config) {
+		c.InviteRequired = false
+		c.EntitlementRequired = true
+		c.AllowedModels = []string{"gpt-4o-mini"}
+	})
+	defer cleanup()
+
+	_, tok := registerAndRedeem(t, h, "redteam@example.com")
+	authHdr := map[string]string{"Authorization": "Bearer " + tok}
+
+	// 1. Redeem endpoint enforces per-user rate limit (burst=5; 1 already consumed in setup).
+	got429 := false
+	for i := 0; i < 8; i++ {
+		rr, env := doReq(t, h, http.MethodPost, "/api/v1/entitlements/redeem", map[string]any{
+			"code": "YN-0000-0000-0000",
+		}, authHdr)
+		if rr.Code == http.StatusTooManyRequests {
+			if errObj, _ := env["error"].(map[string]any); errObj["code"] != "RATE_LIMITED" {
+				t.Fatalf("expected RATE_LIMITED, got %v", env)
+			}
+			got429 = true
+			break
+		}
+	}
+	if !got429 {
+		t.Fatal("expected /api/v1/entitlements/redeem to trigger 429 RATE_LIMITED under brute force")
+	}
+
+	// 2. Unbounded max_output_tokens (>32768) and temperature (>2.0) rejected with 422.
+	rr, env := doReq(t, h, http.MethodPost, "/api/v1/chat/stream", map[string]any{
+		"session_id":        "s-rt",
+		"turn_id":           "t-rt-1",
+		"model":             "gpt-4o-mini",
+		"protocol":          "openai_completions",
+		"max_output_tokens": 999999,
+		"messages":          []map[string]any{{"role": "user", "content": "hi"}},
+	}, authHdr)
+	if rr.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("oversized max_output_tokens = %d %v, want 422", rr.Code, env)
+	}
+
+	temp := 5.5
+	rr, env = doReq(t, h, http.MethodPost, "/api/v1/chat/stream", map[string]any{
+		"session_id":  "s-rt",
+		"turn_id":     "t-rt-2",
+		"model":       "gpt-4o-mini",
+		"protocol":    "openai_completions",
+		"temperature": temp,
+		"messages":    []map[string]any{{"role": "user", "content": "hi"}},
+	}, authHdr)
+	if rr.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("invalid temperature = %d %v, want 422", rr.Code, env)
+	}
+
+	// 3. Path-traversal pack_id (".." / ".hidden") rejected cleanly with 400 INVALID_INPUT.
+	adminHdr := map[string]string{"X-Admin-Token": "adm-secret-token-12345"}
+	for _, badPack := range []string{"..", ".hidden", "foo..bar"} {
+		rr, env = doReq(t, h, http.MethodPost, "/internal/admin/packs/"+badPack+"/publish", map[string]any{
+			"name":    "bad",
+			"entries": []map[string]any{{"entry_id": "e1", "title": "t", "content": "c"}},
+		}, adminHdr)
+		if rr.Code != http.StatusBadRequest {
+			t.Fatalf("pack_id %q = %d %v, want 400", badPack, rr.Code, env)
+		}
+	}
+}

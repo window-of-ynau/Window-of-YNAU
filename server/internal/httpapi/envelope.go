@@ -5,12 +5,14 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"time"
 )
 
 const (
-	maxBodySmall        int64 = 64 << 10 // 64 KiB: auth, redeem, search, kb lease, admin invites/codes
-	maxBodyChat         int64 = 2 << 20  // 2 MiB: /api/v1/chat/stream
-	maxBodyAdminPublish int64 = 4 << 20  // 4 MiB: /internal/admin/packs/{id}/publish
+	maxBodySmall        int64         = 64 << 10 // 64 KiB: auth, redeem, search, kb lease, admin invites/codes
+	maxBodyChat         int64         = 2 << 20  // 2 MiB: /api/v1/chat/stream
+	maxBodyAdminPublish int64         = 4 << 20  // 4 MiB: /internal/admin/packs/{id}/publish
+	jsonBodyReadTimeout time.Duration = 15 * time.Second
 )
 
 // SuccessEnvelope is the unified Yunong JSON response envelope for 2xx responses.
@@ -64,6 +66,11 @@ func DecodeJSON(w http.ResponseWriter, r *http.Request, maxBytes int64, dst any)
 	if r.Body == nil {
 		return http.StatusBadRequest, "INVALID_JSON", "请求体不能为空", false
 	}
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Now().Add(jsonBodyReadTimeout))
+	defer func() {
+		_ = rc.SetReadDeadline(time.Time{})
+	}()
 	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
 	dec := json.NewDecoder(r.Body)
 	if err := dec.Decode(dst); err != nil {

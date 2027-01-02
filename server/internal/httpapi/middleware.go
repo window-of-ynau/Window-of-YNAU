@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
 	"errors"
@@ -286,7 +287,9 @@ func AdminAuthMiddleware(adminToken string) func(http.Handler) http.Handler {
 					cand = tok
 				}
 			}
-			if len(cand) != len(expected) || subtle.ConstantTimeCompare([]byte(cand), []byte(expected)) != 1 {
+			candSum := sha256.Sum256([]byte(cand))
+			expectedSum := sha256.Sum256([]byte(expected))
+			if cand == "" || subtle.ConstantTimeCompare(candSum[:], expectedSum[:]) != 1 {
 				drainSmallBody(r)
 				WriteError(w, http.StatusUnauthorized, reqID, "UNAUTHORIZED", "管理员凭据无效")
 				return

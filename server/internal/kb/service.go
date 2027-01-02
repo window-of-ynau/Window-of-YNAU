@@ -451,10 +451,14 @@ func clampLeaseTTL(ttl time.Duration) time.Duration {
 }
 
 func isValidPackID(id string) bool {
-	if id == "" || len(id) > maxPackIDLen {
+	if id == "" || len(id) > maxPackIDLen || strings.Contains(id, "..") {
 		return false
 	}
-	for i := 0; i < len(id); i++ {
+	c0 := id[0]
+	if !((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || (c0 >= '0' && c0 <= '9')) {
+		return false
+	}
+	for i := 1; i < len(id); i++ {
 		c := id[i]
 		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
 		if !isAlphaNum && c != '-' && c != '_' && c != '.' {
