@@ -36,6 +36,8 @@ type Dependencies struct {
 	Gate        *gate.TurnGate
 	ChatProxy   *proxy.ChatProxy
 	SearchProxy *proxy.SearchProxy
+	Embedder    proxy.Embedder
+	Reranker    proxy.Reranker
 	KB          *kb.Service
 	Audit       *accounting.AuditWriter
 	Logger      *slog.Logger
@@ -111,8 +113,10 @@ func NewDefaultDependencies(cfg config.Config, store pg.Store, logger *slog.Logg
 		}
 	})
 
+	upstreamPool := &ConfigUpstreamPool{Config: cfg}
+
 	chatProxy := proxy.NewChatProxy(proxy.ChatProxyConfig{
-		Resolver:          &ConfigUpstreamResolver{Config: cfg},
+		Pool:              upstreamPool,
 		AllowPrivate:      cfg.AllowPrivateUpstream,
 		FirstEventTimeout: cfg.UpstreamFirstEventTimeout,
 		IdleTimeout:       cfg.UpstreamIdleTimeout,
@@ -124,9 +128,30 @@ func NewDefaultDependencies(cfg config.Config, store pg.Store, logger *slog.Logg
 	var searchProxy *proxy.SearchProxy
 	if cfg.SearchProvider != "" {
 		searchProxy = proxy.NewSearchProxy(proxy.SearchProxyConfig{
+			Pool:         upstreamPool,
 			Provider:     cfg.SearchProvider,
 			APIKey:       cfg.SearchUpstreamKey,
 			BaseURL:      cfg.SearchUpstreamURL,
+			AllowPrivate: cfg.AllowPrivateUpstream,
+			AuditSink:    auditSink,
+		})
+	}
+
+	var embedder proxy.Embedder
+	if strings.TrimSpace(cfg.UpstreamEmbeddingURL) != "" {
+		embedder = proxy.NewEmbeddingClient(proxy.EmbeddingClientConfig{
+			Pool:         upstreamPool,
+			DefaultModel: cfg.UpstreamEmbeddingModel,
+			AllowPrivate: cfg.AllowPrivateUpstream,
+			AuditSink:    auditSink,
+		})
+	}
+
+	var reranker proxy.Reranker
+	if strings.TrimSpace(cfg.UpstreamRerankURL) != "" {
+		reranker = proxy.NewRerankClient(proxy.RerankClientConfig{
+			Pool:         upstreamPool,
+			DefaultModel: cfg.UpstreamRerankModel,
 			AllowPrivate: cfg.AllowPrivateUpstream,
 			AuditSink:    auditSink,
 		})
@@ -213,6 +238,8 @@ func NewDefaultDependencies(cfg config.Config, store pg.Store, logger *slog.Logg
 		Gate:             turnGate,
 		ChatProxy:        chatProxy,
 		SearchProxy:      searchProxy,
+		Embedder:         embedder,
+		Reranker:         reranker,
 		KB:               kbSvc,
 		Audit:            auditWriter,
 		Logger:           logger,

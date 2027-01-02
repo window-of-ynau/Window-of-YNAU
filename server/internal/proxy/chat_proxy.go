@@ -9,8 +9,8 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
@@ -19,10 +19,6 @@ import (
 )
 
 const (
-	ProtocolOpenAICompletions = "openai_completions"
-	ProtocolOpenAIResponses   = "openai_responses"
-	ProtocolAnthropicMessages = "anthropic_messages"
-
 	ErrCodeValidation      = "VALIDATION_ERROR"
 	ErrCodeUpstreamError   = "UPSTREAM_ERROR"
 	ErrCodeUpstreamTimeout = "UPSTREAM_TIMEOUT"
@@ -91,43 +87,13 @@ func (r *ChatRequest) Validate() *ProxyError {
 	if r.Round == 0 {
 		r.Round = 1
 	}
-	switch r.Protocol {
-	case ProtocolOpenAICompletions, ProtocolOpenAIResponses, ProtocolAnthropicMessages:
-	default:
+	if _, ok := LookupChatCodec(r.Protocol); !ok {
 		return &ProxyError{Status: http.StatusUnprocessableEntity, Code: ErrCodeValidation, Message: "不支持的协议类型"}
 	}
 	if len(r.Messages) == 0 {
 		return &ProxyError{Status: http.StatusUnprocessableEntity, Code: ErrCodeValidation, Message: "messages 不能为空"}
 	}
 	return nil
-}
-
-// UpstreamTarget holds the resolved upstream endpoint and server-side credential.
-type UpstreamTarget struct {
-	URL           string
-	APIKey        string
-	AuthHeader    string
-	ExtraHeaders  map[string]string
-	UpstreamModel string
-}
-
-// UpstreamResolver resolves the upstream target for a given protocol and model.
-type UpstreamResolver interface {
-	ResolveChat(ctx context.Context, protocol, model string) (UpstreamTarget, error)
-}
-
-// StaticUpstreamResolver is a simple map-based UpstreamResolver keyed by protocol.
-type StaticUpstreamResolver struct {
-	Targets map[string]UpstreamTarget
-}
-
-// ResolveChat looks up the upstream target by protocol.
-func (s StaticUpstreamResolver) ResolveChat(_ context.Context, protocol, _ string) (UpstreamTarget, error) {
-	t, ok := s.Targets[protocol]
-	if !ok || strings.TrimSpace(t.URL) == "" {
-		return UpstreamTarget{}, fmt.Errorf("upstream target not configured for protocol %q", protocol)
-	}
-	return t, nil
 }
 
 // UsageReport carries final token counts for a completed chat stream.
@@ -182,11 +148,12 @@ func (f AuditSinkFunc) RecordAudit(ctx context.Context, event AuditEvent) {
 	}
 }
 
-// ChatProxyConfig controls timeouts, SSRF policy, and callbacks for ChatProxy.
+// ChatProxyConfig controls upstream pool/resolver, timeouts, SSRF policy, and callbacks for ChatProxy.
 type ChatProxyConfig struct {
-	Resolver          UpstreamResolver
-	HTTPClient        *http.Client // optional; defaults to ssrf.NewSafeHTTPClient
-	AllowPrivate      bool         // ONLY for local E2E mock upstreams; false in production
+	Pool              UpstreamPool     // preferred; if nil, wraps Resolver via ResolverAsPool
+	Resolver          UpstreamResolver // legacy backwards-compatible chat resolver
+	HTTPClient        *http.Client     // optional; defaults to ssrf.NewSafeHTTPClient
+	AllowPrivate      bool             // ONLY for local E2E mock upstreams; false in production
 	FirstEventTimeout time.Duration
 	IdleTimeout       time.Duration
 	HeartbeatInterval time.Duration
@@ -206,10 +173,11 @@ type StreamParams struct {
 	OnBeforeTerminal func()
 }
 
-// ChatProxy proxies LLM streaming requests across all three supported protocols
+// ChatProxy proxies LLM streaming requests across all registered chat protocols
 // and emits Yunong's unified SSE contract.
 type ChatProxy struct {
 	cfg    ChatProxyConfig
+	pool   UpstreamPool
 	client *http.Client
 }
 
@@ -227,6 +195,11 @@ func NewChatProxy(cfg ChatProxyConfig) *ChatProxy {
 		cfg.HeartbeatInterval = defaultHeartbeatInterval
 	}
 
+	pool := cfg.Pool
+	if pool == nil && cfg.Resolver != nil {
+		pool = ResolverAsPool(cfg.Resolver)
+	}
+
 	client := cfg.HTTPClient
 	if client == nil {
 		client = ssrf.NewSafeHTTPClient(ssrf.Options{
@@ -239,6 +212,7 @@ func NewChatProxy(cfg ChatProxyConfig) *ChatProxy {
 
 	return &ChatProxy{
 		cfg:    cfg,
+		pool:   pool,
 		client: client,
 	}
 }
@@ -292,25 +266,54 @@ func (p *ChatProxy) Stream(ctx context.Context, w http.ResponseWriter, params St
 	if verr := req.Validate(); verr != nil {
 		return verr
 	}
-	if p.cfg.Resolver == nil {
+	codec, ok := LookupChatCodec(req.Protocol)
+	if !ok {
+		return &ProxyError{Status: http.StatusUnprocessableEntity, Code: ErrCodeValidation, Message: "不支持的协议类型"}
+	}
+	if p.pool == nil {
 		p.recordAudit(ctx, params, "error", "upstream_unconfigured")
 		return &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgUpstreamError}
 	}
 
-	target, err := p.cfg.Resolver.ResolveChat(ctx, req.Protocol, req.Model)
+	lease, err := p.pool.Acquire(ctx, UpstreamRequest{
+		Kind:     codec.Kind(),
+		Protocol: codec.Protocol(),
+		Model:    req.Model,
+		Attempt:  1,
+	})
 	if err != nil {
 		p.recordAudit(ctx, params, "error", "upstream_resolve_failed")
 		return &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgUpstreamError}
 	}
 
-	endpointURL, err := resolveChatEndpointURL(target.URL, req.Protocol, p.cfg.AllowPrivate)
+	start := time.Now()
+	var reportOnce sync.Once
+	report := func(outcome UpstreamOutcome) {
+		reportOnce.Do(func() {
+			outcome.Latency = time.Since(start)
+			lease.ReportOutcome(outcome)
+		})
+	}
+
+	target := lease.Target
+	effectiveModel := req.Model
+	if m := strings.TrimSpace(target.UpstreamModel); m != "" {
+		effectiveModel = m
+	}
+
+	endpointURL, err := codec.ResolveEndpoint(target.URL, effectiveModel)
+	if err == nil {
+		_, err = ssrf.ValidateURL(endpointURL, p.cfg.AllowPrivate)
+	}
 	if err != nil {
+		report(UpstreamOutcome{Success: false, Retryable: false, ErrReason: "upstream_invalid_url"})
 		p.recordAudit(ctx, params, "error", "upstream_invalid_url")
 		return &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgUpstreamError}
 	}
 
-	bodyBytes, err := buildUpstreamChatBody(req, target.UpstreamModel)
+	bodyBytes, err := codec.BuildBody(req, effectiveModel)
 	if err != nil {
+		report(UpstreamOutcome{Success: false, Retryable: false, ErrReason: "upstream_encode_failed"})
 		p.recordAudit(ctx, params, "error", "upstream_encode_failed")
 		return &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgUpstreamError}
 	}
@@ -320,10 +323,11 @@ func (p *ChatProxy) Stream(ctx context.Context, w http.ResponseWriter, params St
 
 	upReq, err := http.NewRequestWithContext(upCtx, http.MethodPost, endpointURL, bytes.NewReader(bodyBytes))
 	if err != nil {
+		report(UpstreamOutcome{Success: false, Retryable: false, ErrReason: "upstream_request_build_failed"})
 		p.recordAudit(ctx, params, "error", "upstream_request_build_failed")
 		return &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgUpstreamError}
 	}
-	applyUpstreamHeaders(upReq, req.Protocol, target)
+	codec.ApplyHeaders(upReq, target)
 
 	// Bound ONLY the open/response-header phase with FirstEventTimeout.
 	// Once headers arrive, openTimer is stopped and upCtx remains active for the stream.
@@ -339,19 +343,32 @@ func (p *ChatProxy) Stream(ctx context.Context, w http.ResponseWriter, params St
 		if resp != nil && resp.Body != nil {
 			_ = resp.Body.Close()
 		}
+		report(UpstreamOutcome{
+			Success:    false,
+			StatusCode: http.StatusGatewayTimeout,
+			Retryable:  true,
+			ErrReason:  "upstream_open_timeout",
+		})
 		p.recordAudit(ctx, params, "error", "upstream_open_timeout")
 		return &ProxyError{Status: http.StatusGatewayTimeout, Code: ErrCodeUpstreamTimeout, Message: PublicMsgUpstreamTimeout}
 	}
 	if err != nil {
 		if ctx.Err() != nil {
-			// Client disconnected before upstream responded.
+			report(UpstreamOutcome{Success: false, StatusCode: 499, Retryable: false, ErrReason: "client_canceled"})
 			p.recordAudit(ctx, params, "error", "client_canceled")
 			return &ProxyError{Status: 499, Code: ErrCodeUpstreamError, Message: PublicMsgUpstreamError}
 		}
 		if isTimeoutErr(err) {
+			report(UpstreamOutcome{
+				Success:    false,
+				StatusCode: http.StatusGatewayTimeout,
+				Retryable:  true,
+				ErrReason:  "upstream_open_timeout",
+			})
 			p.recordAudit(ctx, params, "error", "upstream_open_timeout")
 			return &ProxyError{Status: http.StatusGatewayTimeout, Code: ErrCodeUpstreamTimeout, Message: PublicMsgUpstreamTimeout}
 		}
+		report(UpstreamOutcome{Success: false, Retryable: true, ErrReason: "upstream_connect_error"})
 		p.recordAudit(ctx, params, "error", "upstream_connect_error")
 		return &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgUpstreamError}
 	}
@@ -359,7 +376,14 @@ func (p *ChatProxy) Stream(ctx context.Context, w http.ResponseWriter, params St
 	// Validate upstream HTTP status BEFORE committing SSE response headers.
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		_ = resp.Body.Close()
-		p.recordAudit(ctx, params, "error", fmt.Sprintf("upstream_http_%d", resp.StatusCode))
+		reason := fmt.Sprintf("upstream_http_%d", resp.StatusCode)
+		report(UpstreamOutcome{
+			Success:    false,
+			StatusCode: resp.StatusCode,
+			Retryable:  isRetryableStatus(resp.StatusCode),
+			ErrReason:  reason,
+		})
+		p.recordAudit(ctx, params, "error", reason)
 		return &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgUpstreamError}
 	}
 
@@ -367,6 +391,12 @@ func (p *ChatProxy) Stream(ctx context.Context, w http.ResponseWriter, params St
 	contentType := strings.ToLower(resp.Header.Get("Content-Type"))
 	if !strings.Contains(contentType, "text/event-stream") {
 		_ = resp.Body.Close()
+		report(UpstreamOutcome{
+			Success:    false,
+			StatusCode: resp.StatusCode,
+			Retryable:  false,
+			ErrReason:  "upstream_non_sse",
+		})
 		p.recordAudit(ctx, params, "error", "upstream_non_sse")
 		return &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgUpstreamError}
 	}
@@ -383,6 +413,12 @@ func (p *ChatProxy) Stream(ctx context.Context, w http.ResponseWriter, params St
 		Protocol:  req.Protocol,
 	}); err != nil {
 		_ = resp.Body.Close()
+		report(UpstreamOutcome{
+			Success:    false,
+			StatusCode: resp.StatusCode,
+			Retryable:  false,
+			ErrReason:  "downstream_write_error",
+		})
 		return nil
 	}
 
@@ -417,7 +453,6 @@ func (p *ChatProxy) Stream(ctx context.Context, w http.ResponseWriter, params St
 		_ = resp.Body.Close()
 	}()
 
-	// CRITICAL AUDIT FIX:
 	// Track a persistent upstream deadline timer that starts at FirstEventTimeout
 	// and is ONLY reset (to IdleTimeout) when a real upstream event arrives.
 	// The independent heartbeatTicker writes `: keepalive\n\n` and NEVER resets deadlineTimer.
@@ -431,7 +466,7 @@ func (p *ChatProxy) Stream(ctx context.Context, w http.ResponseWriter, params St
 		heartbeatC = ticker.C
 	}
 
-	translator := newProtocolTranslator(req.Protocol)
+	parser := codec.NewStreamParser()
 	firstEventSeen := false
 	var outputTextLen int
 
@@ -442,17 +477,29 @@ func (p *ChatProxy) Stream(ctx context.Context, w http.ResponseWriter, params St
 	}
 
 	emitCompletion := func() {
-		for _, tc := range translator.flushPendingToolCalls() {
+		for _, tc := range parser.FlushPendingToolCalls() {
 			if err := sseWriter.WriteEvent("tool_call", tc); err != nil {
+				report(UpstreamOutcome{
+					Success:    false,
+					StatusCode: resp.StatusCode,
+					Retryable:  false,
+					ErrReason:  "downstream_write_error",
+				})
 				return
 			}
 		}
-		tokensIn, tokensOut, estimated := translator.finalizeUsage(req.EstimatedInputTokens, outputTextLen)
+		tokensIn, tokensOut, estimated := parser.FinalizeUsage(req.EstimatedInputTokens, outputTextLen)
 		if err := sseWriter.WriteEvent("usage", sseUsagePayload{
 			TokensIn:  tokensIn,
 			TokensOut: tokensOut,
 			Estimated: estimated,
 		}); err != nil {
+			report(UpstreamOutcome{
+				Success:    false,
+				StatusCode: resp.StatusCode,
+				Retryable:  false,
+				ErrReason:  "downstream_write_error",
+			})
 			return
 		}
 		if p.cfg.UsageSink != nil {
@@ -468,19 +515,27 @@ func (p *ChatProxy) Stream(ctx context.Context, w http.ResponseWriter, params St
 				Estimated: estimated,
 			})
 		}
+		report(UpstreamOutcome{Success: true, StatusCode: resp.StatusCode})
 		releaseBeforeTerminal()
-		finishReason := translator.finishReason()
+		finishReason := parser.FinishReason()
 		_ = sseWriter.WriteEvent("done", sseDonePayload{Finish: finishReason})
 	}
 
 	for {
 		select {
 		case <-ctx.Done():
+			report(UpstreamOutcome{Success: false, StatusCode: 499, Retryable: false, ErrReason: "client_canceled"})
 			return nil
 
 		case <-heartbeatC:
 			// Keepalive comment ONLY; MUST NOT reset deadlineTimer!
 			if err := sseWriter.WriteKeepalive(); err != nil {
+				report(UpstreamOutcome{
+					Success:    false,
+					StatusCode: resp.StatusCode,
+					Retryable:  false,
+					ErrReason:  "downstream_write_error",
+				})
 				return nil
 			}
 
@@ -489,6 +544,12 @@ func (p *ChatProxy) Stream(ctx context.Context, w http.ResponseWriter, params St
 			if !firstEventSeen {
 				reason = "upstream_first_event_timeout"
 			}
+			report(UpstreamOutcome{
+				Success:    false,
+				StatusCode: http.StatusGatewayTimeout,
+				Retryable:  true,
+				ErrReason:  reason,
+			})
 			p.recordAudit(ctx, params, "error", reason)
 			releaseBeforeTerminal()
 			_ = sseWriter.WriteEvent("error", sseErrorPayload{
@@ -507,6 +568,12 @@ func (p *ChatProxy) Stream(ctx context.Context, w http.ResponseWriter, params St
 					emitCompletion()
 					return nil
 				}
+				report(UpstreamOutcome{
+					Success:    false,
+					StatusCode: resp.StatusCode,
+					Retryable:  true,
+					ErrReason:  "upstream_stream_read_error",
+				})
 				p.recordAudit(ctx, params, "error", "upstream_stream_read_error")
 				releaseBeforeTerminal()
 				_ = sseWriter.WriteEvent("error", sseErrorPayload{
@@ -525,9 +592,15 @@ func (p *ChatProxy) Stream(ctx context.Context, w http.ResponseWriter, params St
 				return nil
 			}
 
-			out, done, streamErr := translator.translate(res.ev)
+			out, done, streamErr := parser.Feed(res.ev)
 			if streamErr {
 				// Terminal sanitized error; NEVER emit `done`, NEVER leak upstream text.
+				report(UpstreamOutcome{
+					Success:    false,
+					StatusCode: resp.StatusCode,
+					Retryable:  false,
+					ErrReason:  "upstream_stream_error",
+				})
 				p.recordAudit(ctx, params, "error", "upstream_stream_error")
 				releaseBeforeTerminal()
 				_ = sseWriter.WriteEvent("error", sseErrorPayload{
@@ -543,11 +616,23 @@ func (p *ChatProxy) Stream(ctx context.Context, w http.ResponseWriter, params St
 				}
 				outputTextLen += utf8.RuneCountInString(delta)
 				if err := sseWriter.WriteEvent("delta", sseDeltaPayload{Text: delta}); err != nil {
+					report(UpstreamOutcome{
+						Success:    false,
+						StatusCode: resp.StatusCode,
+						Retryable:  false,
+						ErrReason:  "downstream_write_error",
+					})
 					return nil
 				}
 			}
 			for _, tc := range out.toolCalls {
 				if err := sseWriter.WriteEvent("tool_call", tc); err != nil {
+					report(UpstreamOutcome{
+						Success:    false,
+						StatusCode: resp.StatusCode,
+						Retryable:  false,
+						ErrReason:  "downstream_write_error",
+					})
 					return nil
 				}
 			}
@@ -570,557 +655,6 @@ func (p *ChatProxy) recordAudit(ctx context.Context, params StreamParams, decisi
 		Decision:  decision,
 		Reason:    reason,
 	})
-}
-
-func resolveChatEndpointURL(rawURL, protocol string, allowPrivate bool) (string, error) {
-	u, err := ssrf.ValidateURL(rawURL, allowPrivate)
-	if err != nil {
-		return "", err
-	}
-	trimmedPath := strings.TrimRight(u.Path, "/")
-	switch protocol {
-	case ProtocolOpenAICompletions:
-		if strings.HasSuffix(trimmedPath, "/chat/completions") {
-			// already full endpoint
-		} else if strings.HasSuffix(trimmedPath, "/v1") {
-			u.Path = trimmedPath + "/chat/completions"
-		} else if trimmedPath == "" {
-			u.Path = "/v1/chat/completions"
-		}
-	case ProtocolOpenAIResponses:
-		if strings.HasSuffix(trimmedPath, "/responses") {
-			// already full endpoint
-		} else if strings.HasSuffix(trimmedPath, "/v1") {
-			u.Path = trimmedPath + "/responses"
-		} else if trimmedPath == "" {
-			u.Path = "/v1/responses"
-		}
-	case ProtocolAnthropicMessages:
-		if strings.HasSuffix(trimmedPath, "/messages") {
-			// already full endpoint
-		} else if strings.HasSuffix(trimmedPath, "/v1") {
-			u.Path = trimmedPath + "/messages"
-		} else if trimmedPath == "" {
-			u.Path = "/v1/messages"
-		}
-	}
-	return u.String(), nil
-}
-
-func applyUpstreamHeaders(req *http.Request, protocol string, target UpstreamTarget) {
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "text/event-stream")
-	if target.APIKey != "" {
-		if target.AuthHeader != "" {
-			req.Header.Set(target.AuthHeader, target.APIKey)
-		} else if protocol == ProtocolAnthropicMessages {
-			req.Header.Set("x-api-key", target.APIKey)
-		} else {
-			req.Header.Set("Authorization", "Bearer "+target.APIKey)
-		}
-	}
-	if protocol == ProtocolAnthropicMessages {
-		req.Header.Set("anthropic-version", defaultAnthropicVersion)
-	}
-	for k, v := range target.ExtraHeaders {
-		if strings.TrimSpace(k) != "" {
-			req.Header.Set(k, v)
-		}
-	}
-}
-
-func buildUpstreamChatBody(req ChatRequest, modelOverride string) ([]byte, error) {
-	model := req.Model
-	if strings.TrimSpace(modelOverride) != "" {
-		model = modelOverride
-	}
-
-	payload := map[string]any{
-		"model":  model,
-		"stream": true,
-	}
-
-	switch req.Protocol {
-	case ProtocolOpenAICompletions:
-		payload["messages"] = req.Messages
-		payload["stream_options"] = map[string]any{"include_usage": true}
-		if req.MaxOutputTokens > 0 {
-			payload["max_tokens"] = req.MaxOutputTokens
-		}
-	case ProtocolOpenAIResponses:
-		payload["input"] = req.Messages
-		if req.MaxOutputTokens > 0 {
-			payload["max_output_tokens"] = req.MaxOutputTokens
-		}
-	case ProtocolAnthropicMessages:
-		var systemParts []string
-		nonSystem := make([]json.RawMessage, 0, len(req.Messages))
-		for _, rawMsg := range req.Messages {
-			var probe struct {
-				Role    string          `json:"role"`
-				Content json.RawMessage `json:"content"`
-			}
-			if err := json.Unmarshal(rawMsg, &probe); err == nil && probe.Role == "system" {
-				var text string
-				if err := json.Unmarshal(probe.Content, &text); err == nil && text != "" {
-					systemParts = append(systemParts, text)
-					continue
-				}
-			}
-			nonSystem = append(nonSystem, rawMsg)
-		}
-		payload["messages"] = nonSystem
-		if len(req.System) > 0 {
-			payload["system"] = req.System
-		} else if len(systemParts) > 0 {
-			payload["system"] = strings.Join(systemParts, "\n\n")
-		}
-		maxTok := req.MaxOutputTokens
-		if maxTok <= 0 {
-			maxTok = defaultAnthropicMaxTok
-		}
-		payload["max_tokens"] = maxTok
-	}
-
-	if len(req.Tools) > 0 {
-		payload["tools"] = req.Tools
-	}
-	if len(req.ToolChoice) > 0 && string(req.ToolChoice) != "null" {
-		payload["tool_choice"] = req.ToolChoice
-	}
-	if req.Temperature != nil {
-		payload["temperature"] = *req.Temperature
-	}
-
-	return json.Marshal(payload)
-}
-
-// protocolTranslator normalizes SSE chunks from OpenAI Completions, OpenAI Responses,
-// and Anthropic Messages into unified Yunong SSE events.
-type protocolTranslator struct {
-	protocol     string
-	tokensIn     int
-	tokensOut    int
-	hasUsage     bool
-	finish       string
-	emittedTools bool
-	pendingTools map[int]*toolAccumulator
-}
-
-type toolAccumulator struct {
-	index   int
-	id      string
-	name    string
-	argsBuf strings.Builder
-	emitted bool
-}
-
-type translatedChunk struct {
-	deltas    []string
-	toolCalls []sseToolCallPayload
-}
-
-func newProtocolTranslator(protocol string) *protocolTranslator {
-	return &protocolTranslator{
-		protocol:     protocol,
-		pendingTools: make(map[int]*toolAccumulator),
-	}
-}
-
-func (t *protocolTranslator) translate(ev SSEEvent) (out translatedChunk, done bool, isError bool) {
-	data := strings.TrimSpace(ev.Data)
-	if data == "" {
-		return out, false, false
-	}
-
-	// Universal mid-stream error detection (covers OpenAI {"error": {...}}, Anthropic event: error, etc.).
-	if strings.EqualFold(ev.Event, "error") || strings.EqualFold(ev.Event, "response.failed") {
-		return out, false, true
-	}
-	var errProbe struct {
-		Error json.RawMessage `json:"error"`
-		Type  string          `json:"type"`
-	}
-	if err := json.Unmarshal([]byte(data), &errProbe); err != nil {
-		// Malformed non-JSON data chunk mid-stream is treated as upstream error.
-		return out, false, true
-	}
-	if len(errProbe.Error) > 0 && string(errProbe.Error) != "null" {
-		return out, false, true
-	}
-	if errProbe.Type == "error" || errProbe.Type == "response.failed" {
-		return out, false, true
-	}
-
-	switch t.protocol {
-	case ProtocolOpenAICompletions:
-		return t.translateOpenAICompletions([]byte(data))
-	case ProtocolOpenAIResponses:
-		return t.translateOpenAIResponses(ev.Event, []byte(data))
-	case ProtocolAnthropicMessages:
-		return t.translateAnthropic(ev.Event, []byte(data))
-	default:
-		return out, false, true
-	}
-}
-
-func (t *protocolTranslator) translateOpenAICompletions(raw []byte) (out translatedChunk, done bool, isError bool) {
-	var chunk struct {
-		Choices []struct {
-			Delta struct {
-				Content   string `json:"content"`
-				ToolCalls []struct {
-					Index    int    `json:"index"`
-					ID       string `json:"id"`
-					Function struct {
-						Name      string `json:"name"`
-						Arguments string `json:"arguments"`
-					} `json:"function"`
-				} `json:"tool_calls"`
-			} `json:"delta"`
-			FinishReason *string `json:"finish_reason"`
-		} `json:"choices"`
-		Usage *struct {
-			PromptTokens     int `json:"prompt_tokens"`
-			CompletionTokens int `json:"completion_tokens"`
-		} `json:"usage"`
-	}
-	if err := json.Unmarshal(raw, &chunk); err != nil {
-		return out, false, false
-	}
-
-	if chunk.Usage != nil {
-		t.mergeUsage(chunk.Usage.PromptTokens, chunk.Usage.CompletionTokens)
-	}
-
-	for _, choice := range chunk.Choices {
-		if choice.Delta.Content != "" {
-			out.deltas = append(out.deltas, choice.Delta.Content)
-		}
-		for _, tc := range choice.Delta.ToolCalls {
-			acc := t.getOrCreateTool(tc.Index)
-			if tc.ID != "" {
-				acc.id = tc.ID
-			}
-			if tc.Function.Name != "" {
-				acc.name = tc.Function.Name
-			}
-			if tc.Function.Arguments != "" {
-				acc.argsBuf.WriteString(tc.Function.Arguments)
-			}
-		}
-		if choice.FinishReason != nil && *choice.FinishReason != "" {
-			t.finish = normalizeFinishReason(*choice.FinishReason)
-			if t.finish == "tool_calls" {
-				out.toolCalls = append(out.toolCalls, t.flushPendingToolCalls()...)
-			}
-		}
-	}
-
-	return out, false, false
-}
-
-func (t *protocolTranslator) translateOpenAIResponses(eventName string, raw []byte) (out translatedChunk, done bool, isError bool) {
-	var frame struct {
-		Type        string `json:"type"`
-		Delta       string `json:"delta"`
-		OutputIndex int    `json:"output_index"`
-		ItemID      string `json:"item_id"`
-		Arguments   string `json:"arguments"`
-		Item        *struct {
-			Type      string `json:"type"`
-			ID        string `json:"id"`
-			CallID    string `json:"call_id"`
-			Name      string `json:"name"`
-			Arguments string `json:"arguments"`
-		} `json:"item"`
-		Response *struct {
-			Status            string `json:"status"`
-			IncompleteDetails *struct {
-				Reason string `json:"reason"`
-			} `json:"incomplete_details"`
-			Usage *struct {
-				InputTokens  int `json:"input_tokens"`
-				OutputTokens int `json:"output_tokens"`
-			} `json:"usage"`
-		} `json:"response"`
-	}
-	if err := json.Unmarshal(raw, &frame); err != nil {
-		return out, false, false
-	}
-
-	evType := frame.Type
-	if evType == "" {
-		evType = eventName
-	}
-
-	switch evType {
-	case "response.output_text.delta":
-		if frame.Delta != "" {
-			out.deltas = append(out.deltas, frame.Delta)
-		}
-	case "response.output_item.added":
-		if frame.Item != nil && frame.Item.Type == "function_call" {
-			acc := t.getOrCreateTool(frame.OutputIndex)
-			if frame.Item.CallID != "" {
-				acc.id = frame.Item.CallID
-			} else if frame.Item.ID != "" {
-				acc.id = frame.Item.ID
-			}
-			if frame.Item.Name != "" {
-				acc.name = frame.Item.Name
-			}
-			if frame.Item.Arguments != "" {
-				acc.argsBuf.WriteString(frame.Item.Arguments)
-			}
-		}
-	case "response.function_call_arguments.delta":
-		if frame.Delta != "" {
-			acc := t.getOrCreateTool(frame.OutputIndex)
-			if acc.id == "" && frame.ItemID != "" {
-				acc.id = frame.ItemID
-			}
-			acc.argsBuf.WriteString(frame.Delta)
-		}
-	case "response.function_call_arguments.done":
-		acc := t.getOrCreateTool(frame.OutputIndex)
-		if frame.Arguments != "" && acc.argsBuf.Len() == 0 {
-			acc.argsBuf.WriteString(frame.Arguments)
-		}
-		if tc, ok := t.emitTool(acc); ok {
-			out.toolCalls = append(out.toolCalls, tc)
-		}
-	case "response.output_item.done":
-		if frame.Item != nil && frame.Item.Type == "function_call" {
-			acc := t.getOrCreateTool(frame.OutputIndex)
-			if acc.id == "" {
-				if frame.Item.CallID != "" {
-					acc.id = frame.Item.CallID
-				} else {
-					acc.id = frame.Item.ID
-				}
-			}
-			if acc.name == "" {
-				acc.name = frame.Item.Name
-			}
-			if acc.argsBuf.Len() == 0 && frame.Item.Arguments != "" {
-				acc.argsBuf.WriteString(frame.Item.Arguments)
-			}
-			if tc, ok := t.emitTool(acc); ok {
-				out.toolCalls = append(out.toolCalls, tc)
-			}
-		}
-	case "response.completed", "response.incomplete":
-		if frame.Response != nil {
-			if frame.Response.Usage != nil {
-				t.mergeUsage(frame.Response.Usage.InputTokens, frame.Response.Usage.OutputTokens)
-			}
-			if frame.Response.IncompleteDetails != nil && frame.Response.IncompleteDetails.Reason == "max_output_tokens" {
-				t.finish = "length"
-			}
-		}
-		out.toolCalls = append(out.toolCalls, t.flushPendingToolCalls()...)
-		if t.finish == "" {
-			if t.emittedTools {
-				t.finish = "tool_calls"
-			} else {
-				t.finish = "stop"
-			}
-		}
-		return out, true, false
-	}
-	return out, false, false
-}
-
-func (t *protocolTranslator) translateAnthropic(eventName string, raw []byte) (out translatedChunk, done bool, isError bool) {
-	var frame struct {
-		Type    string `json:"type"`
-		Index   int    `json:"index"`
-		Message *struct {
-			Usage *struct {
-				InputTokens  int `json:"input_tokens"`
-				OutputTokens int `json:"output_tokens"`
-			} `json:"usage"`
-		} `json:"message"`
-		ContentBlock *struct {
-			Type  string          `json:"type"`
-			ID    string          `json:"id"`
-			Name  string          `json:"name"`
-			Input json.RawMessage `json:"input"`
-		} `json:"content_block"`
-		Delta *struct {
-			Type        string `json:"type"`
-			Text        string `json:"text"`
-			PartialJSON string `json:"partial_json"`
-			StopReason  string `json:"stop_reason"`
-		} `json:"delta"`
-		Usage *struct {
-			InputTokens  int `json:"input_tokens"`
-			OutputTokens int `json:"output_tokens"`
-		} `json:"usage"`
-	}
-	if err := json.Unmarshal(raw, &frame); err != nil {
-		return out, false, false
-	}
-
-	evType := frame.Type
-	if evType == "" {
-		evType = eventName
-	}
-
-	switch evType {
-	case "message_start":
-		if frame.Message != nil && frame.Message.Usage != nil {
-			t.mergeUsage(frame.Message.Usage.InputTokens, frame.Message.Usage.OutputTokens)
-		}
-	case "content_block_start":
-		if frame.ContentBlock != nil && frame.ContentBlock.Type == "tool_use" {
-			acc := t.getOrCreateTool(frame.Index)
-			acc.id = frame.ContentBlock.ID
-			acc.name = frame.ContentBlock.Name
-			if len(frame.ContentBlock.Input) > 0 && string(frame.ContentBlock.Input) != "{}" && string(frame.ContentBlock.Input) != "null" {
-				acc.argsBuf.Write(frame.ContentBlock.Input)
-			}
-		}
-	case "content_block_delta":
-		if frame.Delta != nil {
-			switch frame.Delta.Type {
-			case "text_delta":
-				if frame.Delta.Text != "" {
-					out.deltas = append(out.deltas, frame.Delta.Text)
-				}
-			case "input_json_delta":
-				if frame.Delta.PartialJSON != "" {
-					acc := t.getOrCreateTool(frame.Index)
-					acc.argsBuf.WriteString(frame.Delta.PartialJSON)
-				}
-			}
-		}
-	case "content_block_stop":
-		if acc, ok := t.pendingTools[frame.Index]; ok {
-			if tc, emitted := t.emitTool(acc); emitted {
-				out.toolCalls = append(out.toolCalls, tc)
-			}
-		}
-	case "message_delta":
-		if frame.Usage != nil {
-			t.mergeUsage(frame.Usage.InputTokens, frame.Usage.OutputTokens)
-		}
-		if frame.Delta != nil && frame.Delta.StopReason != "" {
-			t.finish = normalizeFinishReason(frame.Delta.StopReason)
-		}
-	case "message_stop":
-		out.toolCalls = append(out.toolCalls, t.flushPendingToolCalls()...)
-		return out, true, false
-	}
-	return out, false, false
-}
-
-func (t *protocolTranslator) getOrCreateTool(idx int) *toolAccumulator {
-	acc, ok := t.pendingTools[idx]
-	if !ok {
-		acc = &toolAccumulator{index: idx}
-		t.pendingTools[idx] = acc
-	}
-	return acc
-}
-
-func (t *protocolTranslator) emitTool(acc *toolAccumulator) (sseToolCallPayload, bool) {
-	if acc == nil || acc.emitted || acc.name == "" {
-		return sseToolCallPayload{}, false
-	}
-	acc.emitted = true
-	t.emittedTools = true
-
-	rawArgs := strings.TrimSpace(acc.argsBuf.String())
-	var argsJSON json.RawMessage
-	if rawArgs == "" {
-		argsJSON = json.RawMessage(`{}`)
-	} else if json.Valid([]byte(rawArgs)) {
-		argsJSON = json.RawMessage(rawArgs)
-	} else {
-		quoted, _ := json.Marshal(rawArgs)
-		argsJSON = json.RawMessage(quoted)
-	}
-
-	idx := acc.index
-	return sseToolCallPayload{
-		ID:        acc.id,
-		Name:      acc.name,
-		Arguments: argsJSON,
-		Index:     &idx,
-	}, true
-}
-
-func (t *protocolTranslator) flushPendingToolCalls() []sseToolCallPayload {
-	if len(t.pendingTools) == 0 {
-		return nil
-	}
-	indices := make([]int, 0, len(t.pendingTools))
-	for idx := range t.pendingTools {
-		indices = append(indices, idx)
-	}
-	sort.Ints(indices)
-
-	var out []sseToolCallPayload
-	for _, idx := range indices {
-		if tc, ok := t.emitTool(t.pendingTools[idx]); ok {
-			out = append(out, tc)
-		}
-	}
-	return out
-}
-
-func (t *protocolTranslator) mergeUsage(in, out int) {
-	if in > 0 || out > 0 {
-		t.hasUsage = true
-	}
-	if in > t.tokensIn {
-		t.tokensIn = in
-	}
-	if out > t.tokensOut {
-		t.tokensOut = out
-	}
-}
-
-func (t *protocolTranslator) finalizeUsage(estimatedInput, outputRunes int) (tokensIn, tokensOut int, estimated bool) {
-	if t.hasUsage {
-		return t.tokensIn, t.tokensOut, false
-	}
-	estOut := 0
-	if outputRunes > 0 {
-		estOut = (outputRunes + 3) / 4
-		if estOut < 1 {
-			estOut = 1
-		}
-	}
-	if estimatedInput < 0 {
-		estimatedInput = 0
-	}
-	return estimatedInput, estOut, true
-}
-
-func (t *protocolTranslator) finishReason() string {
-	if t.finish != "" {
-		return t.finish
-	}
-	if t.emittedTools {
-		return "tool_calls"
-	}
-	return "stop"
-}
-
-func normalizeFinishReason(raw string) string {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "stop", "end_turn", "stop_sequence", "completed":
-		return "stop"
-	case "length", "max_tokens", "max_output_tokens":
-		return "length"
-	case "tool_calls", "tool_use", "function_call":
-		return "tool_calls"
-	default:
-		return "stop"
-	}
 }
 
 func resetTimer(t *time.Timer, d time.Duration) {

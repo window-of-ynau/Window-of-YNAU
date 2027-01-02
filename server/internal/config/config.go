@@ -61,6 +61,14 @@ type Config struct {
 	UpstreamResponsesKey   string
 	UpstreamMessagesURL    string
 	UpstreamMessagesKey    string
+	UpstreamGeminiURL      string
+	UpstreamGeminiKey      string
+	UpstreamEmbeddingURL   string
+	UpstreamEmbeddingKey   string
+	UpstreamEmbeddingModel string
+	UpstreamRerankURL      string
+	UpstreamRerankKey      string
+	UpstreamRerankModel    string
 	AllowPrivateUpstream   bool
 
 	UpstreamConnectTimeout    time.Duration
@@ -158,6 +166,14 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 	cfg.UpstreamResponsesKey = get("UPSTREAM_RESPONSES_KEY")
 	cfg.UpstreamMessagesURL = get("UPSTREAM_MESSAGES_URL")
 	cfg.UpstreamMessagesKey = get("UPSTREAM_MESSAGES_KEY")
+	cfg.UpstreamGeminiURL = get("UPSTREAM_GEMINI_URL")
+	cfg.UpstreamGeminiKey = get("UPSTREAM_GEMINI_KEY")
+	cfg.UpstreamEmbeddingURL = get("UPSTREAM_EMBEDDING_URL")
+	cfg.UpstreamEmbeddingKey = get("UPSTREAM_EMBEDDING_KEY")
+	cfg.UpstreamEmbeddingModel = get("UPSTREAM_EMBEDDING_MODEL")
+	cfg.UpstreamRerankURL = get("UPSTREAM_RERANK_URL")
+	cfg.UpstreamRerankKey = get("UPSTREAM_RERANK_KEY")
+	cfg.UpstreamRerankModel = get("UPSTREAM_RERANK_MODEL")
 	if cfg.AllowPrivateUpstream, err = parseBoolEnv(get("YUNONG_ALLOW_PRIVATE_UPSTREAM"), false, "YUNONG_ALLOW_PRIVATE_UPSTREAM"); err != nil {
 		return Config{}, err
 	}
@@ -322,6 +338,9 @@ func (c Config) ResolveUpstream(protocol string) (baseURL, apiKey string) {
 	case "anthropic_messages", "messages", "anthropic":
 		baseURL = firstNonEmpty(c.UpstreamMessagesURL, c.UpstreamBaseURL)
 		apiKey = firstNonEmpty(c.UpstreamMessagesKey, c.UpstreamAPIKey)
+	case "gemini_generate", "gemini", "google_gemini":
+		baseURL = firstNonEmpty(c.UpstreamGeminiURL, c.UpstreamBaseURL)
+		apiKey = firstNonEmpty(c.UpstreamGeminiKey, c.UpstreamAPIKey)
 	default:
 		baseURL = c.UpstreamBaseURL
 		apiKey = c.UpstreamAPIKey
@@ -343,6 +362,14 @@ func (c Config) LogValue() slog.Value {
 		slog.Int("concurrency_queue_ms", c.ConcurrencyQueueMS),
 		slog.Int("max_input_tokens", c.MaxInputTokens),
 		slog.Bool("allow_private_upstream", c.AllowPrivateUpstream),
+		slog.Bool("upstream_gemini_configured", c.UpstreamGeminiURL != ""),
+		slog.String("upstream_gemini_key", redactSecret(c.UpstreamGeminiKey)),
+		slog.Bool("upstream_embedding_configured", c.UpstreamEmbeddingURL != ""),
+		slog.String("upstream_embedding_model", c.UpstreamEmbeddingModel),
+		slog.String("upstream_embedding_key", redactSecret(c.UpstreamEmbeddingKey)),
+		slog.Bool("upstream_rerank_configured", c.UpstreamRerankURL != ""),
+		slog.String("upstream_rerank_model", c.UpstreamRerankModel),
+		slog.String("upstream_rerank_key", redactSecret(c.UpstreamRerankKey)),
 		slog.String("search_provider", c.SearchProvider),
 		slog.Int("usage_sample_percent", c.UsageSamplePercent),
 		slog.Bool("sample_salt_set", c.SampleSalt != ""),
@@ -549,4 +576,11 @@ func firstNonEmpty(values ...string) string {
 		}
 	}
 	return ""
+}
+
+func redactSecret(s string) string {
+	if strings.TrimSpace(s) == "" {
+		return ""
+	}
+	return "[REDACTED]"
 }
