@@ -64,6 +64,8 @@ type SearchProxyConfig struct {
 	Provider     string       // "tavily", "brave", "serper", or "mock"
 	APIKey       string       // server-side secret; NEVER leaves the server or appears in errors/logs
 	BaseURL      string       // optional override (required for "mock")
+	UserAgent    string       // optional User-Agent applied if not already set on request
+	MaxAttempts  int          // pre-header failover attempts, clamped to [1, 4] (default 1)
 	Timeout      time.Duration
 	AllowPrivate bool         // ONLY for local E2E / unit tests; false in production
 	HTTPClient   *http.Client // optional custom client
@@ -83,6 +85,7 @@ func NewSearchProxy(cfg SearchProxyConfig) *SearchProxy {
 	if cfg.Timeout <= 0 {
 		cfg.Timeout = defaultSearchTimeout
 	}
+	cfg.MaxAttempts = clampMaxAttempts(cfg.MaxAttempts)
 
 	pool := cfg.Pool
 	if pool == nil && (cfg.Provider != "" || strings.TrimSpace(cfg.BaseURL) != "") {
@@ -128,15 +131,38 @@ func (p *SearchProxy) Search(ctx context.Context, userID, requestID string, req 
 	}
 
 	maxRes := clampSearchMaxResults(req.MaxResults)
+	maxAttempts := clampMaxAttempts(p.cfg.MaxAttempts)
+	var lastErr *ProxyError
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		if ctx.Err() != nil {
+			if lastErr != nil {
+				return nil, lastErr
+			}
+			p.recordAudit(ctx, userID, requestID, "error", "client_canceled")
+			return nil, &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgSearchError}
+		}
+		res, perr, retryable := p.searchOnce(ctx, userID, requestID, query, maxRes, attempt)
+		if perr == nil {
+			return res, nil
+		}
+		lastErr = perr
+		if !retryable || attempt >= maxAttempts || ctx.Err() != nil {
+			return nil, lastErr
+		}
+	}
+	return nil, lastErr
+}
 
+func (p *SearchProxy) searchOnce(ctx context.Context, userID, requestID, query string, maxRes, attempt int) (*SearchResponse, *ProxyError, bool) {
 	lease, err := p.pool.Acquire(ctx, UpstreamRequest{
-		Kind:     UpstreamSearch,
-		Protocol: p.cfg.Provider,
-		Attempt:  1,
+		Kind:      UpstreamSearch,
+		Protocol:  p.cfg.Provider,
+		Attempt:   attempt,
+		RequestID: requestID,
 	})
 	if err != nil {
 		p.recordAudit(ctx, userID, requestID, "error", "search_upstream_resolve_failed")
-		return nil, &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgSearchError}
+		return nil, &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgSearchError}, false
 	}
 
 	start := time.Now()
@@ -158,8 +184,9 @@ func (p *SearchProxy) Search(ctx context.Context, userID, requestID string, req 
 	if err != nil {
 		report(UpstreamOutcome{Success: false, Retryable: false, ErrReason: "search_build_request_failed"})
 		p.recordAudit(ctx, userID, requestID, "error", "search_build_request_failed")
-		return nil, &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgSearchError}
+		return nil, &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgSearchError}, false
 	}
+	applyUserAgentHeader(httpReq, p.cfg.UserAgent)
 
 	resp, err := p.client.Do(httpReq)
 	if err != nil {
@@ -171,29 +198,41 @@ func (p *SearchProxy) Search(ctx context.Context, userID, requestID string, req 
 				ErrReason:  "search_upstream_timeout",
 			})
 			p.recordAudit(ctx, userID, requestID, "error", "search_upstream_timeout")
-			return nil, &ProxyError{Status: http.StatusGatewayTimeout, Code: ErrCodeUpstreamTimeout, Message: PublicMsgSearchTimeout}
+			return nil, &ProxyError{Status: http.StatusGatewayTimeout, Code: ErrCodeUpstreamTimeout, Message: PublicMsgSearchTimeout}, true
 		}
 		if ctx.Err() != nil {
 			report(UpstreamOutcome{Success: false, StatusCode: 499, Retryable: false, ErrReason: "client_canceled"})
 			p.recordAudit(ctx, userID, requestID, "error", "client_canceled")
-			return nil, &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgSearchError}
+			return nil, &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgSearchError}, false
 		}
 		report(UpstreamOutcome{Success: false, Retryable: true, ErrReason: "search_upstream_connect_error"})
 		p.recordAudit(ctx, userID, requestID, "error", "search_upstream_connect_error")
-		return nil, &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgSearchError}
+		return nil, &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgSearchError}, true
 	}
 	defer resp.Body.Close()
 
+	servedProvider, servedModel := extractMagpieAttribution(resp)
+	reportWithAttribution := func(outcome UpstreamOutcome) {
+		if outcome.ServedProvider == "" {
+			outcome.ServedProvider = servedProvider
+		}
+		if outcome.ServedModel == "" {
+			outcome.ServedModel = servedModel
+		}
+		report(outcome)
+	}
+
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		reason := fmt.Sprintf("search_upstream_http_%d", resp.StatusCode)
-		report(UpstreamOutcome{
+		retryable := isRetryableStatus(resp.StatusCode)
+		reportWithAttribution(UpstreamOutcome{
 			Success:    false,
 			StatusCode: resp.StatusCode,
-			Retryable:  isRetryableStatus(resp.StatusCode),
+			Retryable:  retryable,
 			ErrReason:  reason,
 		})
 		p.recordAudit(ctx, userID, requestID, "error", reason)
-		return nil, &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgSearchError}
+		return nil, &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgSearchError}, retryable
 	}
 
 	rawBody, err := ssrf.ReadBodyLimited(resp.Body, maxSearchResponseBytes)
@@ -202,36 +241,36 @@ func (p *SearchProxy) Search(ctx context.Context, userID, requestID string, req 
 		if errors.Is(err, ssrf.ErrBodyTooLarge) {
 			reason = "search_upstream_body_too_large"
 		}
-		report(UpstreamOutcome{
+		reportWithAttribution(UpstreamOutcome{
 			Success:    false,
 			StatusCode: resp.StatusCode,
 			Retryable:  false,
 			ErrReason:  reason,
 		})
 		p.recordAudit(ctx, userID, requestID, "error", reason)
-		return nil, &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgSearchError}
+		return nil, &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgSearchError}, false
 	}
 
 	hits, err := p.parseResponse(provider, rawBody, maxRes)
 	if err != nil {
-		report(UpstreamOutcome{
+		reportWithAttribution(UpstreamOutcome{
 			Success:    false,
 			StatusCode: resp.StatusCode,
 			Retryable:  false,
 			ErrReason:  "search_upstream_parse_error",
 		})
 		p.recordAudit(ctx, userID, requestID, "error", "search_upstream_parse_error")
-		return nil, &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgSearchError}
+		return nil, &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgSearchError}, false
 	}
 	if hits == nil {
 		hits = make([]SearchHit, 0)
 	}
 
-	report(UpstreamOutcome{Success: true, StatusCode: resp.StatusCode})
+	reportWithAttribution(UpstreamOutcome{Success: true, StatusCode: resp.StatusCode})
 	return &SearchResponse{
 		Provider: provider,
 		Results:  hits,
-	}, nil
+	}, nil, false
 }
 
 func (p *SearchProxy) buildRequest(ctx context.Context, provider string, target UpstreamTarget, query string, maxResults int) (*http.Request, error) {

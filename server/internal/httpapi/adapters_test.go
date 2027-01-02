@@ -89,3 +89,76 @@ func TestNewDefaultDependencies_WiresOptionalEmbedderAndReranker(t *testing.T) {
 		t.Fatal("expected Reranker to be initialized when UPSTREAM_RERANK_URL is set")
 	}
 }
+
+func TestConfigUpstreamPool_GatewayFallbackAndOverridePrecedence(t *testing.T) {
+	cfg, err := config.LoadFromEnv(func(k string) string {
+		switch k {
+		case "UPSTREAM_GATEWAY_URL":
+			return "http://magpie-0:3425, http://magpie-1:3425"
+		case "UPSTREAM_GATEWAY_KEY":
+			return "sk-test-gateway"
+		case "UPSTREAM_COMPLETIONS_URL":
+			return "https://direct-comp.example"
+		case "UPSTREAM_COMPLETIONS_KEY":
+			return "sk-test-comp"
+		case "UPSTREAM_EMBEDDING_MODEL":
+			return "text-embedding-v4"
+		case "UPSTREAM_RERANK_MODEL":
+			return "bge-reranker-v2-m3"
+		default:
+			return ""
+		}
+	})
+	if err != nil {
+		t.Fatalf("LoadFromEnv: %v", err)
+	}
+
+	pool := NewConfigUpstreamPool(cfg)
+
+	// Override takes precedence over gateway.
+	compLease, err := pool.Acquire(context.Background(), proxy.UpstreamRequest{Kind: proxy.UpstreamChatCompletions, Attempt: 1})
+	if err != nil {
+		t.Fatalf("Acquire completions: %v", err)
+	}
+	if compLease.Target.URL != "https://direct-comp.example" || compLease.Target.APIKey != "sk-test-comp" {
+		t.Fatalf("expected direct completions override, got %+v", compLease.Target)
+	}
+
+	// Capabilities without dedicated override route to gateway-0 and gateway-1.
+	resp1, err := pool.Acquire(context.Background(), proxy.UpstreamRequest{Kind: proxy.UpstreamChatResponses, Attempt: 1, SessionID: "s1"})
+	if err != nil {
+		t.Fatalf("Acquire responses 1: %v", err)
+	}
+	if resp1.Target.URL != "http://magpie-0:3425" || resp1.Target.ChannelID != "gateway-0" || resp1.Target.APIKey != "sk-test-gateway" {
+		t.Fatalf("unexpected responses gateway-0 target: %+v", resp1.Target)
+	}
+	resp1.ReportOutcome(proxy.UpstreamOutcome{Success: false, StatusCode: 429, Retryable: true})
+
+	resp2, err := pool.Acquire(context.Background(), proxy.UpstreamRequest{Kind: proxy.UpstreamChatResponses, Attempt: 2, SessionID: "s1"})
+	if err != nil {
+		t.Fatalf("Acquire responses 2: %v", err)
+	}
+	if resp2.Target.URL != "http://magpie-1:3425" || resp2.Target.ChannelID != "gateway-1" {
+		t.Fatalf("expected failover to gateway-1, got %+v", resp2.Target)
+	}
+
+	// Embedding & Rerank also resolve via gateway when dedicated URLs are unset.
+	embLease, err := pool.Acquire(context.Background(), proxy.UpstreamRequest{Kind: proxy.UpstreamEmbedding, Attempt: 1})
+	if err != nil || embLease.Target.URL != "http://magpie-0:3425" || embLease.Target.UpstreamModel != "text-embedding-v4" {
+		t.Fatalf("unexpected embedding gateway target: %+v err=%v", embLease.Target, err)
+	}
+	rrLease, err := pool.Acquire(context.Background(), proxy.UpstreamRequest{Kind: proxy.UpstreamRerank, Attempt: 1})
+	if err != nil || rrLease.Target.URL != "http://magpie-0:3425" || rrLease.Target.UpstreamModel != "bge-reranker-v2-m3" {
+		t.Fatalf("unexpected rerank gateway target: %+v err=%v", rrLease.Target, err)
+	}
+
+	// NewDefaultDependencies initializes Embedder and Reranker when UPSTREAM_GATEWAY_URL is set.
+	deps, cleanup, err := NewDefaultDependencies(cfg, pg.NewMemoryStore(), nil)
+	if err != nil {
+		t.Fatalf("NewDefaultDependencies: %v", err)
+	}
+	defer func() { _ = cleanup(context.Background()) }()
+	if deps.Embedder == nil || deps.Reranker == nil {
+		t.Fatalf("expected Embedder and Reranker initialized via gateway URL")
+	}
+}

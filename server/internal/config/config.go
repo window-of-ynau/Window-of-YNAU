@@ -53,23 +53,27 @@ type Config struct {
 	ConcurrencyQueueMS int
 	MaxInputTokens     int
 
-	UpstreamBaseURL        string
-	UpstreamAPIKey         string
-	UpstreamCompletionsURL string
-	UpstreamCompletionsKey string
-	UpstreamResponsesURL   string
-	UpstreamResponsesKey   string
-	UpstreamMessagesURL    string
-	UpstreamMessagesKey    string
-	UpstreamGeminiURL      string
-	UpstreamGeminiKey      string
-	UpstreamEmbeddingURL   string
-	UpstreamEmbeddingKey   string
-	UpstreamEmbeddingModel string
-	UpstreamRerankURL      string
-	UpstreamRerankKey      string
-	UpstreamRerankModel    string
-	AllowPrivateUpstream   bool
+	UpstreamBaseURL           string
+	UpstreamAPIKey            string
+	UpstreamCompletionsURL    string
+	UpstreamCompletionsKey    string
+	UpstreamResponsesURL      string
+	UpstreamResponsesKey      string
+	UpstreamMessagesURL       string
+	UpstreamMessagesKey       string
+	UpstreamGeminiURL         string
+	UpstreamGeminiKey         string
+	UpstreamEmbeddingURL      string
+	UpstreamEmbeddingKey      string
+	UpstreamEmbeddingModel    string
+	UpstreamRerankURL         string
+	UpstreamRerankKey         string
+	UpstreamRerankModel       string
+	UpstreamGatewayURLs       []string
+	UpstreamGatewayKey        string
+	UpstreamSendSessionHeader bool
+	UpstreamMaxAttempts       int
+	AllowPrivateUpstream      bool
 
 	UpstreamConnectTimeout    time.Duration
 	UpstreamFirstEventTimeout time.Duration
@@ -174,6 +178,18 @@ func LoadFromEnv(getenv func(string) string) (Config, error) {
 	cfg.UpstreamRerankURL = get("UPSTREAM_RERANK_URL")
 	cfg.UpstreamRerankKey = get("UPSTREAM_RERANK_KEY")
 	cfg.UpstreamRerankModel = get("UPSTREAM_RERANK_MODEL")
+	cfg.UpstreamGatewayURLs = parseCSV(get("UPSTREAM_GATEWAY_URL"))
+	cfg.UpstreamGatewayKey = get("UPSTREAM_GATEWAY_KEY")
+	if cfg.UpstreamSendSessionHeader, err = parseBoolEnv(get("UPSTREAM_SEND_SESSION_HEADER"), len(cfg.UpstreamGatewayURLs) > 0, "UPSTREAM_SEND_SESSION_HEADER"); err != nil {
+		return Config{}, err
+	}
+	defaultMaxAttempts := 1
+	if len(cfg.UpstreamGatewayURLs) > 1 {
+		defaultMaxAttempts = 2
+	}
+	if cfg.UpstreamMaxAttempts, err = parseIntEnv(get("UPSTREAM_MAX_ATTEMPTS"), defaultMaxAttempts, 1, 4, "UPSTREAM_MAX_ATTEMPTS"); err != nil {
+		return Config{}, err
+	}
 	if cfg.AllowPrivateUpstream, err = parseBoolEnv(get("YUNONG_ALLOW_PRIVATE_UPSTREAM"), false, "YUNONG_ALLOW_PRIVATE_UPSTREAM"); err != nil {
 		return Config{}, err
 	}
@@ -326,24 +342,35 @@ func MatchAllowedModel(allowed []string, allowAny bool, model string) bool {
 	return false
 }
 
+func (c Config) firstGatewayURL() string {
+	for _, u := range c.UpstreamGatewayURLs {
+		if trimmed := strings.TrimSpace(u); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
+}
+
 // ResolveUpstream returns the effective (baseURL, apiKey) pair for the given protocol.
 func (c Config) ResolveUpstream(protocol string) (baseURL, apiKey string) {
+	gatewayURL := c.firstGatewayURL()
+	gatewayKey := c.UpstreamGatewayKey
 	switch strings.ToLower(strings.TrimSpace(protocol)) {
 	case "openai_completions", "completions":
-		baseURL = firstNonEmpty(c.UpstreamCompletionsURL, c.UpstreamBaseURL)
-		apiKey = firstNonEmpty(c.UpstreamCompletionsKey, c.UpstreamAPIKey)
+		baseURL = firstNonEmpty(c.UpstreamCompletionsURL, c.UpstreamBaseURL, gatewayURL)
+		apiKey = firstNonEmpty(c.UpstreamCompletionsKey, c.UpstreamAPIKey, gatewayKey)
 	case "openai_responses", "responses":
-		baseURL = firstNonEmpty(c.UpstreamResponsesURL, c.UpstreamBaseURL)
-		apiKey = firstNonEmpty(c.UpstreamResponsesKey, c.UpstreamAPIKey)
+		baseURL = firstNonEmpty(c.UpstreamResponsesURL, c.UpstreamBaseURL, gatewayURL)
+		apiKey = firstNonEmpty(c.UpstreamResponsesKey, c.UpstreamAPIKey, gatewayKey)
 	case "anthropic_messages", "messages", "anthropic":
-		baseURL = firstNonEmpty(c.UpstreamMessagesURL, c.UpstreamBaseURL)
-		apiKey = firstNonEmpty(c.UpstreamMessagesKey, c.UpstreamAPIKey)
+		baseURL = firstNonEmpty(c.UpstreamMessagesURL, c.UpstreamBaseURL, gatewayURL)
+		apiKey = firstNonEmpty(c.UpstreamMessagesKey, c.UpstreamAPIKey, gatewayKey)
 	case "gemini_generate", "gemini", "google_gemini":
-		baseURL = firstNonEmpty(c.UpstreamGeminiURL, c.UpstreamBaseURL)
-		apiKey = firstNonEmpty(c.UpstreamGeminiKey, c.UpstreamAPIKey)
+		baseURL = firstNonEmpty(c.UpstreamGeminiURL, c.UpstreamBaseURL, gatewayURL)
+		apiKey = firstNonEmpty(c.UpstreamGeminiKey, c.UpstreamAPIKey, gatewayKey)
 	default:
-		baseURL = c.UpstreamBaseURL
-		apiKey = c.UpstreamAPIKey
+		baseURL = firstNonEmpty(c.UpstreamBaseURL, gatewayURL)
+		apiKey = firstNonEmpty(c.UpstreamAPIKey, gatewayKey)
 	}
 	return baseURL, apiKey
 }
@@ -370,6 +397,10 @@ func (c Config) LogValue() slog.Value {
 		slog.Bool("upstream_rerank_configured", c.UpstreamRerankURL != ""),
 		slog.String("upstream_rerank_model", c.UpstreamRerankModel),
 		slog.String("upstream_rerank_key", redactSecret(c.UpstreamRerankKey)),
+		slog.Int("upstream_gateway_count", len(c.UpstreamGatewayURLs)),
+		slog.String("upstream_gateway_key", redactSecret(c.UpstreamGatewayKey)),
+		slog.Bool("upstream_send_session_header", c.UpstreamSendSessionHeader),
+		slog.Int("upstream_max_attempts", c.UpstreamMaxAttempts),
 		slog.String("search_provider", c.SearchProvider),
 		slog.Int("usage_sample_percent", c.UsageSamplePercent),
 		slog.Bool("sample_salt_set", c.SampleSalt != ""),

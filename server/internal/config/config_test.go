@@ -291,10 +291,12 @@ func TestUpstreamResolutionAndTrustedProxies(t *testing.T) {
 func TestLogValueRedactsSecrets(t *testing.T) {
 	cfg, err := LoadFromEnv(mapEnv(map[string]string{
 		"DATABASE_URL":           "postgres://secretuser:secretpass@db:5432/yn",
-		"UPSTREAM_API_KEY":       "sk-super-secret-key",
+		"UPSTREAM_API_KEY":       "sk-test-super-secret-key",
 		"UPSTREAM_GEMINI_KEY":    "AIza-gemini-secret-999",
-		"UPSTREAM_EMBEDDING_KEY": "sk-embedding-secret-888",
-		"UPSTREAM_RERANK_KEY":    "sk-rerank-secret-777",
+		"UPSTREAM_EMBEDDING_KEY": "sk-test-embedding-secret-888",
+		"UPSTREAM_RERANK_KEY":    "sk-test-rerank-secret-777",
+		"UPSTREAM_GATEWAY_URL":   "http://magpie-a:3425, http://magpie-b:3425",
+		"UPSTREAM_GATEWAY_KEY":   "sk-test-gateway-secret-666",
 		"ADMIN_TOKEN":            "adm-super-secret",
 		"YUNONG_SAMPLE_SALT":     "4f3a9c1e7b2d8065af19c4e3b7d2508f6a1c9e4d3b7f2058c6a92e1d4b7f3085",
 		"SEARCH_UPSTREAM_KEY":    "tvly-secret",
@@ -308,10 +310,11 @@ func TestLogValueRedactsSecrets(t *testing.T) {
 	logged := buf.String()
 	for _, secret := range []string{
 		"secretpass",
-		"sk-super-secret-key",
+		"sk-test-super-secret-key",
 		"AIza-gemini-secret-999",
-		"sk-embedding-secret-888",
-		"sk-rerank-secret-777",
+		"sk-test-embedding-secret-888",
+		"sk-test-rerank-secret-777",
+		"sk-test-gateway-secret-666",
 		"adm-super-secret",
 		"4f3a9c1e7b2d8065",
 		"tvly-secret",
@@ -322,5 +325,99 @@ func TestLogValueRedactsSecrets(t *testing.T) {
 	}
 	if !strings.Contains(logged, "[REDACTED]") {
 		t.Fatalf("expected [REDACTED] markers in slog output: %s", logged)
+	}
+	for _, expected := range []string{
+		"upstream_gateway_count=2",
+		"upstream_send_session_header=true",
+		"upstream_max_attempts=2",
+	} {
+		if !strings.Contains(logged, expected) {
+			t.Fatalf("expected %q in slog output: %s", expected, logged)
+		}
+	}
+}
+
+func TestUpstreamGatewayConfigParsingAndPrecedence(t *testing.T) {
+	// Default without gateway.
+	emptyCfg, err := LoadFromEnv(mapEnv(nil))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(emptyCfg.UpstreamGatewayURLs) != 0 || emptyCfg.UpstreamSendSessionHeader || emptyCfg.UpstreamMaxAttempts != 1 {
+		t.Fatalf("unexpected defaults without gateway: urls=%v sendSession=%v maxAttempts=%d",
+			emptyCfg.UpstreamGatewayURLs, emptyCfg.UpstreamSendSessionHeader, emptyCfg.UpstreamMaxAttempts)
+	}
+
+	// Single gateway URL: SendSessionHeader defaults true, MaxAttempts defaults 1.
+	singleCfg, err := LoadFromEnv(mapEnv(map[string]string{
+		"UPSTREAM_GATEWAY_URL": " http://magpie:3425 , , ",
+		"UPSTREAM_GATEWAY_KEY": "sk-test-gw-1",
+	}))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(singleCfg.UpstreamGatewayURLs) != 1 || singleCfg.UpstreamGatewayURLs[0] != "http://magpie:3425" {
+		t.Fatalf("UpstreamGatewayURLs = %v", singleCfg.UpstreamGatewayURLs)
+	}
+	if !singleCfg.UpstreamSendSessionHeader {
+		t.Fatalf("expected UpstreamSendSessionHeader=true when gateway URL is set")
+	}
+	if singleCfg.UpstreamMaxAttempts != 1 {
+		t.Fatalf("UpstreamMaxAttempts = %d, want 1", singleCfg.UpstreamMaxAttempts)
+	}
+
+	// Multi gateway URL: MaxAttempts defaults 2; explicit overrides work.
+	multiCfg, err := LoadFromEnv(mapEnv(map[string]string{
+		"UPSTREAM_GATEWAY_URL":         "http://magpie-1:3425, http://magpie-2:3425",
+		"UPSTREAM_GATEWAY_KEY":         "sk-test-gw-multi",
+		"UPSTREAM_BASE_URL":            "https://base.example",
+		"UPSTREAM_API_KEY":             "sk-test-base",
+		"UPSTREAM_COMPLETIONS_URL":     "https://comp.example",
+		"UPSTREAM_MESSAGES_KEY":        "sk-test-msg",
+		"UPSTREAM_SEND_SESSION_HEADER": "false",
+	}))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if multiCfg.UpstreamSendSessionHeader {
+		t.Fatalf("expected explicit UPSTREAM_SEND_SESSION_HEADER=false override")
+	}
+	if multiCfg.UpstreamMaxAttempts != 2 {
+		t.Fatalf("UpstreamMaxAttempts = %d, want 2 for multi-gateway", multiCfg.UpstreamMaxAttempts)
+	}
+
+	// Precedence: protocol-specific -> UpstreamBaseURL/APIKey -> UpstreamGatewayURLs[0]/GatewayKey.
+	u, k := multiCfg.ResolveUpstream("openai_completions")
+	if u != "https://comp.example" || k != "sk-test-base" {
+		t.Fatalf("completions resolve = (%q, %q)", u, k)
+	}
+	u, k = multiCfg.ResolveUpstream("anthropic_messages")
+	if u != "https://base.example" || k != "sk-test-msg" {
+		t.Fatalf("messages resolve = (%q, %q)", u, k)
+	}
+
+	// Gateway-only fallback when neither protocol-specific nor UPSTREAM_BASE_URL is set.
+	gwOnly, err := LoadFromEnv(mapEnv(map[string]string{
+		"UPSTREAM_GATEWAY_URL":  "http://gw-a:3425,http://gw-b:3425",
+		"UPSTREAM_GATEWAY_KEY":  "sk-test-gw-only",
+		"UPSTREAM_MAX_ATTEMPTS": "4",
+	}))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if gwOnly.UpstreamMaxAttempts != 4 {
+		t.Fatalf("UpstreamMaxAttempts = %d, want 4", gwOnly.UpstreamMaxAttempts)
+	}
+	u, k = gwOnly.ResolveUpstream("gemini_generate")
+	if u != "http://gw-a:3425" || k != "sk-test-gw-only" {
+		t.Fatalf("gateway fallback resolve = (%q, %q)", u, k)
+	}
+
+	// Out-of-range UPSTREAM_MAX_ATTEMPTS rejected.
+	if _, err := LoadFromEnv(mapEnv(map[string]string{"UPSTREAM_MAX_ATTEMPTS": "5"})); err == nil {
+		t.Fatalf("expected error for UPSTREAM_MAX_ATTEMPTS=5")
+	}
+	if _, err := LoadFromEnv(mapEnv(map[string]string{"UPSTREAM_MAX_ATTEMPTS": "0"})); err == nil {
+		t.Fatalf("expected error for UPSTREAM_MAX_ATTEMPTS=0")
 	}
 }
