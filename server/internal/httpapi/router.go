@@ -710,11 +710,14 @@ func (d *Dependencies) handleChatStream(w http.ResponseWriter, r *http.Request) 
 	}
 	defer permit.Release()
 
-	// 4. Proxy SSE stream.
+	// 4. Proxy SSE stream. Release the TurnGate permit right before emitting
+	// the terminal SSE frame (after usage recording completes) so rapid
+	// back-to-back rounds or benchmark turns never race into spurious 429s.
 	if perr := d.ChatProxy.Stream(r.Context(), w, proxy.StreamParams{
-		RequestID: reqID,
-		UserID:    sess.UserID,
-		Request:   chatReq,
+		RequestID:        reqID,
+		UserID:           sess.UserID,
+		Request:          chatReq,
+		OnBeforeTerminal: permit.Release,
 	}); perr != nil {
 		WriteError(w, perr.Status, reqID, perr.Code, perr.Message)
 	}

@@ -199,6 +199,11 @@ type StreamParams struct {
 	RequestID string
 	UserID    string
 	Request   ChatRequest
+	// OnBeforeTerminal is invoked right before emitting a terminal SSE frame
+	// (`event: done` or `event: error`) and after usage/audit sinks complete.
+	// Callers use it to release per-user TurnGate permits before the client
+	// can observe the terminal frame and immediately send the next turn/round.
+	OnBeforeTerminal func()
 }
 
 // ChatProxy proxies LLM streaming requests across all three supported protocols
@@ -430,6 +435,12 @@ func (p *ChatProxy) Stream(ctx context.Context, w http.ResponseWriter, params St
 	firstEventSeen := false
 	var outputTextLen int
 
+	releaseBeforeTerminal := func() {
+		if params.OnBeforeTerminal != nil {
+			params.OnBeforeTerminal()
+		}
+	}
+
 	emitCompletion := func() {
 		for _, tc := range translator.flushPendingToolCalls() {
 			if err := sseWriter.WriteEvent("tool_call", tc); err != nil {
@@ -444,9 +455,6 @@ func (p *ChatProxy) Stream(ctx context.Context, w http.ResponseWriter, params St
 		}); err != nil {
 			return
 		}
-		finishReason := translator.finishReason()
-		_ = sseWriter.WriteEvent("done", sseDonePayload{Finish: finishReason})
-
 		if p.cfg.UsageSink != nil {
 			p.cfg.UsageSink.RecordUsage(context.WithoutCancel(ctx), UsageReport{
 				UserID:    params.UserID,
@@ -460,6 +468,9 @@ func (p *ChatProxy) Stream(ctx context.Context, w http.ResponseWriter, params St
 				Estimated: estimated,
 			})
 		}
+		releaseBeforeTerminal()
+		finishReason := translator.finishReason()
+		_ = sseWriter.WriteEvent("done", sseDonePayload{Finish: finishReason})
 	}
 
 	for {
@@ -478,11 +489,12 @@ func (p *ChatProxy) Stream(ctx context.Context, w http.ResponseWriter, params St
 			if !firstEventSeen {
 				reason = "upstream_first_event_timeout"
 			}
+			p.recordAudit(ctx, params, "error", reason)
+			releaseBeforeTerminal()
 			_ = sseWriter.WriteEvent("error", sseErrorPayload{
 				Code:    ErrCodeUpstreamTimeout,
 				Message: PublicMsgUpstreamTimeout,
 			})
-			p.recordAudit(ctx, params, "error", reason)
 			return nil
 
 		case res, ok := <-eventsCh:
@@ -495,11 +507,12 @@ func (p *ChatProxy) Stream(ctx context.Context, w http.ResponseWriter, params St
 					emitCompletion()
 					return nil
 				}
+				p.recordAudit(ctx, params, "error", "upstream_stream_read_error")
+				releaseBeforeTerminal()
 				_ = sseWriter.WriteEvent("error", sseErrorPayload{
 					Code:    ErrCodeUpstreamError,
 					Message: PublicMsgUpstreamError,
 				})
-				p.recordAudit(ctx, params, "error", "upstream_stream_read_error")
 				return nil
 			}
 
@@ -515,11 +528,12 @@ func (p *ChatProxy) Stream(ctx context.Context, w http.ResponseWriter, params St
 			out, done, streamErr := translator.translate(res.ev)
 			if streamErr {
 				// Terminal sanitized error; NEVER emit `done`, NEVER leak upstream text.
+				p.recordAudit(ctx, params, "error", "upstream_stream_error")
+				releaseBeforeTerminal()
 				_ = sseWriter.WriteEvent("error", sseErrorPayload{
 					Code:    ErrCodeUpstreamError,
 					Message: PublicMsgUpstreamError,
 				})
-				p.recordAudit(ctx, params, "error", "upstream_stream_error")
 				return nil
 			}
 
