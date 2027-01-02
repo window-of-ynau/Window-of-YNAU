@@ -199,18 +199,11 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
-      - name: 安装 Flutter（stable + 缓存 SDK）
+      - name: 安装 Flutter（stable + SDK/pub 缓存）
         uses: subosito/flutter-action@v2
         with:
           flutter-version: '3.47.4'
           cache: true
-      - name: 缓存 pub 依赖（~/.pub-cache）
-        uses: actions/cache@v4
-        with:
-          path: ~/.pub-cache
-          key: pub-linux-${{ hashFiles('app/pubspec.lock') }}
-          restore-keys: |
-            pub-linux-
       - name: 缓存 Gradle 依赖与构建产物
         uses: gradle/actions/setup-gradle@v4
       - name: flutter pub get
@@ -346,15 +339,13 @@ jobs:
         with:
           flutter-version: '3.47.4'
           cache: true
-      - name: 缓存 pub 与 NuGet 依赖
-        uses: actions/cache@v4
+      - name: 缓存 NuGet 依赖
+        uses: actions/cache@v5
         with:
-          path: |
-            ${{ env.LOCALAPPDATA }}\Pub\Cache
-            ${{ env.USERPROFILE }}\.nuget\packages
-          key: win-deps-${{ hashFiles('app/pubspec.lock') }}
+          path: ${{ env.USERPROFILE }}\.nuget\packages
+          key: win-nuget-${{ hashFiles('app/pubspec.lock') }}
           restore-keys: |
-            win-deps-
+            win-nuget-
       - name: 按需安装 nuget 与 Inno Setup 6（跳过镜像已预装项）
         shell: pwsh
         run: |
