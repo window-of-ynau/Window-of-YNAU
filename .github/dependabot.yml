@@ -1,9 +1,9 @@
 # Dependabot：周更，minor/patch 合成一个 PR，major 单独走人工评估
 version: 2
 updates:
-  # ── Rust workspace ──────────────────────────────────────────────────
-  - package-ecosystem: "cargo"
-    directory: "/"
+  # ── Go server module (v2) ───────────────────────────────────────────
+  - package-ecosystem: "gomod"
+    directory: "/server"
     schedule:
       interval: "weekly"
       day: "monday"
@@ -13,7 +13,7 @@ updates:
     commit-message:
       prefix: "chore(deps)"
     groups:
-      cargo-minor-patch:
+      gomod-minor-patch:
         applies-to: version-updates
         update-types:
           - "minor"
