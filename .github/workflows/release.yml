@@ -1,4 +1,6 @@
-# 发布：推 v* 标签时构建服务端镜像 + Android APK。
+# 发布：推 v* 标签时：
+# - GitHub Releases 仅挂载端侧安装包（Windows setup.exe + Android arm64 APK + 各自 SHA256 校验和）；
+# - GitHub Packages (GHCR) 仅发布服务端 Docker 镜像（ghcr.io/<owner>/yunong-server）。
 #
 # 关键顺序：**先构建、先冒烟、后推送**。镜像只有在容器里真跑起来、/healthz 与 /readyz
 # 都符合契约之后才 push 到 GHCR——坏镜像不会进发布通道，也不会顶掉 :latest。
@@ -29,9 +31,7 @@ permissions:
 
 jobs:
   # ── 版本号一致性 ───────────────────────────────────────────────────
-  # Cargo.toml / app/pubspec.yaml / git tag 三处必须同版本；安装包与 APK 的版本号都从
-  # 同一个来源推导（安装包由 ISCC /DMyAppVersion 注入，APK 由 pubspec 的 version 决定），
-  # 所以这里卡住就等于卡住了四个产物版本。
+  # app/pubspec.yaml 与 git tag 必须同版本；Windows 安装包与 Android APK 版本均由此派生。
   version-check:
     name: 版本号一致性（tag / pubspec.yaml）
     runs-on: ubuntu-latest
@@ -271,30 +271,48 @@ jobs:
           fi
           echo "OK：APK 由 release keystore 签名（非 Android Debug）"
 
-      # 产物校验和：下载方可以 sha256sum -c 验证，发布产物不带校验和等于让人盲信
-      - name: 生成 APK 校验和
+      # 产物命名与校验和：带上版本号与平台后缀，避免与 Windows 安装包的 SHA256SUMS 在 Release 里同名覆盖
+      - name: 整理 Android 发布产物并生成校验和
         working-directory: app/build/app/outputs/flutter-apk
         run: |
           set -euo pipefail
-          sha256sum ./app-release.apk | tee SHA256SUMS
+          tag="${GITHUB_REF_NAME}"
+          case "$tag" in
+            v*) ver_tag="$tag" ;;
+            *)  ver_tag="v$(sed -nE 's/^version:[[:space:]]*([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' ../../../../pubspec.yaml | head -n 1)" ;;
+          esac
+          out_apk="WindowOfYNAU-${ver_tag}-android-arm64.apk"
+          cp -f ./app-release.apk "./${out_apk}"
+          sha256sum "./${out_apk}" | tee SHA256SUMS-android.txt
       - name: 上传 APK 与校验和
         uses: actions/upload-artifact@v7
         with:
           # 不能直接用 ref_name：干跑分支名带 / 时 artifact 名非法（与 windows 安装包同一坑）
           name: yunong-apk-${{ github.run_number }}-${{ github.ref_name == 'main' && 'main' || 'branch' }}
           path: |
-            app/build/app/outputs/flutter-apk/app-release.apk
-            app/build/app/outputs/flutter-apk/SHA256SUMS
+            app/build/app/outputs/flutter-apk/WindowOfYNAU-*-android-arm64.apk
+            app/build/app/outputs/flutter-apk/SHA256SUMS-android.txt
           if-no-files-found: error
           retention-days: 14
-      # 打 tag 发布时把 APK 挂到 GitHub Release（artifact 只是 CI 内部留存，用户不下载）
+      # 打 tag 发布时仅将客户端 APK 挂到 GitHub Release（服务端镜像单独发布到 GHCR Packages）
       - name: 上传 APK 到 Release
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
+          generate_release_notes: true
+          body: |
+            ## 客户端下载（Release）
+            - **Windows 安装包**：`WindowOfYNAU-*-setup.exe`（校验和见 `SHA256SUMS-windows.txt`）
+            - **Android APK（arm64-v8a）**：`WindowOfYNAU-${{ github.ref_name }}-android-arm64.apk`（校验和见 `SHA256SUMS-android.txt`）
+
+            ## 服务端镜像（GitHub Packages · GHCR）
+            服务端镜像不打包进 Release，请直接从 GitHub Packages 拉取：
+            ```bash
+            docker pull ghcr.io/window-of-ynau/yunong-server:${{ github.ref_name }}
+            ```
           files: |
-            app/build/app/outputs/flutter-apk/app-release.apk
-            app/build/app/outputs/flutter-apk/SHA256SUMS
+            app/build/app/outputs/flutter-apk/WindowOfYNAU-*-android-arm64.apk
+            app/build/app/outputs/flutter-apk/SHA256SUMS-android.txt
 
   # ── Windows 安装包（Inno Setup）──────────────────────────────────────
   # 选 Inno Setup 而不是 WiX：单文件 .iss + 一条 ISCC 命令即可进 CI，中文界面/快捷方式/
@@ -388,6 +406,13 @@ jobs:
           Start-Process -Wait -FilePath $unins.FullName -ArgumentList @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART")
           if (-not (Test-Path $sentinel)) { throw "卸载把用户数据删了：必须保留 %LOCALAPPDATA%\yunong" }
           Write-Host "卸载后用户数据仍保留：$sentinel"
+      - name: 区分 Windows 校验和文件名（防与 Android SHA256SUMS 在 Release 中同名覆盖）
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (Test-Path "dist/SHA256SUMS") {
+            Copy-Item -Force "dist/SHA256SUMS" "dist/SHA256SUMS-windows.txt"
+          }
       - name: 上传安装包与校验和
         uses: actions/upload-artifact@v7
         with:
@@ -395,7 +420,7 @@ jobs:
           name: yunong-windows-setup-${{ github.run_number }}
           path: |
             dist/*.exe
-            dist/SHA256SUMS
+            dist/SHA256SUMS-windows.txt
           if-no-files-found: error
           retention-days: 14
       - name: 上传安装包到 Release
@@ -404,4 +429,4 @@ jobs:
         with:
           files: |
             dist/*.exe
-            dist/SHA256SUMS
+            dist/SHA256SUMS-windows.txt

@@ -881,7 +881,8 @@ def unclosed():
       const MethodChannel channel = MethodChannel('yunong/secure_storage');
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
           .setMockMethodCallHandler(channel, (MethodCall call) async {
-        final Map<dynamic, dynamic> args = call.arguments as Map<dynamic, dynamic>;
+        final Map<dynamic, dynamic> args =
+            (call.arguments as Map<dynamic, dynamic>?) ?? const <dynamic, dynamic>{};
         if (call.method == 'protect') {
           final Uint8List bytes = args['bytes'] as Uint8List;
           return Uint8List.fromList(<int>[0xAA, ...bytes]);
