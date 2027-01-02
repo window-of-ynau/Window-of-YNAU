@@ -27,7 +27,7 @@
 > **Core Security Invariants**: **Credentials never leave the device** (campus cookies stay inside the local WebView profile; API keys & DEK leases live in Windows DPAPI / Android KeyStore), **personal study data stays local** (the cloud never stores chat transcripts or notes), and **commercial knowledge packs ship encrypted** with Ed25519-signed incremental diffs and 24–72h DEK leases.
 
 > [!NOTE]
-> Currently publishing on the **v2 Pre-release channel** ([`v2.0.0-alpha.1`](https://github.com/window-of-ynau/Window-of-YNAU/releases/tag/v2.0.0-alpha.1)). The legacy v0.9 Rust + Flutter snapshot is permanently archived on branch `archive/v0.9-rust-era`.
+> Currently publishing on the **v2 Pre-release channel** ([`v2.0.0-alpha.2`](https://github.com/window-of-ynau/Window-of-YNAU/releases/tag/v2.0.0-alpha.2)). The legacy v0.9 Rust + Flutter snapshot is permanently archived on branch `archive/v0.9-rust-era`.
 
 ---
 
@@ -144,7 +144,7 @@ scripts/        Build/installer scripts, E2E & Docker boundary runners, doc/secr
 ## 🗺 Roadmap
 
 - [x] **v2.0.0-alpha.1 (Pre-release Live)** — Full pure-Dart + pure-Go rewrite, encrypted KB leases, bilingual academic workbench, 1C/256M & 1C1G/2C2G stress verification, atomic client/server split release pipeline.
-- [ ] **Pre-GA Polish** — Retire campus session debug probes ([#125](https://github.com/window-of-ynau/Window-of-YNAU/issues/125)), allowlisted WebView campus entries ([#126](https://github.com/window-of-ynau/Window-of-YNAU/issues/126)), `ReadingPage` local file import ([#127](https://github.com/window-of-ynau/Window-of-YNAU/issues/127)), CI & dependency upkeep ([#123](https://github.com/window-of-ynau/Window-of-YNAU/issues/123), [#124](https://github.com/window-of-ynau/Window-of-YNAU/issues/124), [#128](https://github.com/window-of-ynau/Window-of-YNAU/issues/128)).
+- [x] **v2.0.0-alpha.2 (Current Pre-release)** — Allowlisted local WebView for all campus entries ([#126](https://github.com/window-of-ynau/Window-of-YNAU/issues/126)), `ReadingPage` local `.md`/`.txt` import ([#127](https://github.com/window-of-ynau/Window-of-YNAU/issues/127)), unified `UpstreamPool` + 4-protocol codecs incl. Google Gemini + `Embedder`/`Reranker` seams & shell split ([#140](https://github.com/window-of-ynau/Window-of-YNAU/issues/140), [#141](https://github.com/window-of-ynau/Window-of-YNAU/issues/141)), redeem plaintext column removal ([#128](https://github.com/window-of-ynau/Window-of-YNAU/issues/128)), and gate/CI/dependency hardening ([#123](https://github.com/window-of-ynau/Window-of-YNAU/issues/123)–[#125](https://github.com/window-of-ynau/Window-of-YNAU/issues/125)).
 - [ ] **Hybrid Vector RAG & MRL Distribution ([ADR-22](docs/adr/0022-kb-hybrid-rag-and-mrl-distribution.md))** — Quantization A/B benchmark ([#130](https://github.com/window-of-ynau/Window-of-YNAU/issues/130)) → PG16 `1024d halfvec` & MRL slicing ([#131](https://github.com/window-of-ynau/Window-of-YNAU/issues/131)) → Client `YNKB2` LZ4 + Hadamard 8-bit + Reranker ([#132](https://github.com/window-of-ynau/Window-of-YNAU/issues/132)) → Asymmetric `0.6B-Query` distillation & PC GPU local privacy sidecar ([#133](https://github.com/window-of-ynau/Window-of-YNAU/issues/133)).
 
 ---
