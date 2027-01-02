@@ -41,7 +41,7 @@ func TestPGIntegrationEndToEnd(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	// 1. Connect + Ping + CheckSchema (verifies 0001..0010 migrations applied)
+	// 1. Connect + Ping + CheckSchema (verifies 0001..0011 migrations applied)
 	store, err := pg.NewPGStore(ctx, dbURL)
 	if err != nil {
 		t.Fatalf("pg.NewPGStore (Ping + CheckSchema) failed: %v", err)

@@ -134,7 +134,7 @@ func TestConcurrentRedeemRaceSingleCode(t *testing.T) {
 	}
 
 	code := "YN-RACE-0001-AAAA"
-	if err := st.InsertRedeemCode(ctx, code, sha256Hex(code), "plan_30d", 30, "race", "admin", nil); err != nil {
+	if err := st.InsertRedeemCode(ctx, sha256Hex(code), "plan_30d", 30, "race", "admin", nil); err != nil {
 		t.Fatalf("InsertRedeemCode: %v", err)
 	}
 
@@ -191,7 +191,7 @@ func TestRedeemInvalidExpiredRevokedAndDisabledUser(t *testing.T) {
 	// Code at exact expiry (now == expiresAt) -> ErrInvalidRedeemCode.
 	expAt := now
 	expCode := "YN-EXP-EXACT"
-	if err := st.InsertRedeemCode(ctx, expCode, sha256Hex(expCode), "plan_30d", 30, "b", "admin", &expAt); err != nil {
+	if err := st.InsertRedeemCode(ctx, sha256Hex(expCode), "plan_30d", 30, "b", "admin", &expAt); err != nil {
 		t.Fatalf("InsertRedeemCode expired: %v", err)
 	}
 	if _, err := svc.Redeem(ctx, u.ID, expCode); !errors.Is(err, ErrInvalidRedeemCode) {
@@ -200,17 +200,17 @@ func TestRedeemInvalidExpiredRevokedAndDisabledUser(t *testing.T) {
 
 	// Revoked code -> ErrInvalidRedeemCode.
 	revCode := "YN-REVOKED-1"
-	if err := st.InsertRedeemCode(ctx, revCode, sha256Hex(revCode), "plan_30d", 30, "b", "admin", nil); err != nil {
+	if err := st.InsertRedeemCode(ctx, sha256Hex(revCode), "plan_30d", 30, "b", "admin", nil); err != nil {
 		t.Fatalf("InsertRedeemCode revoked: %v", err)
 	}
-	st.RevokeRedeemCode(revCode)
+	st.RevokeRedeemCode(sha256Hex(revCode))
 	if _, err := svc.Redeem(ctx, u.ID, revCode); !errors.Is(err, ErrInvalidRedeemCode) {
 		t.Fatalf("revoked redeem code expected ErrInvalidRedeemCode, got %v", err)
 	}
 
 	// Disabled user -> pg.ErrUserDisabled even with valid code.
 	goodCode := "YN-GOOD-FOR-DISABLED"
-	if err := st.InsertRedeemCode(ctx, goodCode, sha256Hex(goodCode), "plan_30d", 30, "b", "admin", nil); err != nil {
+	if err := st.InsertRedeemCode(ctx, sha256Hex(goodCode), "plan_30d", 30, "b", "admin", nil); err != nil {
 		t.Fatalf("InsertRedeemCode good: %v", err)
 	}
 	if err := st.DisableUser(ctx, u.ID); err != nil {

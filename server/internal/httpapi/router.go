@@ -1018,7 +1018,7 @@ func (d *Dependencies) handleAdminCreateRedeemCodes(w http.ResponseWriter, r *ht
 		}
 		upper := strings.ToUpper(rawHex)
 		plain := fmt.Sprintf("YN-%s-%s-%s", upper[0:4], upper[4:8], upper[8:12])
-		if err := d.Store.InsertRedeemCode(r.Context(), plain, auth.HashToken(plain), body.PlanCode, body.ValidDays, body.Batch, body.IssuedBy, exp); err != nil {
+		if err := d.Store.InsertRedeemCode(r.Context(), auth.HashToken(plain), body.PlanCode, body.ValidDays, body.Batch, body.IssuedBy, exp); err != nil {
 			WriteError(w, http.StatusInternalServerError, reqID, "INTERNAL_ERROR", "写入兑换码失败")
 			return
 		}

@@ -7,7 +7,7 @@ import (
 	"strings"
 )
 
-// RequiredSchema enumerates all tables and columns required by migrations 0001..0010.
+// RequiredSchema enumerates all tables and columns required by migrations 0001..0011.
 var RequiredSchema = map[string][]string{
 	"users": {
 		"id", "email", "password_hash", "auth_method", "created_at", "disabled_at",
@@ -31,8 +31,8 @@ var RequiredSchema = map[string][]string{
 		"id", "user_id", "plan_code", "starts_at", "expires_at", "source", "created_at",
 	},
 	"redeem_codes": {
-		"code", "plan_code", "valid_days", "used_by", "used_at", "created_at",
-		"batch", "issued_by", "expires_at", "revoked_at", "code_hash",
+		"code_hash", "plan_code", "valid_days", "used_by", "used_at", "created_at",
+		"batch", "issued_by", "expires_at", "revoked_at",
 	},
 	"usage_samples": {
 		"id", "user_id", "req_id", "turn_id", "model", "protocol", "channel",
@@ -86,7 +86,7 @@ func ValidateSchemaColumns(present map[string]map[string]bool) error {
 	return nil
 }
 
-// CheckSchema verifies that all required tables and columns from migrations 0001..0010 exist.
+// CheckSchema verifies that all required tables and columns from migrations 0001..0011 exist.
 func (s *PGStore) CheckSchema(ctx context.Context) error {
 	rows, err := s.pool.Query(ctx, `
 		SELECT table_name, column_name

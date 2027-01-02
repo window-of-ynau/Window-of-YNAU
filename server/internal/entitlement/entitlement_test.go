@@ -45,7 +45,7 @@ func TestEntitlementCheckRedeemAndExtend(t *testing.T) {
 
 	// Insert & redeem first 30d code.
 	code1 := "YNAU-PLAN-30-AAA"
-	if err := st.InsertRedeemCode(ctx, code1, sha256Hex(code1), "plan_30d", 30, "batch1", "admin", nil); err != nil {
+	if err := st.InsertRedeemCode(ctx, sha256Hex(code1), "plan_30d", 30, "batch1", "admin", nil); err != nil {
 		t.Fatalf("InsertRedeemCode: %v", err)
 	}
 	ent1, err := svc.Redeem(ctx, u.ID, " "+code1+" ")

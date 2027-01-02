@@ -103,7 +103,7 @@ func (s *Service) Redeem(ctx context.Context, userID, rawCode string) (pg.Entitl
 	sum := sha256.Sum256([]byte(code))
 	codeHash := hex.EncodeToString(sum[:])
 
-	ent, err := s.store.RedeemPlanCode(ctx, userID, code, codeHash, s.now())
+	ent, err := s.store.RedeemPlanCode(ctx, userID, codeHash, s.now())
 	if err != nil {
 		if errors.Is(err, pg.ErrInvalidRedeemCode) {
 			return pg.Entitlement{}, ErrInvalidRedeemCode

@@ -48,8 +48,7 @@ type MemoryStore struct {
 	invites           map[string]*InviteCode
 	inviteRedemptions []InviteRedemption
 	entitlements      map[string][]Entitlement // keyed by userID
-	redeemCodes       map[string]*RedeemCode   // keyed by code
-	redeemByHash      map[string]string        // codeHash -> code
+	redeemCodes       map[string]*RedeemCode   // keyed by codeHash
 	usageSamples      map[usageKey]UsageSample
 	auditLogs         []AuditEvent
 	kbPacks           map[string]*KBPack
@@ -68,7 +67,6 @@ func NewMemoryStore() *MemoryStore {
 		invites:       make(map[string]*InviteCode),
 		entitlements:  make(map[string][]Entitlement),
 		redeemCodes:   make(map[string]*RedeemCode),
-		redeemByHash:  make(map[string]string),
 		usageSamples:  make(map[usageKey]UsageSample),
 		kbPacks:       make(map[string]*KBPack),
 		kbEntries:     make(map[string]map[string]KBEntry),
@@ -438,7 +436,11 @@ func (m *MemoryStore) GetActiveEntitlement(_ context.Context, userID string, now
 	return ent, nil
 }
 
-func (m *MemoryStore) RedeemPlanCode(_ context.Context, userID, code, codeHash string, now time.Time) (Entitlement, error) {
+func (m *MemoryStore) RedeemPlanCode(_ context.Context, userID, codeHash string, now time.Time) (Entitlement, error) {
+	if strings.TrimSpace(codeHash) == "" {
+		return Entitlement{}, ErrInvalidRedeemCode
+	}
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -451,15 +453,7 @@ func (m *MemoryStore) RedeemPlanCode(_ context.Context, userID, code, codeHash s
 		return Entitlement{}, ErrUserDisabled
 	}
 
-	var rc *RedeemCode
-	if codeHash != "" {
-		if key, found := m.redeemByHash[codeHash]; found {
-			rc = m.redeemCodes[key]
-		}
-	}
-	if rc == nil && code != "" {
-		rc = m.redeemCodes[code]
-	}
+	rc := m.redeemCodes[codeHash]
 	if rc == nil || rc.UsedBy != nil || rc.UsedAt != nil || rc.RevokedAt != nil || (rc.ExpiresAt != nil && !rc.ExpiresAt.After(nowUTC)) {
 		return Entitlement{}, ErrInvalidRedeemCode
 	}
@@ -486,20 +480,19 @@ func (m *MemoryStore) RedeemPlanCode(_ context.Context, userID, code, codeHash s
 	return ent, nil
 }
 
-func (m *MemoryStore) InsertRedeemCode(_ context.Context, code, codeHash, planCode string, validDays int, batch, issuedBy string, expiresAt *time.Time) error {
+func (m *MemoryStore) InsertRedeemCode(_ context.Context, codeHash, planCode string, validDays int, batch, issuedBy string, expiresAt *time.Time) error {
+	if strings.TrimSpace(codeHash) == "" {
+		return errors.New("pg: codeHash must not be empty")
+	}
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	if validDays <= 0 {
 		return errors.New("pg: validDays must be > 0")
 	}
-	if _, exists := m.redeemCodes[code]; exists {
+	if _, exists := m.redeemCodes[codeHash]; exists {
 		return ErrConflict
-	}
-	if codeHash != "" {
-		if _, exists := m.redeemByHash[codeHash]; exists {
-			return ErrConflict
-		}
 	}
 	if batch == "" {
 		batch = "default"
@@ -512,8 +505,7 @@ func (m *MemoryStore) InsertRedeemCode(_ context.Context, code, codeHash, planCo
 		t := expiresAt.UTC()
 		expCopy = &t
 	}
-	m.redeemCodes[code] = &RedeemCode{
-		Code:      code,
+	m.redeemCodes[codeHash] = &RedeemCode{
 		CodeHash:  codeHash,
 		PlanCode:  planCode,
 		ValidDays: validDays,
@@ -522,17 +514,14 @@ func (m *MemoryStore) InsertRedeemCode(_ context.Context, code, codeHash, planCo
 		ExpiresAt: expCopy,
 		CreatedAt: m.now(),
 	}
-	if codeHash != "" {
-		m.redeemByHash[codeHash] = code
-	}
 	return nil
 }
 
-// RevokeRedeemCode marks a redeem code revoked (helper for tests/admin).
-func (m *MemoryStore) RevokeRedeemCode(code string) {
+// RevokeRedeemCode marks a redeem code revoked by its hash (helper for tests/admin).
+func (m *MemoryStore) RevokeRedeemCode(codeHash string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if rc, ok := m.redeemCodes[code]; ok && rc.RevokedAt == nil {
+	if rc, ok := m.redeemCodes[codeHash]; ok && rc.RevokedAt == nil {
 		t := m.now()
 		rc.RevokedAt = &t
 	}
