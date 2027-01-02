@@ -67,7 +67,7 @@ void main() {
     expect(find.byKey(const Key('chat-menu')), findsOneWidget);
   });
 
-  testWidgets('设置页有「账号」分区，占位项显式标注「即将支持」', (WidgetTester tester) async {
+  testWidgets('设置页有「账号」分区，展示校务会话与云端套餐状态', (WidgetTester tester) async {
     setTestWindow(tester, 800, 1200);
     await tester.pumpWidget(MaterialApp(
       home: SettingsPage(
@@ -80,6 +80,6 @@ void main() {
     expect(find.text('账号'), findsWidgets);
     await tester.scrollUntilVisible(find.text('学校登录态（课表导入获得）'), 160,
         scrollable: find.byType(Scrollable).first);
-    expect(find.textContaining('即将支持'), findsWidgets);
+    expect(find.text('云端套餐'), findsOneWidget);
   });
 }

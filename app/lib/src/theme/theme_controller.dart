@@ -1,19 +1,12 @@
-// 主题状态 + 持久化接口。
-//
-// 设计要点：
-// 1. **接口按最终形态写**：`SettingsStore.get/set`。现在只有内存实现
-//    （`MemorySettingsStore`），等 lead-client 的 core `settings` kv 表 + FFI
-//    落地后，只换构造参数，UI 与 controller 一行不改。
-// 2. 切换**即时生效**：`select()` 先 `notifyListeners()` 再异步落盘；
-//    落盘失败只记日志，不回滚 UI（主题是体验偏好，不该因存储错误闪回）。
-// 3. 主题 id 与 ThemeMode 分开存：前者决定"哪套视觉"，后者决定"明暗从哪来"。
+// 主题状态 + 持久化接口（支持默认跟随系统浅色/深色 + 主题缓存防重复构树）。
 
 import 'package:flutter/material.dart';
 
+import '../l10n/strings.dart';
 import 'themes.dart';
 import 'yunong_tokens.dart';
 
-/// 三套主题。**默认 A（极简黑白）**。
+/// 三套主题（保留枚举名与旧存储值兼容）。**默认澄明现代（minimalBlack）**。
 enum AppThemeId {
   minimalBlack,
   deepGlass,
@@ -45,46 +38,43 @@ enum AppThemeId {
   String get label {
     switch (this) {
       case AppThemeId.deepGlass:
-        return '深蓝玻璃';
+        return ThemeS.deepSlateLabel;
       case AppThemeId.paperCoral:
-        return '书本质感';
+        return ThemeS.warmPaperLabel;
       case AppThemeId.minimalBlack:
-        return '极简黑白';
+        return ThemeS.studioLabel;
     }
   }
 
   String get hint {
     switch (this) {
       case AppThemeId.deepGlass:
-        return '深蓝 + 玻璃质感';
+        return ThemeS.deepSlateHint;
       case AppThemeId.paperCoral:
-        return '米白纸面 + 橘红';
+        return ThemeS.warmPaperHint;
       case AppThemeId.minimalBlack:
-        return '灰度层级 + 细边框';
+        return ThemeS.studioHint;
     }
   }
 
-  /// 设置页预览用：当前主题下的一张"迷你页面"。
   ThemeData themeFor(Brightness brightness) => buildTheme(this, brightness);
 }
 
-/// 键名契约（与 lead-client 的 settings 表共用同一套键）。
+/// 键名契约（持久化到 settings.json）。
 abstract final class SettingsKeys {
   static const String themeId = 'ui.theme';
   static const String themeMode = 'ui.themeMode';
-
-  /// 玻璃强度（只有 B 主题有意义）。
   static const String glassMode = 'ui.glass';
 }
 
-/// 设置存储。**实现方不要自己造第二套存储**：持久化由 core 的 settings 表提供。
+/// 设置存储接口。
 abstract class SettingsStore {
   Future<String?> get(String key);
 
   Future<void> set(String key, String value);
 }
 
-/// 内存兜底：批次 1 用它把 UI 跑通；换成持久化实现时零改动。
+/// 内存兜底实现。
 class MemorySettingsStore implements SettingsStore {
   MemorySettingsStore([Map<String, String>? seed])
       : _values = <String, String>{...?seed};
@@ -98,37 +88,60 @@ class MemorySettingsStore implements SettingsStore {
   Future<void> set(String key, String value) async => _values[key] = value;
 }
 
-/// 主题状态源：`MaterialApp` 由它驱动，切换不重启。
+/// 主题状态源：驱动 `MaterialApp` 的主题色板与明暗模式，内置 `ThemeData` 缓存。
 class ThemeController extends ChangeNotifier {
   ThemeController({
     SettingsStore? store,
     AppThemeId initialTheme = AppThemeId.minimalBlack,
-    GlassMode initialGlass = GlassMode.auto,
+    ThemeMode initialThemeMode = ThemeMode.system,
+    GlassMode initialGlass = GlassMode.off,
   })  : _store = store ?? MemorySettingsStore(),
         _themeId = initialTheme,
+        _themeMode = initialThemeMode,
         _glassMode = initialGlass;
 
   final SettingsStore _store;
+  final Map<String, ThemeData> _themeCache = <String, ThemeData>{};
 
-  /// 其它 UI 偏好（如侧栏折叠状态）复用同一个 store（t117）。
   SettingsStore get store => _store;
-  AppThemeId _themeId;
 
+  AppThemeId _themeId;
+  ThemeMode _themeMode;
   GlassMode _glassMode;
 
   AppThemeId get themeId => _themeId;
-
-  /// 明暗由主题决定（owner：A/C 本来就走浅色、B 本来就走深色，不再单设开关）：
-  /// A 极简黑白 / C 书本质感 → light；B 深蓝玻璃 → dark。
-  ThemeMode get themeMode =>
-      _themeId == AppThemeId.deepGlass ? ThemeMode.dark : ThemeMode.light;
-
+  ThemeMode get themeMode => _themeMode;
   GlassMode get glassMode => _glassMode;
+
+  static ThemeMode parseThemeMode(String? value) {
+    switch (value) {
+      case 'light':
+        return ThemeMode.light;
+      case 'dark':
+        return ThemeMode.dark;
+      case 'system':
+      default:
+        return ThemeMode.system;
+    }
+  }
+
+  static String serializeThemeMode(ThemeMode mode) {
+    switch (mode) {
+      case ThemeMode.light:
+        return 'light';
+      case ThemeMode.dark:
+        return 'dark';
+      case ThemeMode.system:
+        return 'system';
+    }
+  }
 
   /// 从存储读回用户上次的选择（启动时调用一次；读失败保持默认）。
   Future<void> load() async {
     try {
       final String? id = await _store.get(SettingsKeys.themeId);
+      final String? mode = await _store.get(SettingsKeys.themeMode);
+      final String? glass = await _store.get(SettingsKeys.glassMode);
 
       bool changed = false;
       if (id != null) {
@@ -138,7 +151,13 @@ class ThemeController extends ChangeNotifier {
           changed = true;
         }
       }
-      final String? glass = await _store.get(SettingsKeys.glassMode);
+      if (mode != null) {
+        final ThemeMode parsedMode = parseThemeMode(mode);
+        if (parsedMode != _themeMode) {
+          _themeMode = parsedMode;
+          changed = true;
+        }
+      }
       if (glass != null) {
         final GlassMode parsedGlass = GlassMode.fromStorage(glass);
         if (parsedGlass != _glassMode) {
@@ -151,7 +170,7 @@ class ThemeController extends ChangeNotifier {
         notifyListeners();
       }
     } catch (error) {
-      debugPrint('主题偏好读取失败（保持默认）：$error');
+      debugPrint('[theme] load failed, keeping defaults: $error');
     }
   }
 
@@ -165,8 +184,17 @@ class ThemeController extends ChangeNotifier {
     await _persist(SettingsKeys.themeId, id.storageValue);
   }
 
+  /// 切换浅色 / 深色 / 跟随系统。
+  Future<void> setThemeMode(ThemeMode mode) async {
+    if (mode == _themeMode) {
+      return;
+    }
+    _themeMode = mode;
+    notifyListeners();
+    await _persist(SettingsKeys.themeMode, serializeThemeMode(mode));
+  }
 
-  /// 玻璃强度（只有 B 主题有意义；A/C 下改这个不影响任何渲染）。
+  /// 背景模糊强度（默认 `GlassMode.off`，零性能开销）。
   Future<void> setGlassMode(GlassMode mode) async {
     if (mode == _glassMode) {
       return;
@@ -176,16 +204,20 @@ class ThemeController extends ChangeNotifier {
     await _persist(SettingsKeys.glassMode, mode.storageValue);
   }
 
-  /// 给 `MaterialApp` 用的两套 ThemeData（同一个主题 id、明/暗两档）。
-  ThemeData theme(Brightness brightness) =>
-      buildTheme(_themeId, brightness, glassMode: _glassMode);
+  /// 缓存后的 `ThemeData`（避免无关重建重复计算 ColorScheme.fromSeed）。
+  ThemeData theme(Brightness brightness) {
+    final String key = '${_themeId.name}:${brightness.name}:${_glassMode.name}';
+    return _themeCache.putIfAbsent(
+      key,
+      () => buildTheme(_themeId, brightness, glassMode: _glassMode),
+    );
+  }
 
   Future<void> _persist(String key, String value) async {
     try {
       await _store.set(key, value);
     } catch (error) {
-      // 落盘失败不回滚：主题是体验偏好，闪回比存不上更难受。
-      debugPrint('主题偏好保存失败：$error');
+      debugPrint('[theme] persist failed: $error');
     }
   }
 }

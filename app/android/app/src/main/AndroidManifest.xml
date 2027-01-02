@@ -5,13 +5,12 @@
          ACCESS_NETWORK_STATE：WebView / 网络状态判断需要，一并声明。 -->
     <uses-permission android:name="android.permission.INTERNET"/>
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
-    <!-- t165：端侧核心（libyunong_core.so）用 DynamicLibrary.open 加载，dlopen 只能找到
-         **已解压**到 /data/app/.../lib/<abi>/ 的 .so。AGP 4+ 默认 extractNativeLibs=false
-         （.so 只留在 APK 内，不落盘）→ dlopen 必然失败，表现为「核心不可用，暂时无法读取本地课表」。
-         这里显式要求解压；gradle 侧另有 jniLibs.useLegacyPackaging = true 双保险。 -->
+    <!-- v2 安全加固：显式禁用 Android allowBackup，防止本地 SQLite 课表/记忆与配置被未加密备份；
+         同时保留 extractNativeLibs=true 以兼容插件原生库加载。 -->
     <application
         android:label="云农之窗"
         android:name="${applicationName}"
+        android:allowBackup="false"
         android:extractNativeLibs="true"
         android:icon="@mipmap/ic_launcher">
         <activity

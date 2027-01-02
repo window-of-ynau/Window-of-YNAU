@@ -11,6 +11,7 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:yunong/src/chat/chat_top_bar.dart';
+import 'package:yunong/src/l10n/strings.dart';
 import 'package:yunong/main.dart';
 import 'support/test_window.dart';
 import 'package:yunong/src/campus/timetable/course_palette.dart';
@@ -111,11 +112,11 @@ void main() {
     testWidgets('默认 A；切到 C 后颜色立刻变，HomeShell 没被重建', (WidgetTester tester) async {
       setTestWindow(tester, 1000, 700);
 
-      final ThemeController controller = ThemeController();
+      final ThemeController controller = ThemeController(initialThemeMode: ThemeMode.light);
       await tester.pumpWidget(YunongApp(themeController: controller));
       await tester.pumpAndSettle();
 
-      expect(controller.themeId, AppThemeId.minimalBlack, reason: '默认必须是 A');
+      expect(controller.themeId, AppThemeId.minimalBlack, reason: '默认必须是 澄明现代');
       expect(Theme.of(tester.element(find.byType(HomeShell))).extension<YunongTokens>()!.accent,
           kTokensALight.accent);
 
@@ -126,8 +127,8 @@ void main() {
 
       final YunongTokens after =
           Theme.of(tester.element(find.byType(HomeShell))).extension<YunongTokens>()!;
-      expect(after.accent, const Color(0xFFA9583E), reason: 'C 主题的强调色应立刻生效');
-      expect(after.canvas, const Color(0xFFF5F4ED));
+      expect(after.accent, const Color(0xFFA9583E), reason: '暖纸书卷的强调色应立刻生效');
+      expect(after.canvas, const Color(0xFFF5F3EC));
       expect(identical(tester.element(find.byType(HomeShell)), shellBefore), isTrue,
           reason: '换主题不应重建 HomeShell（状态不能丢）');
       expect(find.byType(BackdropFilter), findsNothing);
@@ -146,29 +147,34 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      expect(find.text('极简黑白'), findsOneWidget);
-      expect(find.text('深蓝玻璃'), findsOneWidget);
-      expect(find.text('书本质感'), findsOneWidget);
+      await tester.scrollUntilVisible(
+        find.text(ThemeS.deepSlateLabel),
+        160,
+        scrollable: find.byType(Scrollable).first,
+      );
+      expect(find.text(ThemeS.studioLabel), findsOneWidget);
+      expect(find.text(ThemeS.deepSlateLabel), findsOneWidget);
+      expect(find.text(ThemeS.warmPaperLabel), findsOneWidget);
 
-      await tester.tap(find.text('深蓝玻璃'));
+      await tester.tap(find.text(ThemeS.deepSlateLabel));
       await tester.pumpAndSettle();
 
       expect(controller.themeId, AppThemeId.deepGlass);
       expect(await store.get(SettingsKeys.themeId), 'deep_glass',
-          reason: '切换要落盘（现在是内存兜底，接口已是最终形态）');
+          reason: '切换要落盘');
     });
 
-    test('控制器可从存储恢复上次选择', () async {
+    test('控制器可从存储恢复上次选择（含 ThemeMode）', () async {
       final MemorySettingsStore store = MemorySettingsStore(<String, String>{
         SettingsKeys.themeId: 'paper_coral',
         SettingsKeys.themeMode: 'dark',
       });
       final ThemeController controller = ThemeController(store: store);
       expect(controller.themeId, AppThemeId.minimalBlack, reason: '构造时是默认值');
+      expect(controller.themeMode, ThemeMode.system, reason: '默认跟随系统');
       await controller.load();
       expect(controller.themeId, AppThemeId.paperCoral);
-      // 明暗由主题决定：C 是浅色主题（不再有独立开关）
-      expect(controller.themeMode, ThemeMode.light);
+      expect(controller.themeMode, ThemeMode.dark);
     });
   });
 
@@ -224,13 +230,13 @@ void main() {
       expect(governor.level, GlassLevel.l1);
     });
 
-    testWidgets('B + L3：玻璃面板真的用了 BackdropFilter', (WidgetTester tester) async {
+    testWidgets('B + L3：显式开启玻璃档位时玻璃面板用了 BackdropFilter', (WidgetTester tester) async {
       final GlassGovernor governor = GlassGovernor();
       await tester.pumpWidget(
         GlassScope(
           governor: governor,
           child: MaterialApp(
-            theme: buildTheme(AppThemeId.deepGlass, Brightness.dark),
+            theme: buildTheme(AppThemeId.deepGlass, Brightness.dark, glassMode: GlassMode.auto),
             home: const Scaffold(
               body: Center(
                 child: SizedBox(
@@ -332,13 +338,17 @@ void main() {
       }
     });
 
-    test('明暗由主题决定，不再有独立开关', () {
-      expect(ThemeController(initialTheme: AppThemeId.minimalBlack).themeMode, ThemeMode.light);
-      expect(ThemeController(initialTheme: AppThemeId.paperCoral).themeMode, ThemeMode.light);
-      expect(ThemeController(initialTheme: AppThemeId.deepGlass).themeMode, ThemeMode.dark);
+    test('v2 默认跟随系统明暗，且支持手动切换浅色 / 深色', () async {
+      final ThemeController controller = ThemeController(initialTheme: AppThemeId.minimalBlack);
+      expect(controller.themeMode, ThemeMode.system);
+      expect(controller.glassMode, GlassMode.off);
+      await controller.setThemeMode(ThemeMode.dark);
+      expect(controller.themeMode, ThemeMode.dark);
+      await controller.setThemeMode(ThemeMode.light);
+      expect(controller.themeMode, ThemeMode.light);
     });
 
-    testWidgets('设置页不再出现"明暗 / 跟随系统"选项', (WidgetTester tester) async {
+    testWidgets('设置页提供「跟随系统 / 浅色 / 深色」外观模式切换', (WidgetTester tester) async {
       setTestWindow(tester, 900, 700);
 
       final ThemeController controller = ThemeController();
@@ -346,8 +356,9 @@ void main() {
         MaterialApp(theme: controller.theme(Brightness.light), home: SettingsPage(controller: controller)),
       );
       await tester.pumpAndSettle();
-      expect(find.text('明暗'), findsNothing);
-      expect(find.text('跟随系统'), findsNothing);
+      expect(find.text(ThemeS.modeSystem), findsOneWidget);
+      expect(find.text(ThemeS.modeLight), findsOneWidget);
+      expect(find.text(ThemeS.modeDark), findsOneWidget);
     });
 
     testWidgets('C 主题的对话气泡改书页排版（用户为页边批注）', (WidgetTester tester) async {
@@ -375,7 +386,7 @@ void main() {
       ];
       expect(sizes.every((double? s) => s != null && s > 0), isTrue, reason: '$sizes');
       expect(a.displaySmall!.fontSize, 30);
-      expect(c.displaySmall!.fontSize, 38, reason: 'C 的 display 更大（38 vs 15.5 正文）');
+      expect(c.displaySmall!.fontSize, 34, reason: '暖纸书卷的 display 更大（34 vs 15 正文）');
       expect(c.displaySmall!.fontSize! / c.bodyMedium!.fontSize!, greaterThan(2.2));
     });
 
@@ -385,11 +396,10 @@ void main() {
         final ThemeController controller = ThemeController(initialTheme: id);
         await tester.pumpWidget(YunongApp(themeController: controller));
         await tester.pumpAndSettle();
-        expect(find.text('今天想从哪儿开始？'), findsOneWidget, reason: '${id.label} 缺问候语');
-        expect(find.textContaining('问点什么吧'), findsOneWidget, reason: '${id.label} 缺副标题');
-        expect(find.text('第 8 周哪天最累？'), findsOneWidget, reason: '${id.label} 缺建议 chip');
-        expect(find.text('这学期一共几门课？'), findsOneWidget, reason: '${id.label} chip 数量应为 4');
-        // t97：C 主题独占的"深色引文块"与 A 独占的状态行都已删除
+        expect(find.text(ChatS.emptyHeadline), findsOneWidget, reason: '${id.label} 缺问候语');
+        expect(find.text(ChatS.emptySubtitle), findsOneWidget, reason: '${id.label} 缺副标题');
+        expect(find.text(ChatS.v2Suggestions.first), findsOneWidget, reason: '${id.label} 缺建议 chip');
+        expect(find.text(ChatS.v2Suggestions.last), findsOneWidget, reason: '${id.label} chip 数量应为 4');
         expect(find.textContaining('选损失更小的那门'), findsNothing);
         expect(find.textContaining('本地优先'), findsNothing);
         expect(find.textContaining('课表已同步'), findsNothing);
@@ -402,9 +412,9 @@ void main() {
       await tester.pumpWidget(YunongApp(themeController: controller));
       await tester.pumpAndSettle();
 
-      // 整簇 = 问候语上沿 → chip 下沿；内容区 = 提示条以下 → 输入框以上
-      final double clusterTop = tester.getTopLeft(find.text('今天想从哪儿开始？')).dy;
-      final double clusterBottom = tester.getBottomLeft(find.text('这学期一共几门课？')).dy;
+      // 整簇 = 问候语上沿 → chip 下沿；内容区 = 顶栏下沿 → 输入框以上
+      final double clusterTop = tester.getTopLeft(find.text(ChatS.emptyHeadline)).dy;
+      final double clusterBottom = tester.getBottomLeft(find.text(ChatS.v2Suggestions.last)).dy;
       final double clusterCenter = (clusterTop + clusterBottom) / 2;
 
       // t132：横幅已移除（信息收进 ⓘ）→ 内容区上沿改用顶栏下沿

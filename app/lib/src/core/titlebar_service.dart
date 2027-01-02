@@ -1,85 +1,61 @@
-// 标题栏跟随主题（t84）：接 Rust `yunong_set_titlebar_dark(int32_t dark)`。
+// 标题栏跟随主题（v2 纯 Dart：通过 MethodChannel `yunong/titlebar` 调 Windows DWM）。
 //
-// # 契约（Rust 侧 t75 已实现并用像素实测）
-// ```
-// char* yunong_set_titlebar_dark(int32_t dark);
-//   {"ok":true,"data":{"dark":true,"attribute":20,"hwnd":...}}
-//   {"ok":false,"code":"UNSUPPORTED"}   非 Windows（忽略）
-//   {"ok":false,"code":"NOT_FOUND"}     窗口还没建（正常时序，忽略/重试一次）
-// ```
+// 契约：
+// - 通道名：`yunong/titlebar`
+// - 方法：`setDark`，参数：`{'dark': bool}`
+// - 返回：`''` 表示成功；`'NOT_FOUND'` 表示窗口句柄尚未就绪（重试一次）；`'UNSUPPORTED'` 表示非 Windows 或无原生实现。
 //
-// # 所有权约定（与 chat 回调同一条规则）
-// 返回值指针由 Rust `into_raw` 移交所有权：**必须先 `toDartString()` 拷贝，再 `yunong_free_string()`**。
-// 不释放会泄漏；重复释放是 UB。一个指针只 free 一次。
-//
-// # 失败策略
-// 标题栏只是装饰：任何失败（符号缺失、非 Windows、窗口未就绪、JSON 异常）**都不得影响启动或其它功能**。
+// 失败策略：标题栏只是装饰，任何异常（含 MissingPluginException / PlatformException）均安全吞掉并返回 `'UNSUPPORTED'`，
+// 绝不影响启动或其他功能。
 
-import 'dart:convert';
-import 'dart:ffi';
+import 'package:flutter/services.dart';
 
-import 'package:ffi/ffi.dart';
-
-import 'ffi_bindings.dart';
 import '../theme/theme_controller.dart';
 
-/// 抽象：测试可注入，不需要真 DLL。
+/// 抽象：测试可注入，生产默认 [MethodChannelTitleBarBackend]。
 abstract class TitleBarBackend {
-  /// 返回 Rust 给的 code（`''` 表示成功）；实现不得抛异常。
+  /// 返回状态码（`''` 表示成功）；实现不得抛异常。
   Future<String> setDark(bool dark);
 }
 
-/// 真 FFI 实现。
-class FfiTitleBarBackend implements TitleBarBackend {
-  FfiTitleBarBackend() {
-    // 打不开核心库（例如纯 widget 测试环境）也算 UNSUPPORTED，绝不抛到启动流程
-    try {
-      _lib = CoreLibrary.openCoreLibrary();
-    } on Object {
-      _lib = null;
-    }
-  }
+/// 纯 Dart + Flutter MethodChannel 实现（Windows runner 在 `flutter_window.cpp` 处理 `setDark`）。
+class MethodChannelTitleBarBackend implements TitleBarBackend {
+  MethodChannelTitleBarBackend({MethodChannel? channel})
+      : _channel = channel ?? const MethodChannel(channelName);
 
-  late final DynamicLibrary? _lib;
+  static const String channelName = 'yunong/titlebar';
+
+  final MethodChannel _channel;
 
   @override
   Future<String> setDark(bool dark) async {
     try {
-      final DynamicLibrary? lib = _lib;
-      if (lib == null) {
-        return 'UNSUPPORTED';
+      final Object? result = await _channel.invokeMethod<Object?>(
+        'setDark',
+        <String, Object?>{'dark': dark},
+      );
+      if (result == null || result == true || result == '') {
+        return '';
       }
-      final Pointer<Utf8> Function(int) setDarkFn;
-      final void Function(Pointer<Utf8>) freeFn;
-      try {
-        setDarkFn = lib.lookupFunction<Pointer<Utf8> Function(Int32), Pointer<Utf8> Function(int)>(
-            'yunong_set_titlebar_dark');
-        freeFn = lib.lookupFunction<Void Function(Pointer<Utf8>), void Function(Pointer<Utf8>)>(
-            'yunong_free_string');
-      } on ArgumentError {
-        return 'UNSUPPORTED';
+      if (result is String) {
+        return result;
       }
-      final Pointer<Utf8> result = setDarkFn(dark ? 1 : 0);
-      if (result == nullptr) {
-        return 'UNSUPPORTED';
-      }
-      // 所有权：先拷贝，再释放（只 free 一次）
-      final String json = result.toDartString();
-      freeFn(result);
-      final decoded = jsonDecode(json);
-      if (decoded is Map<String, dynamic>) {
-        if (decoded['ok'] == true) {
+      if (result is Map<Object?, Object?>) {
+        if (result['ok'] == true) {
           return '';
         }
-        final code = decoded['code'];
+        final Object? code = result['code'];
         if (code is String) {
           return code;
         }
       }
-      return 'UNKNOWN';
+      return '';
+    } on MissingPluginException {
+      return 'UNSUPPORTED';
+    } on PlatformException catch (err) {
+      return err.code.isEmpty ? 'UNSUPPORTED' : err.code;
     } on Object {
-      // 任何异常都不得冒泡到启动流程
-      return 'UNKNOWN';
+      return 'UNSUPPORTED';
     }
   }
 }
@@ -88,11 +64,14 @@ class FfiTitleBarBackend implements TitleBarBackend {
 bool titleBarDarkFor(AppThemeId id) => id == AppThemeId.deepGlass;
 
 /// 把主题同步到原生标题栏；`NOT_FOUND`（窗口未建）重试一次。
-Future<void> syncTitleBar(TitleBarBackend backend, AppThemeId id, {Future<void> Function(Duration)? sleep}) async {
-  final dark = titleBarDarkFor(id);
-  final code = await backend.setDark(dark);
+Future<void> syncTitleBar(
+  TitleBarBackend backend,
+  AppThemeId id, {
+  Future<void> Function(Duration)? sleep,
+}) async {
+  final bool dark = titleBarDarkFor(id);
+  final String code = await backend.setDark(dark);
   if (code == 'NOT_FOUND') {
-    // 启动早期窗口还没建：稍后重试一次即可，不必提示用户
     await (sleep ?? Future<void>.delayed)(const Duration(milliseconds: 400));
     await backend.setDark(dark);
   }

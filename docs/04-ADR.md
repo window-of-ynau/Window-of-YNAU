@@ -775,6 +775,9 @@ Android 用系统 CookieManager（应用私有目录）。端侧代码**从不�
 | 16 | 契约可表达性升级（C1 `tool_calls` / C6 一事件多 Chunk） | ✅ 已定 |
 | 17 | 并行调用归位（C9 `Chunk::ToolCall.index`） | ✅ 已定 |
 | 18 | 校务会话存 WebView profile，不入库 | ✅ 已定 |
+| 19 | RAG 2.0：哈希驱动语料、搜索抽象与三档待遇 | 🔄 已由 ADR-21 修订（知识包改信封加密租约，搜索统一走代理/BYOK） |
+| 20 | 语言分层：Rust 内核 + Go 新增控制面 | ⛔ 已由 ADR-21 取代 |
+| 21 | v2 架构收敛：端侧纯 Dart、云端纯 Go、加密知识包租约与通用教育工作台底座 | ✅ 已定（2026-12，v2 主线基准） |
 
 
 ---
@@ -997,3 +1000,14 @@ ADR-19 决策 2 原文要求"同一标识至少 2 个不同账户引用才进候
 - **数据与契约所有权**：PG schema 仍由 `crates/server/migrations` **唯一拥有**，Go 只读写、**不建表 / 不跑迁移**；错误信封 `{ok:false,error:{code,message,request_id,details}}` 与 `ErrorCode`（`crates/shared/src/error.rs`）是唯一契约，Go 侧以常量 + 契约测试对齐；`/api/v1/*` 以 OpenAPI 为单一事实源，Go 新增路由必须进同一份 spec。
 - **可行性风险（已知并接受）**：双语言 CI/依赖/安全扫描成本、Go GC 的 P99 尖刺（只要不用于数据面即可接受）、团队双栈负担。用度量门（改一次需求的端到端时间、cold/incremental build、CI 时长、P50/P99、每连接内存）决定是否扩大 Go 范围。
 - **试点选择**：第一个试点 = **RAG 外部抓取 worker**（纯外部 IO、不在用户在线路径、改动频繁），以 **PG 表为契约**独立进程运行，Rust 的检索/哈希/落库不变量保持不变，且带一键回退开关（见落地清单 §4）。
+
+---
+
+## ADR-21 v2 架构收敛：端侧纯 Dart、云端纯 Go（`chi`）、加密知识包租约与通用教育工作台底座
+
+**状态**：已定稿（2026-12，取代 ADR-07 与 ADR-20；修订 ADR-19）  
+**完整正文与实施细则**：见 [docs/adr/0021-v2-dart-go-platform.md](adr/0021-v2-dart-go-platform.md) 与 [docs/v2-架构与迁移方案.md](v2-架构与迁移方案.md)。
+
+### 一句话结论
+
+端侧去掉 Rust `cdylib` 全面收敛为**纯 Flutter/Dart**（Windows PC 全功能 + Android 轻量，不做 Flutter Web）；云端一步到位全面收敛为**纯 Go（`go-chi/chi/v5` + `pgx/v5` + PostgreSQL 16/pgvector）**；商业知识包采用**预编译 SQLCipher + Ed25519 增量签名 + 24~72h 租约 DEK**；免费用户纯 BYOK（模型 + 搜索 Key 自填，零云端成本），付费套餐享受模型代理 + 搜索代理 + 知识包实时增量同步；端侧融合类 DeepTutor 骨架（Turn / Tools+Capabilities / L1-L3 记忆 / DSH-DCP 零 LLM 压缩）与中英文论文写作，并通过白标配置与 `adapters/campus_ynau/` 解耦支持多高校与多教育场景复用。

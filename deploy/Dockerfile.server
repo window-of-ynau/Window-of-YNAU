@@ -1,71 +1,39 @@
-# 云农之窗服务端镜像（多阶段）。
+# 云农之窗 v2 纯 Go 服务端镜像（多阶段，ADR-21 / Wave 2）
 #
 # 约定：
-# - 构建上下文是**仓库根目录**（见 deploy/docker-compose.yml 的 context: ..），
-#   所以下面所有 COPY 路径都相对仓库根。
-# - sqlx 按运行期查询（query/query_as）使用，构建期**不连数据库**，因此这里不需要
-#   DATABASE_URL，也不会有"构建时数据库不可达"的失败。
-# - Cargo.lock 必须提交；应用型 workspace 不锁依赖，线上和本地就不是同一份二进制。
-# - rust:1.97 tag 是否已发布未确认，这里用 `rust:1-slim-bookworm`（跟随 1.x 最新 + Debian 12）。
-#   需要绝对可复现时，改成实测过的 `rust:1.<minor>-slim-bookworm` 并同步 CI。
-# - 构建阶段若某个依赖需要 openssl（openssl-sys），在 builder 里补
-#   `apt-get install -y --no-install-recommends pkg-config libssl-dev`；
-#   运行阶段对应补 `libssl3`。当前默认按 rustls 系假设，只装 ca-certificates。
+# - 构建上下文是仓库根目录（context: ..），Go 模块在 server/ 下。
+# - 运行镜像仅含静态编译的 Go 单二进制与 CA 证书，非 root（uid/gid 10001）。
 
-FROM rust:1-slim-bookworm AS builder
+FROM golang:1-bookworm AS builder
 
-WORKDIR /app
+WORKDIR /src/server
 
-# ---------------------------------------------------------------------------
-# 依赖缓存层：只复制清单，先用空壳源码把第三方依赖编译掉。
-# 之后改业务代码时这一层仍然命中，不会重编依赖。
-# 假设：core / shared 是 lib crate，server 是 bin crate（产物 target/release/yunong-server）。
-# 新增 crate、或把 [[bin]] path 改到别处时，这里的 COPY 与空壳文件必须同步改，
-# 否则 workspace 解析或目标名会不匹配。
-# ---------------------------------------------------------------------------
-COPY Cargo.toml Cargo.lock ./
-COPY crates/core/Cargo.toml crates/core/Cargo.toml
-COPY crates/server/Cargo.toml crates/server/Cargo.toml
-COPY crates/shared/Cargo.toml crates/shared/Cargo.toml
+# 依赖缓存层：先拷贝 go.mod / go.sum 下载依赖
+COPY server/go.mod server/go.sum ./
+RUN go mod download
 
-RUN mkdir -p crates/core/src crates/server/src crates/shared/src \
-    && : > crates/core/src/lib.rs \
-    && : > crates/shared/src/lib.rs \
-    && : > crates/server/src/lib.rs \
-    && printf 'fn main() {}\n' > crates/server/src/main.rs \
-    && cargo build --release -p yunong-server
+# 拷贝服务端源码并静态编译
+COPY server/ ./
 
-# ---------------------------------------------------------------------------
-# 源码层：真实的 crates/ 覆盖空壳，只重编 workspace 自身的 crate。
-# ---------------------------------------------------------------------------
-COPY crates ./crates
-
-# 关键：`COPY` 会保留宿主机文件的 mtime，而上一层里空壳源码刚被创建，mtime 更新。
-# 若直接 build，cargo 按 mtime 判定"没变"，会**跳过**重编并继续沿用空壳 `fn main(){}`，
-# 镜像里就会打包一个立刻退出的假二进制（本轮实测踩到：314KB、exit 0、无任何日志）。
-# 因此先统一 touch 刷新 mtime，再编译。
-RUN find crates -name '*.rs' -exec touch {} + \
-    && cargo build --release -p yunong-server \
-    && size=$(stat -c%s target/release/yunong-server) \
+ARG VERSION=2.0.0-go
+RUN CGO_ENABLED=0 GOOS=linux go build \
+    -trimpath \
+    -ldflags="-s -w" \
+    -o /out/yunong-server \
+    ./cmd/server \
+    && size=$(stat -c%s /out/yunong-server) \
     && echo "yunong-server 二进制大小：${size} bytes" \
     && test "$size" -gt 2000000
 
-# 构建期冒烟：真实二进制启动后会打印"启动中"，空壳不会。
-# 无数据库模式下它会 warn 后继续监听，这里只取前几行就退出，不占端口。
-RUN (timeout 5 target/release/yunong-server 2>&1 || true) | tee /tmp/boot.log \
+# 构建期冒烟：确认真实二进制可启动并打印「启动中」日志
+RUN (timeout 3 env APP_VERSION="${VERSION}" /out/yunong-server 2>&1 || true) | tee /tmp/boot.log \
     && grep -q "启动中" /tmp/boot.log
 
-# ---------------------------------------------------------------------------
-# 运行阶段：只要二进制和 CA 证书，不带工具链、不带源码、不带 .env。
-# ---------------------------------------------------------------------------
 FROM debian:bookworm-slim AS runtime
 
-# ---- OCI 镜像元数据：容器里跑的是哪个提交，必须能从镜像本身回答（L3 复核要求）----
-# CI / release 构建时传 --build-arg；本地手动构建请传 GIT_SHA=$(git rev-parse HEAD)，
-# 否则 scripts/docker-smoke.sh 的"revision 标签长度 40"断言会拦下来。
 ARG GIT_SHA=""
 ARG BUILD_DATE=""
-ARG VERSION=""
+ARG VERSION="2.0.0-go"
 LABEL org.opencontainers.image.revision="${GIT_SHA}" \
       org.opencontainers.image.created="${BUILD_DATE}" \
       org.opencontainers.image.version="${VERSION}" \
@@ -77,15 +45,15 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-# 非 root 运行：固定 uid/gid，便于挂载卷/日志权限对齐；不给登录 shell。
 RUN groupadd --system --gid 10001 yunong \
     && useradd --system --uid 10001 --gid yunong --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin yunong
 
-COPY --from=builder /app/target/release/yunong-server /usr/local/bin/yunong-server
+COPY --from=builder /out/yunong-server /usr/local/bin/yunong-server
+
+ENV APP_VERSION="${VERSION}"
 
 USER 10001:10001
 
 EXPOSE 8080
 
-# exec 形式，保证 SIGTERM 直达进程，axum 能做 graceful shutdown。
 ENTRYPOINT ["/usr/local/bin/yunong-server"]

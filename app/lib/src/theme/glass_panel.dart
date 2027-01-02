@@ -33,6 +33,7 @@ class GlassPanel extends StatelessWidget {
     this.borderRadius,
     this.padding,
     this.showTopHighlight = true,
+    this.blurSigma,
   });
 
   final Widget child;
@@ -40,6 +41,9 @@ class GlassPanel extends StatelessWidget {
   final BorderRadius? borderRadius;
   final EdgeInsetsGeometry? padding;
   final bool showTopHighlight;
+
+  /// 可选模糊半径覆盖；当有效 sigma ≤ 0 时跳过 `BackdropFilter` 避免多余 `saveLayer`。
+  final double? blurSigma;
 
   @override
   Widget build(BuildContext context) {
@@ -76,12 +80,13 @@ class GlassPanel extends StatelessWidget {
       child: Padding(padding: padding ?? EdgeInsets.zero, child: child),
     );
 
-    if (blurAllowed) {
+    final double effectiveBlur = blurSigma ?? spec.blurSigma;
+    if (blurAllowed && effectiveBlur > 0) {
       // 模糊必须在 ClipRRect 里，否则会把整块画布都糊掉（也会拖慢渲染）
       panel = ClipRRect(
         borderRadius: radius,
         child: BackdropFilter(
-          filter: ImageFilter.blur(sigmaX: spec.blurSigma, sigmaY: spec.blurSigma),
+          filter: ImageFilter.blur(sigmaX: effectiveBlur, sigmaY: effectiveBlur),
           child: panel,
         ),
       );

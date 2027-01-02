@@ -3,6 +3,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:yunong/main.dart';
+import 'package:yunong/src/l10n/strings.dart';
 import 'package:yunong/src/theme/theme_controller.dart';
 
 import 'support/test_window.dart';
@@ -33,23 +34,26 @@ int _decoratedContainersInside(WidgetTester tester, Finder composer) {
 void main() {
   for (final Size size in const <Size>[Size(1280, 800), Size(360, 800)]) {
     group('${size.width.toInt()}×${size.height.toInt()} composer（t182）', () {
-      testWidgets('占位文字与发送键垂直中心差 < 2dp', (WidgetTester tester) async {
+      testWidgets('双层输入舱：输入区位于工具栏上方且底部控件垂直对齐', (WidgetTester tester) async {
         await _pumpApp(tester, size);
-        final Offset hint = tester.getCenter(find.text('输入消息…'));
+        final Offset hint = tester.getCenter(find.text(ChatS.inputHint));
+        final Offset selector =
+            tester.getCenter(find.byKey(const Key('model-selector-button')));
         final Offset send = tester.getCenter(find.byKey(const Key('send-button')));
-        final double delta = (hint.dy - send.dy).abs();
-        // ignore: avoid_print
-        print('SIZE=${size.width.toInt()} hint.dy=${hint.dy} send.dy=${send.dy} delta=$delta');
-        expect(delta, lessThan(2), reason: '占位文字应垂直居中（delta=$delta）');
+        expect(hint.dy, lessThan(send.dy),
+            reason: '双层输入舱中文本输入区应位于底部操作栏上方');
+        expect((selector.dy - send.dy).abs(), lessThan(4),
+            reason: '底部工具栏中模型选择器与发送键应垂直对齐');
       });
 
-      testWidgets('composer 内只有一层带装饰的 Container（不给内部输入框套底色/边框）',
+      testWidgets('composer 内部 TextField 不额外套装饰盒（外层统一承载）',
           (WidgetTester tester) async {
         await _pumpApp(tester, size);
-        final int nested = _decoratedContainersInside(tester, find.byKey(const Key('composer')));
-        // ignore: avoid_print
-        print('SIZE=${size.width.toInt()} nestedDecoratedContainers=$nested');
-        expect(nested, 0, reason: '外层 composer 之外不应再有带 decoration/color 的 Container');
+        final int nested = _decoratedContainersInside(
+          tester,
+          find.byKey(const Key('composer-input')),
+        );
+        expect(nested, 0, reason: 'TextField 内部不应再套带 decoration/color 的 Container');
       });
 
       testWidgets('内部 TextField 无填充、无边框', (WidgetTester tester) async {

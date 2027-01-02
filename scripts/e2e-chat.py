@@ -26,6 +26,7 @@
 """
 
 import argparse
+import base64
 import hashlib
 import json
 import os
@@ -104,12 +105,15 @@ def http_json(
     body: dict | None = None,
     token: str | None = None,
     timeout: float = 30.0,
+    extra_headers: dict[str, str] | None = None,
 ) -> tuple[int, dict, bytes, dict]:
     data = json.dumps(body).encode() if body is not None else None
     request = urllib.request.Request(url, data=data, method=method)
     request.add_header("Content-Type", "application/json")
     if token:
         request.add_header("Authorization", f"Bearer {token}")
+    for k, v in (extra_headers or {}).items():
+        request.add_header(k, v)
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             raw = response.read()
@@ -276,14 +280,14 @@ def main() -> int:
         else:
             raise Failure("PostgreSQL 60s 内没有就绪")
 
-        log("3/7 建 docker 网络 + 用生产 migrate.sh 跑迁移")
+        log("3/7 建 docker 网络 + 用生产 migrate.sh 跑迁移（server/migrations 0001..0010）")
         docker("network", "create", network)
         started = True
         docker("network", "connect", network, db_container)
         repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         docker(
             "run", "--rm", "--network", network,
-            "-v", f"{repo_root}/crates/server/migrations:/migrations:ro",
+            "-v", f"{repo_root}/server/migrations:/migrations:ro",
             "-v", f"{repo_root}/deploy/migrate.sh:/migrate.sh:ro",
             "-e", f"PGHOST={db_container}",
             "-e", f"PGUSER={DB_USER}",
@@ -293,7 +297,12 @@ def main() -> int:
             PG_IMAGE, "/migrate.sh",
         )
 
-        log("4/7 起服务端容器（UPSTREAM_*_URL → mock，抽样 100%，首事件超时 2s）")
+        admin_token = f"e2e-admin-{suffix}"
+        kb_master_key = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
+        kb_signing_seed = base64.b64encode(bytes(range(1, 33))).decode()
+        search_key_sentinel = "sk-e2e-search-secret-never-leak"
+
+        log("4/7 起 Go 服务端容器（UPSTREAM/SEARCH → mock，抽样 100%，首事件超时 2s）")
         docker(
             "run", "-d", "--name", server_container,
             "--network", network,
@@ -301,17 +310,23 @@ def main() -> int:
             "-p", f"127.0.0.1:{args.server_port}:8080",
             "-e", "YUNONG_BIND=0.0.0.0:8080",
             "-e", f"DATABASE_URL=postgres://{DB_USER}:{DB_PASSWORD}@{db_container}:5432/{DB_NAME}",
+            "-e", "YUNONG_ALLOW_PRIVATE_UPSTREAM=true",
+            "-e", f"ADMIN_TOKEN={admin_token}",
+            "-e", "ENTITLEMENT_REQUIRED=true",
+            "-e", "ALLOWED_MODELS=mock-*",
             "-e", f"UPSTREAM_COMPLETIONS_URL=http://host.docker.internal:{args.mock_port}",
             "-e", f"UPSTREAM_RESPONSES_URL=http://host.docker.internal:{args.mock_port}",
             "-e", f"UPSTREAM_MESSAGES_URL=http://host.docker.internal:{args.mock_port}",
             "-e", "UPSTREAM_API_KEY=sk-e2e-mock-not-a-real-key",
+            "-e", "SEARCH_PROVIDER=mock",
+            "-e", f"SEARCH_UPSTREAM_URL=http://host.docker.internal:{args.mock_port}/search",
+            "-e", f"SEARCH_UPSTREAM_KEY={search_key_sentinel}",
+            "-e", f"KB_MASTER_KEY={kb_master_key}",
+            "-e", f"KB_SIGNING_PRIVATE_KEY={kb_signing_seed}",
+            "-e", "KB_LEASE_TTL_HOURS=48",
             "-e", "USAGE_SAMPLE_PERCENT=100",
-            # 抽样盐必须 >=32 字节、且不能含 "0123456789"/"abcdefghij" 这类明显序列：
-            # R3-F1 的启动校验不通过会让服务端直接 panic（容器起不来）。
-            # 生成方式：`openssl rand -hex 32`（64 字符）；下面这个值是给测试固定下来的，**不是真盐**。
             "-e", "YUNONG_SAMPLE_SALT=4f3a9c1e7b2d8065af19c4e3b7d2508f6a1c9e4d3b7f2058c6a92e1d4b7f3085",
             "-e", "UPSTREAM_FIRST_EVENT_TIMEOUT_SECS=2",
-            "-e", "RUST_LOG=info",
             args.image,
         )
         wait_http(f"{base}/healthz", 60, "服务端 /healthz")
@@ -365,7 +380,49 @@ def main() -> int:
         status, _, raw, payload = http_json("POST", f"{base}/api/v1/auth/login", {"email": email, "password": password})
         check(status == 200, f"登录应返回 200，实际 {status}: {raw[:300]!r}")
         token = (payload.get("data") or {}).get("access_token")
+        user_id = (payload.get("data") or {}).get("user_id")
         check(bool(token), f"登录响应里没有 access_token：{payload}")
+
+        log("5.5/7 套餐闸门（未核销前 403 ENTITLEMENT_EXPIRED）→ 管理端发码 → 核销 → 模型白名单校验")
+        for label, method, path, body in [
+            ("chat/stream", "POST", "/api/v1/chat/stream", chat_body(f"e2e-no-ent-{suffix}", "mock-ok")),
+            ("search", "POST", "/api/v1/search", {"query": "云南农大", "max_results": 3}),
+            ("kb/lease", "POST", "/api/v1/kb/lease", {"pack_id": "ynau-e2e"}),
+        ]:
+            st, _, rw, pl = http_json(method, f"{base}{path}", body, token=token)
+            check(st == 403, f"未开通套餐调 {label} 应返回 403，实际 {st}: {rw[:200]!r}")
+            check(
+                (pl.get("error") or {}).get("code") == "ENTITLEMENT_EXPIRED",
+                f"{label} 未开通套餐错误码应为 ENTITLEMENT_EXPIRED，实际 {pl}",
+            )
+
+        st, _, rw, admin_redeem = http_json(
+            "POST",
+            f"{base}/internal/admin/redeem-codes",
+            {"plan_code": "plan_30d", "valid_days": 30, "count": 1, "batch": "e2e"},
+            extra_headers={"X-Admin-Token": admin_token},
+        )
+        check(st == 201, f"管理端生成兑换码应返回 201，实际 {st}: {rw[:300]!r}")
+        redeem_code = ((admin_redeem.get("data") or {}).get("codes") or [None])[0]
+        check(bool(redeem_code), f"未返回兑换码：{admin_redeem}")
+
+        st, _, rw, redeemed = http_json(
+            "POST", f"{base}/api/v1/entitlements/redeem", {"code": redeem_code}, token=token
+        )
+        check(st == 200, f"核销兑换码应返回 200，实际 {st}: {rw[:300]!r}")
+
+        st, _, rw, me = http_json("GET", f"{base}/api/v1/me", token=token)
+        check(st == 200, f"/api/v1/me 应返回 200，实际 {st}: {rw[:300]!r}")
+        check(((me.get("data") or {}).get("entitlement") or {}).get("active") is True, f"/api/v1/me 套餐应生效：{me}")
+
+        st, _, rw, disallowed = http_json(
+            "POST", f"{base}/api/v1/chat/stream", chat_body(f"e2e-bad-model-{suffix}", "gpt-4o-forbidden"), token=token
+        )
+        check(st == 403, f"不在白名单的模型应返回 403，实际 {st}: {rw[:200]!r}")
+        check(
+            (disallowed.get("error") or {}).get("code") == "MODEL_NOT_ALLOWED",
+            f"错误码应为 MODEL_NOT_ALLOWED，实际 {disallowed}",
+        )
 
         log("6/7 正常流：meta 必首 / usage / done 必末且唯一")
         turn_ok = f"e2e-turn-ok-{suffix}"
@@ -467,11 +524,69 @@ def main() -> int:
         check(int(audit) >= 3, f"audit_logs(decision=error) 至少应有 3 条，实际 {audit}")
         log(f"audit_logs(chat.stream, decision=error) = {audit} 条")
 
+        # 7.8 搜索代理 + 加密知识包增量签名/租约 + 管理员封禁即时吊销
+        st, _, rw, search_res = http_json(
+            "POST", f"{base}/api/v1/search", {"query": "选课", "max_results": 3}, token=token
+        )
+        check(st == 200, f"/api/v1/search 应返回 200，实际 {st}: {rw[:300]!r}")
+        check(search_key_sentinel.encode() not in rw, "搜索代理响应泄露了上游密钥")
+        check(bool((search_res.get("data") or {}).get("results")), f"搜索代理未返回结果：{search_res}")
+
+        st, _, rw, pub_res = http_json(
+            "POST",
+            f"{base}/internal/admin/packs/ynau-e2e/publish",
+            {
+                "name": "E2E 知识包",
+                "description": "测试增量包",
+                "school_scope": "ynau",
+                "entries": [
+                    {
+                        "entry_id": "rule-1",
+                        "category": "handbook",
+                        "title": "选课规则",
+                        "content": "每学期初第一周开放选课",
+                        "tags": "选课,教务",
+                        "deleted": False,
+                    }
+                ],
+            },
+            extra_headers={"X-Admin-Token": admin_token},
+        )
+        check(st == 200, f"发布知识包应返回 200，实际 {st}: {rw[:300]!r}")
+
+        st, _, rw, packs_res = http_json("GET", f"{base}/api/v1/kb/packs", token=token)
+        check(st == 200, f"列知识包应返回 200，实际 {st}: {rw[:300]!r}")
+        check(len((packs_res.get("data") or {}).get("packs") or []) >= 1, f"知识包列表为空：{packs_res}")
+
+        st, _, rw, diff_res = http_json("GET", f"{base}/api/v1/kb/packs/ynau-e2e/diff?since=0", token=token)
+        check(st == 200, f"拉知识包 diff 应返回 200，实际 {st}: {rw[:300]!r}")
+        diff_data = diff_res.get("data") or {}
+        check(bool(diff_data.get("signature")) and bool(diff_data.get("signing_pubkey")), f"diff 缺 Ed25519 签名：{diff_data}")
+        check(len(diff_data.get("entries") or []) == 1, f"diff 条目数不对：{diff_data}")
+
+        st, _, rw, lease_res = http_json("POST", f"{base}/api/v1/kb/lease", {"pack_id": "ynau-e2e"}, token=token)
+        check(st == 200, f"申请 DEK 租约应返回 200，实际 {st}: {rw[:300]!r}")
+        lease_data = lease_res.get("data") or {}
+        dek_bytes = base64.b64decode(lease_data.get("dek_b64") or "")
+        check(len(dek_bytes) == 32, f"DEK 应为 32 字节，实际 {len(dek_bytes)}")
+        check(24 <= int(lease_data.get("ttl_hours") or 0) <= 72, f"租约 TTL 应在 24~72h，实际 {lease_data}")
+
+        if user_id:
+            st, _, rw, _ = http_json(
+                "POST",
+                f"{base}/internal/admin/users/{user_id}/disable",
+                {},
+                extra_headers={"X-Admin-Token": admin_token},
+            )
+            check(st == 200, f"管理员封禁用户应返回 200，实际 {st}: {rw[:200]!r}")
+            st, _, rw, _ = http_json("GET", f"{base}/api/v1/me", token=token)
+            check(st == 401, f"封禁后原令牌应立即 401，实际 {st}: {rw[:200]!r}")
+
         print(
             "\n".join(
                 [
                     "E2E_OK",
-                    "  scenarios: ok / upstream-500 / non-sse / stream-error / open-timeout-504 / silent-stream-timeout",
+                    "  scenarios: entitlement-gate / redeem / model-allowlist / ok / upstream-500 / non-sse / stream-error / open-timeout-504 / silent-stream-timeout / search-proxy / kb-diff-lease / admin-disable",
                     f"  usage_samples: turn={turn_ok} tokens_in=11 tokens_out=7 estimated=false",
                     f"  audit_logs(decision=error): {audit}",
                 ]

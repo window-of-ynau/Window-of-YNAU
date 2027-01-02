@@ -8,7 +8,8 @@ import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/services.dart' show Clipboard, ClipboardData;
 
-import '../core/ffi_bindings.dart';
+import '../core/debug_flags.dart';
+import '../core/core_status.dart';
 import 'campus_entries.dart';
 import 'portal_api.dart';
 import '../core/timetable_service.dart';
@@ -28,6 +29,7 @@ class TimetablePage extends StatefulWidget {
     this.fetcher,
     this.initialTerm = '2026-2027-1',
     this.fixtureLoader,
+    this.clock,
   });
 
   final TimetableService service;
@@ -41,6 +43,8 @@ class TimetablePage extends StatefulWidget {
   final SchoolFetcher? fetcher;
 
   final String initialTerm;
+
+  final DateTime Function()? clock;
 
   @override
   State<TimetablePage> createState() => _TimetablePageState();
@@ -136,6 +140,8 @@ class _TimetablePageState extends State<TimetablePage> {
       _courses = const <StoredCourse>[];
       _warnings = const <String>[];
       _failure = null;
+      _selectedWeek = null;
+      _weekcount = null;
       _termStartDraft = suggestedTermStart(_currentTerm);
     });
     unawaited(_loadCoursesFromDb());
@@ -200,6 +206,7 @@ class _TimetablePageState extends State<TimetablePage> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final bool showDebugTools = DebugFlags.showDebugEntries;
     // t149：课表页的「学期」输入框会弹文本选择菜单，它读的是**本页 context 的主题**。
     // 用 OpaqueMenuScope 兜一层，保证菜单表面一定不透明（透底会让菜单文字与课程块混色）。
     return OpaqueMenuScope(
@@ -237,30 +244,33 @@ class _TimetablePageState extends State<TimetablePage> {
                     icon: const Icon(Icons.login, size: 18),
                     label: const Text('登录并抓取课表'),
                   ),
-                  OutlinedButton.icon(
-                    onPressed: _busy ? null : () => _importFixture(revamped: false),
-                    style: _compactButtonStyle,
-                    icon: const Icon(Icons.description_outlined, size: 18),
-                    label: const Text('导入内置样本'),
-                  ),
-                  OutlinedButton.icon(
-                    onPressed: _busy ? null : () => _importFixture(revamped: true),
-                    style: _compactButtonStyle,
-                    icon: const Icon(Icons.bug_report_outlined, size: 18),
-                    label: const Text('模拟页面改版'),
-                  ),
+                  if (showDebugTools) ...<Widget>[
+                    OutlinedButton.icon(
+                      onPressed: _busy ? null : () => _importFixture(revamped: false),
+                      style: _compactButtonStyle,
+                      icon: const Icon(Icons.description_outlined, size: 18),
+                      label: const Text('导入内置样本'),
+                    ),
+                    OutlinedButton.icon(
+                      onPressed: _busy ? null : () => _importFixture(revamped: true),
+                      style: _compactButtonStyle,
+                      icon: const Icon(Icons.bug_report_outlined, size: 18),
+                      label: const Text('模拟页面改版'),
+                    ),
+                  ],
                   OutlinedButton.icon(
                     onPressed: _busy ? null : _exportIcs,
                     style: _compactButtonStyle,
                     icon: const Icon(Icons.event_available, size: 18),
                     label: const Text('导出到日历'),
                   ),
-                  TextButton.icon(
-                    onPressed: _busy ? null : _importFromClipboard,
-                    style: _compactButtonStyle,
-                    icon: const Icon(Icons.content_paste, size: 18),
-                    label: const Text('从剪贴板导入'),
-                  ),
+                  if (showDebugTools)
+                    TextButton.icon(
+                      onPressed: _busy ? null : _importFromClipboard,
+                      style: _compactButtonStyle,
+                      icon: const Icon(Icons.content_paste, size: 18),
+                      label: const Text('从剪贴板导入'),
+                    ),
                   // 「本学期 N 门课 / 最近一次抓取结果」合成一个 chip。
                   // 原来它单独占一行（"已从门户接口抓取，本学期 9 门课"），
                   // 1280×720 下白吃 22px 竖向空间，导致 10 节看不全。
@@ -298,8 +308,11 @@ class _TimetablePageState extends State<TimetablePage> {
               ),
               const SizedBox(height: 8),
               Text(
-                '取数说明：课表 HTML 只交给端侧核心解析；Cookie 只留在本机 WebView，'
-                '不上传、不打印。调试按钮是确定性回归入口，不需要登录。',
+                showDebugTools
+                    ? '取数说明：课表 HTML 只交给端侧核心解析；Cookie 只留在本机 WebView，'
+                        '不上传、不打印。调试按钮是确定性回归入口，不需要登录。'
+                    : '取数说明：课表数据只在本地解析与保存；Cookie 只留在本机 WebView，'
+                        '不上传、不打印。',
                 style: theme.textTheme.bodySmall?.copyWith(color: theme.hintColor),
               ),
             ],
@@ -344,17 +357,31 @@ class _TimetablePageState extends State<TimetablePage> {
     );
   }
 
+  DateTime get _now => (widget.clock ?? DateTime.now)();
+
   /// 今天所在周（用学期锚点算）；算不出来返回 null。
   int? get _todayWeek {
     final draft = _termStartDraft;
     if (draft == null) {
       return null;
     }
-    final week = currentWeek(termStart: draft, today: DateTime.now());
+    final week = currentWeek(termStart: draft, today: _now);
     if (week == null || week < 1) {
       return null;
     }
     return week;
+  }
+
+  int? get _maxCourseWeek {
+    int? maxWeek;
+    for (final StoredCourse course in _courses) {
+      for (final int w in expandWeeks(course.weeks)) {
+        if (maxWeek == null || w > maxWeek) {
+          maxWeek = w;
+        }
+      }
+    }
+    return maxWeek;
   }
 
   /// 视图默认周：当前周优先；算不出来 / 超出总周数时回第 1 周。
@@ -363,14 +390,14 @@ class _TimetablePageState extends State<TimetablePage> {
     if (week == null) {
       return 1;
     }
-    final total = _weekcount;
+    final total = _weekcount ?? _maxCourseWeek;
     if (total != null && week > total) {
       return 1;
     }
     return week;
   }
 
-  int get _week => _selectedWeek ??= _resolveInitialWeek();
+  int get _week => _selectedWeek ?? _resolveInitialWeek();
 
   void _changeWeek(int delta) {
     final next = _week + delta;
@@ -417,7 +444,7 @@ class _TimetablePageState extends State<TimetablePage> {
   }
 
   /// 今天所在列（1=周一 … 7=周日）：只有"查看的是本周 + 已确认学期开始日"才给。
-  int? get _todayColumn => _isThisWeek ? DateTime.now().weekday : null;
+  int? get _todayColumn => _isThisWeek ? _now.weekday : null;
 
   /// 今天第一节的节次：进入/切到本周时滚到那里。今天没课就不滚（返回 null）。
   int? get _todayFirstPeriod {
@@ -641,11 +668,13 @@ class _TimetablePageState extends State<TimetablePage> {
     final fetcher = widget.fetcher;
     if (fetcher == null || !fetcher.isAvailable) {
       final reason = fetcher?.unavailableReason ?? '当前构建未包含 WebView（调试构建）';
+      final String suffix =
+          DebugFlags.showDebugEntries ? '；可以先用"导入内置样本"验证链路。' : '。';
       setState(() {
         _failure = TimetableException(
           code: 'NO_WEBVIEW',
           userHint: '暂时无法在应用内登录校务系统',
-          message: '$reason；可以先用"导入内置样本"验证链路。',
+          message: '$reason$suffix',
         );
       });
       return;
@@ -961,10 +990,10 @@ class _TimetablePageState extends State<TimetablePage> {
     if (draft == null) {
       return null;
     }
-    return currentWeek(termStart: draft, today: DateTime.now());
+    return currentWeek(termStart: draft, today: _now);
   }
   Future<void> _editTermStart() async {
-    final initial = _termStartDraft ?? DateTime.now();
+    final initial = _termStartDraft ?? _now;
     final picked = await showDatePicker(
       context: context,
       initialDate: initial,
@@ -973,7 +1002,11 @@ class _TimetablePageState extends State<TimetablePage> {
       helpText: '学期开始日（第 1 周周一）',
     );
     if (picked != null && mounted) {
-      setState(() => _termStartDraft = mondayOf(picked));
+      setState(() {
+        _termStartDraft = mondayOf(picked);
+        _selectedWeek = null;
+      });
+      await _saveTermStart();
     }
   }
 

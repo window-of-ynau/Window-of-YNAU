@@ -10,9 +10,12 @@ dependencies:
     sdk: flutter
   # 校务系统内嵌浏览器（ADR-11：Cookie 只留本机）；自带 Windows 实现，不再引 webview_windows
   flutter_inappwebview: ^6.1.5
-  # 纯 Dart 包（不是插件）：dart:ffi 的 Utf8/内存辅助
-  ffi: ^2.1.0
   path_provider: ^2.1.6
+  sqlite3: ^3.9.4
+  html: ^0.15.8
+  http: ^1.7.0
+  crypto: ^3.0.8
+  cryptography: ^2.9.0
 
 dev_dependencies:
   flutter_test:

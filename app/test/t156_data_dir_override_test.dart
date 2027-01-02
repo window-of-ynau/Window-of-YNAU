@@ -138,7 +138,7 @@ void main() {
 
       expect(AppPaths.dataDir, dir);
       expect(AppPaths.databasePath, startsWith(dir));
-      expect(AppPaths.databasePath, endsWith('yunong.db'));
+      expect(AppPaths.databasePath, endsWith('personal.db'));
       expect(AppPaths.settingsPath, startsWith(dir));
       expect(AppPaths.settingsPath, endsWith('settings.json'));
       expect(AppPaths.webViewDataDir, startsWith(dir));

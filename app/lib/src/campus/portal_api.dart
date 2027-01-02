@@ -14,6 +14,8 @@
 
 import 'dart:convert';
 
+import '../core/calendar/week_parser.dart';
+
 /// 【t148】页面侧**可重复调用**的抓取入口：`window.__yunongGrabHtml()`。
 ///
 /// - 幂等：任意时刻可调，重复调用不产生副作用（只读 DOM）；
@@ -144,33 +146,9 @@ const Map<String, String> kSeededTermStarts = <String, String>{
 DateTime? suggestedTermStart(String term) =>
     parseTermStart(kSeededTermStarts[term] ?? '');
 
-/// 展开周次字符串（`1-16` / `1-8,10-16` / `1,3,5`）为周号集合。
+/// 展开周次字符串（支持 `1-16` / `1-8,10-16` / `1-8单,2-16双` / `1,3,5`）为周号集合。
 /// 解析不出来就返回空集合（不做猜测）。
-Set<int> expandWeeks(String spec) {
-  final weeks = <int>{};
-  for (final part in spec.split(',')) {
-    final text = part.trim();
-    if (text.isEmpty) {
-      continue;
-    }
-    final dash = text.indexOf('-');
-    if (dash > 0) {
-      final start = int.tryParse(text.substring(0, dash).trim());
-      final end = int.tryParse(text.substring(dash + 1).trim());
-      if (start != null && end != null && start <= end && end - start <= 60) {
-        for (var week = start; week <= end; week++) {
-          weeks.add(week);
-        }
-      }
-      continue;
-    }
-    final single = int.tryParse(text);
-    if (single != null && single > 0) {
-      weeks.add(single);
-    }
-  }
-  return weeks;
-}
+Set<int> expandWeeks(String spec) => parseWeeks(spec).toSet();
 
 /// 这门课在第 `week` 周是否有课。
 bool occursInWeek(String weeksSpec, int week) {
@@ -235,12 +213,9 @@ String weekRangeLabel({required DateTime termStart, required int week}) {
   return '${formatShortDate(start)} ~ ${formatShortDate(end)}';
 }
 
-/// 解析用户确认过的开学日；坏值返回 `null`（调用方退回默认值）。
+/// 解析用户确认过的开学日；坏值或非法日期（如 `2026-02-31`）返回 `null`。
 DateTime? parseTermStart(String value) {
-  if (value.isEmpty) {
-    return null;
-  }
-  final parsed = DateTime.tryParse(value);
+  final DateTime? parsed = parseIsoDate(value);
   return parsed == null ? null : mondayOf(parsed);
 }
 
@@ -666,36 +641,72 @@ const String kPortalScheduleScript = r'''
   var DIAG = {
     xhrSeen: 0, cardIdSource: '', cardIdPrefix: '', autoTried: 0,
     hookInstalled: true, candidates: 0, years: '', probeFailed: false, probeResults: [], probeParams: null, steps: [], probeAttempts: 0,
-    silentErrors: [], probeBadJson: 0
+    silentErrors: [], diagLogs: [], probeBadJson: 0
   };
   // **没有任何"从页面打开算起"的绝对超时**：只有"无进展兜底"（见 watchdog）
   var LAST_PROGRESS = { at: Date.now(), what: 'start' };
   var NO_PROGRESS_MS = 15000;
   var timeoutPosted = false;
+  var PROBING = false;
+  var RESCAN_TIMER = null;
+  var WATCH_TIMER = null;
+  var PROGRESS_TIMER = null;
+  var FLUSH_TIMER = null;
+  var CARD_OBSERVER = null;
 
   function progress(what) {
     LAST_PROGRESS = { at: Date.now(), what: what };
     timeoutPosted = false;
   }
 
+  function sanitizeDiagText(text) {
+    return String(text == null ? '' : text)
+      .replace(/(JSESSIONID|CASTGC|MOD_AUTH_CAS|route|ticket|token|access_token|password)\s*[:=]\s*[^\s;&,"'<>]+/gi, '$1=<redacted>')
+      .replace(/\b[0-9a-fA-F]{32}\b/g, '<cardId>')
+      .replace(/\s+/g, ' ')
+      .slice(0, 120);
+  }
+
+  function stopDiscoveryTimers() {
+    if (RESCAN_TIMER) { clearInterval(RESCAN_TIMER); RESCAN_TIMER = null; }
+    if (WATCH_TIMER) { clearInterval(WATCH_TIMER); WATCH_TIMER = null; }
+    if (PROGRESS_TIMER) { clearInterval(PROGRESS_TIMER); PROGRESS_TIMER = null; }
+    if (CARD_OBSERVER) {
+      try { CARD_OBSERVER.disconnect(); } catch (e) { noteDiagnostic('observer.disconnect', e); }
+      CARD_OBSERVER = null;
+    }
+  }
+
+  // 非致命分支的结构化脱敏诊断记录（不再使用空 catch {} 静默吞异常）。
+  function noteDiagnostic(where, e) {
+    try {
+      var name = (e && e.name) ? String(e.name) : 'Error';
+      var msg = sanitizeDiagText((e && e.message) ? e.message : e);
+      DIAG.diagLogs = DIAG.diagLogs || [];
+      if (DIAG.diagLogs.length < 30) {
+        DIAG.diagLogs.push(where + ':' + name + ':' + msg);
+      }
+    } catch (e2) {
+      if (DIAG.diagLogs && DIAG.diagLogs.length < 30) {
+        DIAG.diagLogs.push(where + ':diag-format-failed');
+      }
+    }
+  }
+
   // 【#54】关键路径的异常**不再 `catch (e) {}` 静默吞**：统一记进 `DIAG.silentErrors`，
   // 由 `__yunongDiagnostics()` 上报，Dart 侧写进失败详情（用户可「复制诊断信息」发给我们）。
-  //
-  // 只给**关键路径**用：hook 安装/捕获、桥接状态写入、MutationObserver、探测 JSON 解析、
-  // 按周取数失败。以下这些 catch 仍刻意保持静默（有回退或纯诊断，逐条上报只会淹没关键错误）：
-  // termFromDom / cardIdFromPage / scanSources（跨域 iframe）/ autoTrigger 的 DOM 点击 /
-  // document.title / 滚动选中 —— 失败时仍有其它路径产出结果。
   function noteError(where, e) {
     try {
       var name = (e && e.name) ? String(e.name) : 'Error';
-      var msg = (e && e.message) ? String(e.message) : String(e == null ? '' : e);
-      msg = msg.replace(/\s+/g, ' ').slice(0, 120);
+      var msg = sanitizeDiagText((e && e.message) ? e.message : e);
       DIAG.silentErrors = DIAG.silentErrors || [];
       if (DIAG.silentErrors.length < 20) {
         DIAG.silentErrors.push(where + ':' + name + ':' + msg);
       }
       DIAG.steps.push('err ' + where + '：' + name + ' ' + msg);
-    } catch (e2) {}
+    } catch (e2) {
+      noteDiagnostic('noteError', e2);
+    }
   }
 
   // t94：注入脚本可能早于 flutter_inappwebview 的 polyfill（AT_DOCUMENT_START），
@@ -751,10 +762,10 @@ const String kPortalScheduleScript = r'''
     }
   }
   try {
-    setInterval(flushPending, 200);
+    FLUSH_TIMER = setInterval(flushPending, 200);
     window.addEventListener('load', flushPending);
     document.addEventListener('DOMContentLoaded', flushPending);
-  } catch (e) {}
+  } catch (e) { noteDiagnostic('flush.init', e); }
 
   function parseUrl(raw) {
     try { return new URL(raw, location.href); } catch (e) { return null; }
@@ -768,7 +779,7 @@ const String kPortalScheduleScript = r'''
       window.__yunongXhrLog = window.__yunongXhrLog || [];
       window.__yunongXhrLog.push({ url: String(rawUrl || ''), body: '' });
       if (window.__yunongXhrLog.length > 20) { window.__yunongXhrLog.shift(); }
-    } catch (e0) {}
+    } catch (e0) { noteDiagnostic('capture.xhrLog', e0); }
     var url = parseUrl(rawUrl);
     if (!url || url.pathname.indexOf(API) < 0) { return; }
     var cardId = url.searchParams.get('cardId') || '';
@@ -776,6 +787,7 @@ const String kPortalScheduleScript = r'''
     if (!cardId || !years) { return; }
     if (TEMPLATE && TEMPLATE.cardId === cardId && TEMPLATE.years === years) { return; }
     TEMPLATE = { cardId: cardId, years: years, weekcount: 20, weekcountFromApi: false };
+    stopDiscoveryTimers();
     DIAG.cardIdPrefix = cardId.slice(0, 8);
     DIAG.cardIdSource = 'xhr';
     progress('hook 捕获到课表请求');
@@ -837,7 +849,7 @@ const String kPortalScheduleScript = r'''
 
   window.__yunongDiagnostics = function () {
     var title = '';
-    try { title = document.title || ''; } catch (e) {}
+    try { title = document.title || ''; } catch (e) { noteDiagnostic('diag.title', e); }
     return JSON.stringify({
       stage: STAGE,
       cardDom: !!timetableCardNode(),
@@ -862,7 +874,8 @@ const String kPortalScheduleScript = r'''
       steps: DIAG.steps,
       probeAttempts: DIAG.probeAttempts,
       probeBadJson: DIAG.probeBadJson || 0,
-      silentErrors: DIAG.silentErrors || []
+      silentErrors: DIAG.silentErrors || [],
+      diagLogs: DIAG.diagLogs || []
     });
   };
 
@@ -908,14 +921,14 @@ const String kPortalScheduleScript = r'''
       var html = document.documentElement.innerHTML || '';
       var match = html.match(/(20\d{2}-20\d{2}-[12])/);
       if (match) { return match[1]; }
-    } catch (e) {}
+    } catch (e) { noteDiagnostic('termFromDom.html', e); }
     try {
       var nodes = document.querySelectorAll('.ant-select-selection-item, .ant-select span');
       for (var i = 0; i < nodes.length; i++) {
         var text = (nodes[i].textContent || '').trim();
         if (/^20\d{2}-20\d{2}-[12]$/.test(text)) { return text; }
       }
-    } catch (e) {}
+    } catch (e) { noteDiagnostic('termFromDom.select', e); }
     return '';
   }
 
@@ -924,7 +937,8 @@ const String kPortalScheduleScript = r'''
     // 这一步覆盖了"React SPA 把 cardId 放在闭包或 storage 里"的情况 —— 旧实现只看
     // `[data-cardid]` 和 `__INITIAL_STATE__`，所以 owner 那边一直显示「cardId 无」。
     var hints = [];
-    try { hints = JSON.parse(window.__yunongProbeCardIdsRaw ? window.__yunongProbeCardIdsRaw() : '[]'); } catch (e0) {}
+    try { hints = JSON.parse(window.__yunongProbeCardIdsRaw ? window.__yunongProbeCardIdsRaw() : '[]'); }
+    catch (e0) { noteDiagnostic('cardId.rawHints', e0); }
     if (hints && hints.length) {
       for (var h = 0; h < hints.length; h++) {
         if (hints[h] && hints[h].v) {
@@ -938,7 +952,7 @@ const String kPortalScheduleScript = r'''
         var attrValue = el.getAttribute('data-cardid') || '';
         if (attrValue.length >= 8) { return { cardId: attrValue, source: 'data-cardid' }; }
       }
-    } catch (e) {}
+    } catch (e) { noteDiagnostic('cardId.dataAttr', e); }
     try {
       var node = document.querySelector('[id*="timeTable"], [id*="kbsz"], [id*="Card"]');
       if (node) {
@@ -948,11 +962,11 @@ const String kPortalScheduleScript = r'''
         var hash = id.indexOf('_') >= 0 ? id.split('_').pop() : id;
         if (hash && hash.length >= 8) { return { cardId: hash, source: 'dom-id' }; }
       }
-    } catch (e) {}
+    } catch (e) { noteDiagnostic('cardId.domNode', e); }
     var states = [];
-    try { states.push(window.__INITIAL_STATE__); } catch (e) {}
-    try { states.push(window.__NUXT__); } catch (e) {}
-    try { states.push(window.__DATA__); } catch (e) {}
+    try { states.push(window.__INITIAL_STATE__); } catch (e) { noteDiagnostic('cardId.initialState', e); }
+    try { states.push(window.__NUXT__); } catch (e) { noteDiagnostic('cardId.nuxt', e); }
+    try { states.push(window.__DATA__); } catch (e) { noteDiagnostic('cardId.data', e); }
     for (var i = 0; i < states.length; i++) {
       var found = deepFindCardId(states[i], 0);
       if (found) { return { cardId: found, source: 'initial-state' }; }
@@ -969,7 +983,7 @@ const String kPortalScheduleScript = r'''
         }
         match = re.exec(html);
       }
-    } catch (e) {}
+    } catch (e) { noteDiagnostic('cardId.inlineScript', e); }
     return null;
   }
 
@@ -981,6 +995,7 @@ const String kPortalScheduleScript = r'''
     // 不再因为 years 为空就放弃整条模板 —— 先把 cardId 交给 Dart，学期由用户所选学期补。
     var years = termFromDom();
     TEMPLATE = { cardId: found.cardId, years: years || '', weekcount: 20, weekcountFromApi: false };
+    stopDiscoveryTimers();
     DIAG.cardIdPrefix = found.cardId.slice(0, 8);
     DIAG.cardIdSource = found.source;
     post({
@@ -1033,14 +1048,29 @@ const String kPortalScheduleScript = r'''
     for (var i = 0; i < CARD_SELECTORS.length; i++) {
       try {
         if (document.querySelector(CARD_SELECTORS[i])) { return CARD_SELECTORS[i]; }
-      } catch (e) {}
+      } catch (e) { noteDiagnostic('cardNode.query', e); }
     }
     return '';
+  }
+
+  // 修复 ReferenceError：watchStage 调用的 autoStart() 在此处显式定义并防重入。
+  function autoStart() {
+    if (TEMPLATE || STAGE !== 'capture') { return; }
+    if (!AUTO_STARTED) {
+      AUTO_STARTED = true;
+      STAGE_ENTERED_AT = Date.now();
+    }
+    rescan();
   }
 
   // 阶段机（**事件驱动**，不是计时驱动）：
   //   login（登录页，什么都不做）→ waiting_card（等卡片 DOM 或 XHR）→ capture（扫候选→探测→拉周）
   function watchStage() {
+    if (TEMPLATE) {
+      stopDiscoveryTimers();
+      setStage('capture');
+      return;
+    }
     if (isLoginPage()) {
       setStage('login');
       return;
@@ -1052,10 +1082,6 @@ const String kPortalScheduleScript = r'''
       if (!TEMPLATE) { autoStart(); }
       return;
     }
-    if (TEMPLATE) {
-      setStage('capture');
-      return;
-    }
     // 已离开登录页但卡片还没渲染：等 MutationObserver / XHR，不算失败
     setStage('waiting_card');
   }
@@ -1063,13 +1089,14 @@ const String kPortalScheduleScript = r'''
   function installCardObserver() {
     try {
       if (!window.MutationObserver || !document.body) { return; }
-      var observer = new MutationObserver(function () { watchStage(); });
-      observer.observe(document.body, { childList: true, subtree: true });
+      CARD_OBSERVER = new MutationObserver(function () { watchStage(); });
+      CARD_OBSERVER.observe(document.body, { childList: true, subtree: true });
     } catch (e) { noteError('observer', e); }
   }
 
   // 无进展兜底：登录页阶段永不报；其它阶段 15s 没进展才报（诊断里写最后进展）
-  setInterval(function () {
+  PROGRESS_TIMER = setInterval(function () {
+    if (TEMPLATE) { stopDiscoveryTimers(); return; }
     if (STAGE === 'login') { return; }
     if (Date.now() - LAST_PROGRESS.at > NO_PROGRESS_MS) {
       postCaptureTimeout('no_progress');
@@ -1078,9 +1105,9 @@ const String kPortalScheduleScript = r'''
 
   installCardObserver();
   setTimeout(watchStage, 600);
-  setInterval(watchStage, 1500);
-  // capture 阶段每 500ms 重扫：React 逐步渲染时候选会从 2 涨到 ~12
-  setInterval(rescan, 500);
+  WATCH_TIMER = setInterval(watchStage, 1500);
+  // capture 阶段每 500ms 重扫：带 single-flight 锁，捕获成功后自动停止定时器
+  RESCAN_TIMER = setInterval(rescan, 500);
   // ---- 自动优先（owner 实测：hook 根本没挂上，不能等它）----
   //
   // 顺序：① 从页面读 cardId（DOM 属性 / 初始状态 / 内联 script）→ ② 32 位 hex 候选逐个点接口自验证
@@ -1097,18 +1124,19 @@ const String kPortalScheduleScript = r'''
 
   function scanSources() {
     var sources = [];
-    try { sources.push(document.documentElement.outerHTML || ''); } catch (e) {}
+    try { sources.push(document.documentElement.outerHTML || ''); }
+    catch (e) { noteDiagnostic('scanSources.root', e); }
     try {
       var frames = document.querySelectorAll('iframe');
       for (var i = 0; i < frames.length; i++) {
         try {
-          var doc = frames[i].contentDocument;   // 跨域会抛异常，忽略
+          var doc = frames[i].contentDocument;   // 跨域会抛异常，记录脱敏诊断后跳过
           if (doc && doc.documentElement) {
             sources.push(doc.documentElement.outerHTML || '');
           }
-        } catch (e) {}
+        } catch (e) { noteDiagnostic('scanSources.iframe', e); }
       }
-    } catch (e) {}
+    } catch (e) { noteDiagnostic('scanSources.query', e); }
     return sources;
   }
 
@@ -1202,6 +1230,7 @@ const String kPortalScheduleScript = r'''
   function adoptTemplate(cardId, source, years) {
     if (TEMPLATE) { return; }
     TEMPLATE = { cardId: cardId, years: years, weekcount: 20, weekcountFromApi: false };
+    stopDiscoveryTimers();
     DIAG.cardIdPrefix = cardId ? cardId.slice(0, 8) : '';
     DIAG.cardIdSource = source;
     post({
@@ -1226,7 +1255,8 @@ const String kPortalScheduleScript = r'''
 
   // 持续重扫：只在 capture 阶段；每轮把新候选并入集合并逐个探测
   function rescan() {
-    if (STAGE !== 'capture' || TEMPLATE) { return; }
+    if (TEMPLATE) { stopDiscoveryTimers(); return; }
+    if (STAGE !== 'capture') { return; }
     if (isLoginPage()) { setStage('login'); return; }
     var added = scanCandidates();
     DIAG.candidates = CANDIDATE_ORDER.length;
@@ -1239,23 +1269,28 @@ const String kPortalScheduleScript = r'''
     probeUnprobed();
   }
 
-  // 探测调度（与 Dart `ScheduleProbeRunner.run` 同一语义）：
+  // 探测调度（与 Dart `ScheduleProbeRunner.run` 同一语义 + single-flight 并发锁）：
+  // - PROBING 锁确保 500ms rescan 绝不会叠发并发探测风暴；
   // - 只要阶段是 capture 且候选非空，**必须**进入循环（不被 cardDom 等标志短路）；
   // - 每个候选发请求前记一条 `→ prefix`；结果记 `prefix:status:verdict`；
   // - 任何异常记 `err:类型:消息`，不静默吞；`PROBED` 只在请求发出后标记。
   function probeUnprobed() {
-    if (TEMPLATE) { return; }
+    if (TEMPLATE || PROBING) { return; }
     if (STAGE !== 'capture') { DIAG.steps.push('跳过探测：阶段=' + STAGE); return; }
     if (!CANDIDATE_ORDER.length) { DIAG.steps.push('跳过探测：候选为空'); return; }
     var years = termGuess();
     if (!years) { DIAG.steps.push('跳过探测：学期为空'); DIAG.probeFailed = true; return; }
     DIAG.years = years;
     var queue = sortedCandidates().filter(function (c) { return !PROBED[c.value]; });
+    if (!queue.length) { return; }
     DIAG.steps.push('进入探测（候选 ' + CANDIDATE_ORDER.length + '，待探 ' + queue.length +
       '，卡片DOM=' + (timetableCardNode() ? '已出' : '未出') + '）');
-    if (!queue.length) { return; }
+    PROBING = true;
     (function next(index) {
-      if (TEMPLATE || index >= queue.length) { return; }
+      if (TEMPLATE || index >= queue.length) {
+        PROBING = false;
+        return;
+      }
       var cand = queue[index];
       DIAG.probeAttempts = (DIAG.probeAttempts || 0) + 1;
       DIAG.steps.push('→ ' + cand.value.slice(0, 8));
@@ -1264,7 +1299,7 @@ const String kPortalScheduleScript = r'''
         pending = probeCandidate(cand.value, years);
       } catch (e) {
         var name = (e && e.name) ? e.name : 'Error';
-        var msg = (e && e.message) ? String(e.message).slice(0, 60) : '';
+        var msg = sanitizeDiagText((e && e.message) ? e.message : '');
         DIAG.probeResults.push(cand.value.slice(0, 8) + ':0:err:' + name + ':' + msg);
         DIAG.steps.push('err ' + cand.value.slice(0, 8) + '：' + name + ' ' + msg);
         PROBED[cand.value] = true;
@@ -1281,19 +1316,29 @@ const String kPortalScheduleScript = r'''
       pending.then(function (ok) {
         PROBED[cand.value] = true;
         progress('探测 ' + cand.value.slice(0, 8) + (ok ? ' 命中' : ' 未命中'));
-        if (ok) { adoptTemplate(cand.value, cand.source || 'scan', years); }
-        else { next(index + 1); }
+        if (ok) {
+          PROBING = false;
+          adoptTemplate(cand.value, cand.source || 'scan', years);
+        } else {
+          next(index + 1);
+        }
       }).catch(function (e) {
         PROBED[cand.value] = true;
         var name = (e && e.name) ? e.name : 'Error';
-        var msg = (e && e.message) ? String(e.message).slice(0, 60) : '';
+        var msg = sanitizeDiagText((e && e.message) ? e.message : '');
         DIAG.probeResults.push(cand.value.slice(0, 8) + ':0:err:' + name + ':' + msg);
         DIAG.steps.push('err ' + cand.value.slice(0, 8) + '：' + name + ' ' + msg);
+        if (e && e.code === 'AUTH_REQUIRED') {
+          PROBING = false;
+          stopDiscoveryTimers();
+          post({ type: 'auth_required', message: '登录态已失效，请重新登录' });
+          return;
+        }
         next(index + 1);
       });
     })(0);
   }
-  window.__yunongAutoStart = function () { STAGE_ENTERED_AT = Date.now(); progress('手动触发抓取'); rescan(); };
+  window.__yunongAutoStart = function () { STAGE_ENTERED_AT = Date.now(); progress('手动触发抓取'); autoStart(); };
 
   // 阶段 watcher：登录页期间只报 login；离开登录页才切 capture 并开始自动发现
   // ---- 最后手段：滚动/点击含"课表"的卡片，切换周选择器 ----
@@ -1304,18 +1349,18 @@ const String kPortalScheduleScript = r'''
       for (var i = 0; i < nodes.length && i < 4000; i++) {
         var text = (nodes[i].textContent || '').trim();
         if (text.length > 0 && text.length <= 40 && text.indexOf('课表') >= 0) {
-          try { nodes[i].scrollIntoView({ block: 'center' }); } catch (e) {}
-          try { nodes[i].click(); } catch (e) {}
+          try { nodes[i].scrollIntoView({ block: 'center' }); } catch (e) { noteDiagnostic('autoTrigger.scroll', e); }
+          try { nodes[i].click(); } catch (e) { noteDiagnostic('autoTrigger.click', e); }
           break;
         }
       }
-    } catch (e) {}
+    } catch (e) { noteDiagnostic('autoTrigger.nodes', e); }
     try {
       var selects = document.querySelectorAll('.ant-select-selection, .ant-select, select');
       if (selects.length) { selects[0].click(); }
-    } catch (e) {}
+    } catch (e) { noteDiagnostic('autoTrigger.select', e); }
     tryFallbackTemplate();
-    try { window.__yunongFetchSchedule(); } catch (e) {}
+    try { window.__yunongFetchSchedule(); } catch (e) { noteDiagnostic('autoTrigger.fetch', e); }
   }
 
   setTimeout(function () { if (!TEMPLATE && STAGE === 'capture') { autoTrigger(); } }, 3000);
@@ -1350,6 +1395,7 @@ const String kPortalScheduleScript = r'''
       if (finished) { return; }
       finished = true;
       running = false;
+      stopDiscoveryTimers();
       if (auth) {
         post({ type: 'auth_required', message: '登录态已失效，请重新登录' });
         return;

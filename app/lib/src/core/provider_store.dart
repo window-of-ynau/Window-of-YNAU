@@ -26,7 +26,9 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 
 import '../l10n/strings.dart';
+import '../theme/file_settings_store.dart';
 import '../theme/theme_controller.dart';
+import 'model/protocol_adapter.dart';
 import 'secret_service.dart';
 
 /// 内置 DeepSeek 预设（值来自上面注释里的官方文档，勿改）。
@@ -207,10 +209,10 @@ class ProviderConfig {
       id == ProviderStore.defaultProviderId ? SecretService.byokKeyName : 'provider_$id';
 }
 
-/// 供应商列表（可增删改）+ 默认供应商迁移。
+/// 供应商列表（可增删改）+ 文件持久化 + 默认供应商迁移。
 class ProviderStore extends ChangeNotifier {
   ProviderStore({SettingsStore? store, SecretService? secrets})
-      : _store = store,
+      : _store = store ?? FileSettingsStore(),
         _secrets = secrets;
 
   static const String storageKey = 'chat.providers';
@@ -333,6 +335,9 @@ class ProviderStore extends ChangeNotifier {
     }
   }
 
+  /// 主动落盘当前供应商配置。
+  Future<void> save() => _persist();
+
   Future<void> _persist() async {
     final String raw = jsonEncode(<String, dynamic>{
       'active': _activeId,
@@ -393,6 +398,18 @@ class ProviderStore extends ChangeNotifier {
 }
 
 /// 协议自动协商的展示文案（只读）。
-///
-/// 真正的解析在 Rust 侧（responses → messages → completions）；客户端**不提供选择**。
 String protocolAutoLabel(String providerName) => ChatS.protocolAutoLabel(providerName);
+
+/// 判断某 Base URL 是否为“仅支持 OpenAI 兼容接口（不支持 Anthropic Messages）”的上游。
+///
+/// 统一委托 [supportsAnthropicProtocol]：
+/// - `https://api.anthropic.com` → `false`（支持 Anthropic）
+/// - `https://api.deepseek.com/anthropic` → `false`（支持 Anthropic！）
+/// - `https://api.deepseek.com` / `https://api.openai.com/v1` / `https://api.moonshot.cn` → `true`
+bool isOpenAiOnlyUpstream(String baseUrl) {
+  if (supportsAnthropicProtocol(baseUrl)) {
+    return false;
+  }
+  final String host = Uri.tryParse(baseUrl)?.host.toLowerCase() ?? baseUrl.toLowerCase();
+  return host.contains('deepseek') || host.contains('openai') || host.contains('moonshot');
+}

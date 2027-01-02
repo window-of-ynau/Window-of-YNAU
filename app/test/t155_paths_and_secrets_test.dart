@@ -30,7 +30,7 @@ void main() {
     });
 
     test('当前进程：库文件与设置文件都在同一个数据根下', () {
-      expect(AppPaths.databasePath, endsWith('yunong.db'));
+      expect(AppPaths.databasePath, endsWith('personal.db'));
       expect(AppPaths.dataDirOf(AppPaths.databasePath), AppPaths.dataDir);
       expect(AppPaths.settingsPath, endsWith('settings.json'));
       expect(AppPaths.dataDirOf(AppPaths.settingsPath), AppPaths.dataDir);

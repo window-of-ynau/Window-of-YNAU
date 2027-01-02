@@ -24,7 +24,8 @@ deploy/.env
 *.jks
 *.keystore
 app/android/key.properties
-secrets/
+/secrets/
+!app/lib/src/core/secrets/
 
 # ---- 多代理协作（每个 agent 一个工作树）----
 .worktrees/

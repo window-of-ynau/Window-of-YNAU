@@ -319,24 +319,36 @@ class CaptureLog {
       (Match m) => '${m.group(1)}: ${CampusS.redacted}',
     );
 
-    // 2) token / ticket / authorization / password：`key=value` 与 JSON 引号形态都要覆盖。
+    // 2) 会话 Cookie / CAS 凭据 / token / authorization / password：
+    //    明确覆盖 JSESSIONID / CASTGC / MOD_AUTH_CAS / route= / ticket= 与 Bearer 凭据。
+    out = out.replaceAllMapped(
+      RegExp(
+        r'\b(authorization)\b\s*[:=]\s*Bearer\s+[^\s;&,"<>]+',
+        caseSensitive: false,
+      ),
+      (Match m) => '${m.group(1)}=${CampusS.redacted}',
+    );
     const String secretKeys =
-        'token|ticket|authorization|access_token|id_token|refresh_token|password|session';
-    out = out.replaceAllMapped(
-      RegExp('\\b($secretKeys)\\b\\s*[:=]\\s*"[^"]*"', caseSensitive: false),
-      (Match m) => '${m.group(1)}=${CampusS.redacted}',
-    );
-    out = out.replaceAllMapped(
-      RegExp('\\b($secretKeys)\\b\\s*[:=]\\s*[^\\s;&,"<>]+', caseSensitive: false),
-      (Match m) => '${m.group(1)}=${CampusS.redacted}',
-    );
+        'JSESSIONID|CASTGC|MOD_AUTH_CAS|route|token|ticket|authorization|'
+        'access_token|id_token|refresh_token|password|session';
     out = out.replaceAllMapped(
       RegExp('"($secretKeys)"\\s*:\\s*"[^"]*"', caseSensitive: false),
       (Match m) => '"${m.group(1)}":"${CampusS.redacted}"',
     );
-    // URL 编码形态：`%3Fticket%3DST-...` / `ticket%3D...`
     out = out.replaceAllMapped(
-      RegExp('(ticket|access_token)(%3D|=)[^&\\s"\'<>]+', caseSensitive: false),
+      RegExp('\\b($secretKeys)\\b\\s*[:=]\\s*["\'][^"\']*["\']', caseSensitive: false),
+      (Match m) => '${m.group(1)}=${CampusS.redacted}',
+    );
+    out = out.replaceAllMapped(
+      RegExp('\\b($secretKeys)\\b\\s*[:=]\\s*[^\\s;&,"\'<>]+', caseSensitive: false),
+      (Match m) => '${m.group(1)}=${CampusS.redacted}',
+    );
+    // URL 编码形态：`%3Fticket%3DST-...` / `JSESSIONID%3D...`
+    out = out.replaceAllMapped(
+      RegExp(
+        '(JSESSIONID|CASTGC|MOD_AUTH_CAS|route|ticket|access_token)(%3D|=)[^&\\s"\'<>]+',
+        caseSensitive: false,
+      ),
       (Match m) => '${m.group(1)}=${CampusS.redacted}',
     );
 
@@ -350,25 +362,71 @@ class CaptureLog {
       (Match m) => maskIdentifier(m.group(0)!),
     );
 
-    // 4) 学号：中文上下文（学号：20231122）+ 字段名（studentId / student_id / xh）。
+    // 4) 学号：中文上下文（含 HTML 单元格分隔）+ 字段名（studentId / student_id / xh）。
     out = out.replaceAllMapped(
       RegExp(r'学号\s*[：:]\s*(\d{6,20})'),
       (Match m) => CampusS.studentIdMasked(maskStudentId(m.group(1)!)),
     );
     out = out.replaceAllMapped(
-      RegExp("\\b(studentId|student_id|xh)\\b\\s*[:=]\\s*[\"']?(\\d{6,20})",
-          caseSensitive: false),
+      RegExp(r'(学号</t[hd]>\s*<t[hd][^>]*>\s*)(\d{6,20})', caseSensitive: false),
+      (Match m) => '${m.group(1)}${maskStudentId(m.group(2)!)}',
+    );
+    out = out.replaceAllMapped(
+      RegExp(
+        r'\b(studentId|student_id|xh)\b\s*[:=]\s*["\x27]?(\d{6,20})["\x27]?',
+        caseSensitive: false,
+      ),
       (Match m) => '${m.group(1)}=${maskStudentId(m.group(2)!)}',
     );
 
-    // 5) 姓名：中文上下文（姓名：张三）+ JSON/字段名 name（宁严勿松）。
+    // 5) 身份证号与手机号（含常见 HTML 表格/标签形态）。
+    out = out.replaceAllMapped(
+      RegExp(
+        r'(身份证号?|idCard|id_card|sfzh)(\s*[：:=]\s*["\x27]?|</t[hd]>\s*<t[hd][^>]*>\s*)([1-9]\d{14,17}[0-9Xx])["\x27]?',
+        caseSensitive: false,
+      ),
+      (Match m) => '${m.group(1)}${m.group(2)}${CampusS.redacted}',
+    );
+    out = out.replaceAllMapped(
+      RegExp(r'\b[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx]\b'),
+      (Match _) => CampusS.redacted,
+    );
+    out = out.replaceAllMapped(
+      RegExp(
+        r'(手机号?|联系电话|手机号码|phone|mobile|tel)(\s*[：:=]\s*["\x27]?|</t[hd]>\s*<t[hd][^>]*>\s*)(1[3-9]\d{9})["\x27]?',
+        caseSensitive: false,
+      ),
+      (Match m) => '${m.group(1)}${m.group(2)}${CampusS.redacted}',
+    );
+
+    // 6) 姓名：只掩码明确的人名 PII 键（姓名|名字|studentName|student_name|realName），
+    //    不再误伤课程名（如 `name="高等数学"`）。
     out = out.replaceAllMapped(
       RegExp('姓名\\s*[：:]\\s*[\\u4e00-\\u9fa5]{2,4}'),
       (Match _) => CampusS.nameMasked(),
     );
     out = out.replaceAllMapped(
-      RegExp('\\bname\\b\\s*[:=]\\s*["\']?[\\u4e00-\\u9fa5]{2,4}["\']?', caseSensitive: false),
-      (Match _) => 'name=${CampusS.redacted}',
+      RegExp('名字\\s*[：:]\\s*[\\u4e00-\\u9fa5]{2,4}'),
+      (Match _) => '名字：${CampusS.redacted}',
+    );
+    out = out.replaceAllMapped(
+      RegExp(
+        r'((?:姓名|名字)</t[hd]>\s*<t[hd][^>]*>\s*)[\u4e00-\u9fa5]{2,4}',
+        caseSensitive: false,
+      ),
+      (Match m) => '${m.group(1)}${CampusS.redacted}',
+    );
+    const String piiNameKeys = 'studentName|student_name|realName|real_name';
+    out = out.replaceAllMapped(
+      RegExp('"($piiNameKeys)"\\s*:\\s*"[^"]*"', caseSensitive: false),
+      (Match m) => '"${m.group(1)}":"${CampusS.redacted}"',
+    );
+    out = out.replaceAllMapped(
+      RegExp(
+        '\\b($piiNameKeys)\\b\\s*[:=]\\s*["\']?[\\u4e00-\\u9fa5A-Za-z·]{2,20}["\']?',
+        caseSensitive: false,
+      ),
+      (Match m) => '${m.group(1)}=${CampusS.redacted}',
     );
 
     return out;

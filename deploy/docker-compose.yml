@@ -1,11 +1,8 @@
-# 云农之窗 · 单机部署（PostgreSQL/pgvector + axum server）
+# 云农之窗 v2 · 单机部署（PostgreSQL 16 + pgvector + Go chi/v5 server）
 #
 # 用法：
-#   cp deploy/.env.example deploy/.env    # 填 POSTGRES_PASSWORD 与 DATABASE_URL
+#   cp deploy/.env.example deploy/.env    # 填 POSTGRES_PASSWORD / DATABASE_URL / YUNONG_SAMPLE_SALT / ADMIN_TOKEN / KB_MASTER_KEY
 #   docker compose --env-file deploy/.env -f deploy/docker-compose.yml up -d --build
-#
-# 显式 --env-file 是为了不依赖"在哪个目录执行 compose"；变量先来自 deploy/.env，
-# 也可用同名 shell 环境变量覆盖。
 
 name: yunong
 
@@ -27,10 +24,8 @@ services:
       start_period: 10s
     networks:
       - internal
-    # 刻意不映射端口：数据库只给 server 用，宿主机和公网都碰不到。
 
-  # 一次性迁移任务：按 schema_migrations 幂等应用 crates/server/migrations/*.sql。
-  # 没有它，全新环境里数据库是空的，服务端启动自检会拒绝启动（有意设计）。
+  # 一次性单事务幂等迁移任务：按 schema_migrations 应用 server/migrations/*.sql（0001..0010+）。
   migrate:
     image: pgvector/pgvector:pg16
     restart: "no"
@@ -43,11 +38,12 @@ services:
       PGUSER: yunong
       PGDATABASE: yunong
     volumes:
-      - ../crates/server/migrations:/migrations:ro
+      - ../server/migrations:/migrations:ro
       - ./migrate.sh:/migrate.sh:ro
     entrypoint: ["/bin/sh", "/migrate.sh"]
     networks:
       - internal
+
   server:
     build:
       context: ..
@@ -58,18 +54,20 @@ services:
         condition: service_healthy
       migrate:
         condition: service_completed_successfully
+    env_file:
+      - path: .env
+        required: false
     environment:
-      # db 是 compose 内部服务名，所以 .env 里用 postgres://...@db:5432/...
       DATABASE_URL: ${DATABASE_URL:?请先在 deploy/.env 里设置 DATABASE_URL}
-      # 容器内必须监听 0.0.0.0，否则 ports 映射进来的流量到不了服务（宿主机侧仍只绑回环）
       YUNONG_BIND: 0.0.0.0:8080
-      RUST_LOG: ${RUST_LOG:-info}
-      # 套餐按时间授权、不做 token 记账；这里限的是"同时在途流"，不是额度。
+      YUNONG_INVITE_REQUIRED: ${YUNONG_INVITE_REQUIRED:-true}
+      ENTITLEMENT_REQUIRED: ${ENTITLEMENT_REQUIRED:-true}
+      ALLOWED_MODELS: ${ALLOWED_MODELS:-}
+      TRUSTED_PROXIES: ${TRUSTED_PROXIES:-}
+      ADMIN_TOKEN: ${ADMIN_TOKEN:-}
       CONCURRENCY_LIMIT: ${CONCURRENCY_LIMIT:-50}
-      # 单轮输入 token 上限（先拒后转，避免把超额请求发给上游产生费用）。
+      CONCURRENCY_QUEUE_MS: ${CONCURRENCY_QUEUE_MS:-5000}
       MAX_INPUT_TOKENS: ${MAX_INPUT_TOKENS:-32000}
-      # 上游：默认三家共用 UPSTREAM_BASE_URL/KEY；也可按协议分别覆盖。
-      # 空值会被服务端忽略（var() 会过滤空串），所以留空是安全的。
       UPSTREAM_BASE_URL: ${UPSTREAM_BASE_URL:-}
       UPSTREAM_API_KEY: ${UPSTREAM_API_KEY:-}
       UPSTREAM_COMPLETIONS_URL: ${UPSTREAM_COMPLETIONS_URL:-}
@@ -78,30 +76,26 @@ services:
       UPSTREAM_RESPONSES_KEY: ${UPSTREAM_RESPONSES_KEY:-}
       UPSTREAM_MESSAGES_URL: ${UPSTREAM_MESSAGES_URL:-}
       UPSTREAM_MESSAGES_KEY: ${UPSTREAM_MESSAGES_KEY:-}
-      # 上游超时（秒）：建连 / 首字节与空闲
-      # 三段超时：建连 / 首事件（推理模型可能 30~60s 才吐第一个 token）/ 事件间空闲
       UPSTREAM_CONNECT_TIMEOUT_SECS: ${UPSTREAM_CONNECT_TIMEOUT_SECS:-10}
       UPSTREAM_FIRST_EVENT_TIMEOUT_SECS: ${UPSTREAM_FIRST_EVENT_TIMEOUT_SECS:-90}
       UPSTREAM_IDLE_TIMEOUT_SECS: ${UPSTREAM_IDLE_TIMEOUT_SECS:-30}
-      # 闸门排队与心跳
-      CONCURRENCY_QUEUE_MS: ${CONCURRENCY_QUEUE_MS:-5000}
       SSE_HEARTBEAT_SECS: ${SSE_HEARTBEAT_SECS:-15}
-      # 1% 抽样记账（只用于成本监控，不是账单）
+      SEARCH_PROVIDER: ${SEARCH_PROVIDER:-}
+      SEARCH_UPSTREAM_URL: ${SEARCH_UPSTREAM_URL:-}
+      SEARCH_UPSTREAM_KEY: ${SEARCH_UPSTREAM_KEY:-}
       USAGE_SAMPLE_PERCENT: ${USAGE_SAMPLE_PERCENT:-1}
+      YUNONG_SAMPLE_SALT: ${YUNONG_SAMPLE_SALT:-}
+      KB_MASTER_KEY: ${KB_MASTER_KEY:-}
+      KB_SIGNING_PRIVATE_KEY: ${KB_SIGNING_PRIVATE_KEY:-}
+      KB_LEASE_TTL_HOURS: ${KB_LEASE_TTL_HOURS:-48}
     ports:
-      # 默认只绑宿主机回环，前面挂 Caddy/Nginx 做 TLS。
-      # 真机联调要局域网直连时，再改成 "0.0.0.0:8080:8080"（或设 SERVER_BIND）。
       - "${SERVER_BIND:-127.0.0.1}:8080:8080"
     networks:
-      - internal   # 用 db
-      - edge       # 出网调用模型上游
+      - internal
+      - edge
     stop_grace_period: 20s
-    # 红队 L3：容器纵深。服务端**不写文件系统**、运行期不需要任何 capability，
-    # 二进制本身已是非 root（Dockerfile 里 USER 10001）。
-    # 这三条都不影响功能，但让"拿到代码执行"更难变成"拿到主机"。
     read_only: true
     tmpfs:
-      # 少数库会在 /tmp 落临时文件：只给内存盘，不落宿主机
       - /tmp
     cap_drop:
       - ALL
@@ -110,7 +104,7 @@ services:
 
 networks:
   internal:
-    internal: true   # db 只在这个网络里，没有外网出口
+    internal: true
   edge:
     driver: bridge
 

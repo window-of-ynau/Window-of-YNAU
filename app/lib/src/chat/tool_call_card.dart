@@ -7,6 +7,8 @@
 
 import 'package:flutter/material.dart';
 
+import '../theme/yunong_tokens.dart';
+
 /// 工具调用状态。
 enum ToolCallStatus { running, ok, failed, cancelled }
 
@@ -56,6 +58,7 @@ class _ToolCallCardState extends State<ToolCallCard> {
   Widget build(BuildContext context) {
     final ThemeData theme = Theme.of(context);
     final ColorScheme scheme = theme.colorScheme;
+    final YunongTokens t = context.tokens;
     final bool failed = widget.status == ToolCallStatus.failed;
     final bool running = widget.status == ToolCallStatus.running;
     // t104：取消 ≠ 失败——用户主动停止，用中性色而不是红色错误
@@ -63,73 +66,115 @@ class _ToolCallCardState extends State<ToolCallCard> {
 
     final Color statusColor = failed
         ? scheme.error
-        : (running ? scheme.primary : scheme.onSurfaceVariant);
+        : (running ? t.accent : (cancelled ? t.inkSoft : t.accent));
+    final Color borderColor =
+        failed ? scheme.error.withValues(alpha: 0.45) : t.hairline;
+
     return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 4),
-      child: Material(
-        // 实心背景：与对话区其它卡片一致，玻璃主题下也不透底
-        color: scheme.surfaceContainerHigh,
-        borderRadius: BorderRadius.circular(10),
-        child: InkWell(
-          borderRadius: BorderRadius.circular(10),
-          onTap: () => setState(() => _expanded = !_expanded),
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: <Widget>[
-                Row(
-                  children: <Widget>[
-                    Icon(
-                      failed ? Icons.error_outline : (running ? Icons.hourglass_top : Icons.build_outlined),
-                      size: 16,
-                      color: statusColor,
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        '调用 ${_label}${_argsHint()}',
-                        style: theme.textTheme.bodySmall?.copyWith(
-                          color: scheme.onSurface,
-                          fontWeight: FontWeight.w600,
+      padding: const EdgeInsets.symmetric(vertical: 5),
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: t.surface,
+          borderRadius: BorderRadius.circular(t.radiusM),
+          border: Border.all(color: borderColor, width: t.borderWidth),
+        ),
+        child: Material(
+          type: MaterialType.transparency,
+          child: InkWell(
+            borderRadius: BorderRadius.circular(t.radiusM),
+            onTap: () => setState(() => _expanded = !_expanded),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Row(
+                    children: <Widget>[
+                      Container(
+                        width: 7,
+                        height: 7,
+                        decoration: BoxDecoration(
+                          color: statusColor,
+                          shape: BoxShape.circle,
                         ),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
+                      ),
+                      const SizedBox(width: 8),
+                      Icon(
+                        failed
+                            ? Icons.error_outline
+                            : (running
+                                ? Icons.hourglass_top
+                                : Icons.build_outlined),
+                        size: 15,
+                        color: statusColor,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          '调用 ${_label}${_argsHint()}',
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color: t.ink,
+                            fontWeight: FontWeight.w600,
+                          ),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Text(
+                        cancelled
+                            ? '已取消'
+                            : failed
+                                ? '失败'
+                                : running
+                                    ? '进行中…'
+                                    : (widget.summary ?? '已完成'),
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: failed
+                              ? scheme.error
+                              : (running ? t.accent : t.inkSoft),
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                      const SizedBox(width: 4),
+                      Icon(
+                        _expanded ? Icons.expand_less : Icons.expand_more,
+                        size: 17,
+                        color: t.inkSoft,
+                      ),
+                    ],
+                  ),
+                  if ((failed || cancelled) && widget.errorText != null)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 6, left: 23),
+                      child: Text(
+                        widget.errorText!,
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: failed ? scheme.error : t.inkSoft,
+                        ),
                       ),
                     ),
-                    Text(
-                      cancelled
-                          ? '已取消'
-                          : failed
-                              ? '失败'
-                              : running
-                                  ? '进行中…'
-                                  : (widget.summary ?? '已完成'),
-                      style: theme.textTheme.bodySmall?.copyWith(color: statusColor),
-                    ),
-                    Icon(_expanded ? Icons.expand_less : Icons.expand_more, size: 18, color: scheme.onSurfaceVariant),
-                  ],
-                ),
-                if ((failed || cancelled) && widget.errorText != null)
-                  Padding(
-                    padding: const EdgeInsets.only(top: 4, left: 24),
-                    child: Text(
-                      widget.errorText!,
-                      style: theme.textTheme.bodySmall?.copyWith(color: failed ? scheme.error : scheme.onSurfaceVariant),
-                    ),
-                  ),
-                if (_expanded && widget.args != null && widget.args!.isNotEmpty)
-                  Padding(
-                    padding: const EdgeInsets.only(top: 6, left: 24),
-                    child: SelectableText(
-                      widget.args!,
-                      style: theme.textTheme.bodySmall?.copyWith(
-                        fontFamily: 'monospace',
-                        color: scheme.onSurfaceVariant,
+                  if (_expanded && widget.args != null && widget.args!.isNotEmpty)
+                    Container(
+                      width: double.infinity,
+                      margin: const EdgeInsets.only(top: 8, left: 23),
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                        color: t.surfaceAlt,
+                        borderRadius: BorderRadius.circular(t.radiusS),
+                        border: Border.all(color: t.hairline, width: t.borderWidth),
+                      ),
+                      child: SelectableText(
+                        widget.args!,
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          fontFamily: 'monospace',
+                          fontSize: 12,
+                          color: t.inkSoft,
+                        ),
                       ),
                     ),
-                  ),
-              ],
+                ],
+              ),
             ),
           ),
         ),

@@ -33,11 +33,11 @@ $stagingDir = Join-Path $repo "build/installer-staging"
 function Step([string]$text) { Write-Host "`n=== $text ===" -ForegroundColor Cyan }
 
 if (-not $Version) {
-    $cargoToml = Get-Content (Join-Path $repo "Cargo.toml") -Raw
-    if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
+    $pubspec = Get-Content (Join-Path $repo "app/pubspec.yaml") -Raw
+    if ($pubspec -match '(?m)^version:\s*([0-9]+\.[0-9]+\.[0-9]+)') {
         $Version = $Matches[1]
     } else {
-        throw "读不到 Cargo.toml 的 [workspace.package].version，请显式传 -Version"
+        throw "读不到 app/pubspec.yaml 的 version，请显式传 -Version"
     }
 }
 Write-Host "安装包版本：$Version"
@@ -76,23 +76,24 @@ Step "护栏 B：白名单复制到暂存目录（默认排除一切未列出的
 if (Test-Path $stagingDir) { Remove-Item $stagingDir -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $stagingDir | Out-Null
 
-# 白名单：Flutter Windows 运行时必需 + 端侧核心 + WebView2 加载器。
-# 以后加了新的插件 DLL，必须显式加到这里，否则装上去会缺 DLL。
+# 白名单：Flutter Windows 运行时必需 + sqlite3 原生资产 + WebView2 加载器（v2 纯 Dart，无 yunong_core.dll）。
 $whitelistFiles = @(
     "yunong.exe",
-    "yunong_core.dll",
     "flutter_windows.dll",
     "flutter_inappwebview_windows_plugin.dll",
     "WebView2Loader.dll",
+    "sqlite3.dll",
+    "dartjni.dll",
     "native_assets.json"
 )
+$optionalFiles = @("native_assets.json", "dartjni.dll")
 
 foreach ($f in $whitelistFiles) {
     $src = Join-Path $ReleaseDir $f
     if (Test-Path $src) {
         Copy-Item $src (Join-Path $stagingDir $f) -Force
         Write-Host ("  复制 {0} ({1:N1} MB)" -f $f, ((Get-Item $src).Length / 1MB))
-    } elseif ($f -ne "native_assets.json") {
+    } elseif ($optionalFiles -notcontains $f) {
         throw "白名单文件在产物目录里找不到：$f"
     }
 }
