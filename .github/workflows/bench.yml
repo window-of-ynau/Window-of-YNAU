@@ -59,7 +59,7 @@ jobs:
           persist-credentials: false
 
       - name: 安装 Go（最新 1.27.x 补丁版，与 server/go.mod 兼容）
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version: '1.27.x'
           check-latest: true
