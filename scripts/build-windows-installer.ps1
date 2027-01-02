@@ -10,8 +10,8 @@
 #     C) 打包后断言体积 < 40 MB（异常增大往往是混进了不该有的东西）。
 #
 # 用法：
-#   pwsh scripts/build-windows-installer.ps1                      # 构建 + 打包，版本取自 Cargo.toml
-#   pwsh scripts/build-windows-installer.ps1 -Version 0.1.0
+#   pwsh scripts/build-windows-installer.ps1                      # 构建 + 打包，版本取自 app/pubspec.yaml
+#   pwsh scripts/build-windows-installer.ps1 -Version 2.0.0-alpha.1
 #   pwsh scripts/build-windows-installer.ps1 -SkipAppBuild        # 复用已有产物
 #   pwsh scripts/build-windows-installer.ps1 -ReleaseDir <dir>    # 指定产物目录（复现/测试用）
 #
@@ -34,7 +34,7 @@ function Step([string]$text) { Write-Host "`n=== $text ===" -ForegroundColor Cya
 
 if (-not $Version) {
     $pubspec = Get-Content (Join-Path $repo "app/pubspec.yaml") -Raw
-    if ($pubspec -match '(?m)^version:\s*([0-9]+\.[0-9]+\.[0-9]+)') {
+    if ($pubspec -match '(?m)^version:\s*([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)') {
         $Version = $Matches[1]
     } else {
         throw "读不到 app/pubspec.yaml 的 version，请显式传 -Version"
