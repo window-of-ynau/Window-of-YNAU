@@ -1,40 +1,36 @@
 ## 变更说明
 
-<!-- 做了什么、为什么这么做。一句话说清动机；细节放正文。 -->
+<!-- 做了什么、为什么这么做？一句话说清动机，细节列在下方。 -->
 
 - 
 - 
 
-## 关联 ADR 或 issue
+## 关联 Issue / ADR
 
-<!-- 触及信任域 / 凭据 / 契约 / 许可证的改动必须先有 ADR，见 docs/04-ADR.md -->
+<!-- 新功能与架构变更请遵循 Issue-first 与 ADR 先行规范（docs/04-ADR.md） -->
 
-- ADR：
 - Issue：Closes #
+- ADR（如涉及边界/契约/存储变更）：
 
-## 验证方式
+## 本地验证
 
-<!-- 写清怎么证明它可用，别只写"自测通过" -->
+<!-- 勾选并补充实际运行的命令或手动验证路径 -->
 
-- [ ] `cargo test --workspace` 通过
-- [ ] `cd app && flutter test` 通过
-- [ ] 手动验证路径：
-- [ ] benchmark 对比（如涉及模型调用）：`bench/results/xxx.json`
+- [ ] Go 服务端：`cd server && go vet ./... && go test -race -count=1 ./...`
+- [ ] Flutter 客户端：`cd app && flutter analyze && flutter test`
+- [ ] 文档与密钥扫描：`python scripts/check_docs.py docs && python scripts/secret-scan.py --all`
+- [ ] 手动验证路径 / 截图说明：
 
-## 是否影响契约 `shared`
+## 数据库与契约影响
 
-<!-- shared 被端与服务端同时消费，任何改动都是破坏性变更 -->
+- [ ] 不涉及数据库 schema 或对外 API 契约变更
+- [ ] 涉及数据库 schema：已新增幂等迁移 `server/migrations/NNNN_*.sql`（只增不改旧迁移）
+- [ ] 涉及 HTTP / SSE / 知识包契约：已同步更新 `docs/03-接口文档.md` 或对应 ADR
 
-- [ ] 不影响 `crates/shared`
-- [ ] 影响 `crates/shared`：已同步更新 `docs/03-接口文档.md`，并说明兼容策略（本次为破坏性变更，需同步升级端与服务端）
-- [ ] 影响数据库 schema：新增迁移 `crates/server/migrations/xxxx.sql`，且可重复执行
-
-## 自检清单
+## 安全与规范自检
 
 - [ ] 改动范围聚焦，未混入无关重构或格式化噪音
-- [ ] 没有提交任何密钥、keystore、`key.properties`、`.env`、真实校务数据
-- [ ] 没有让凭据（Cookie / Session / BYOK Key）离开端侧
-- [ ] 日志未打印正文、Cookie、API Key、学号姓名明文
-- [ ] 中文注释/文档已同步；破坏性改动已在描述中标注
-- [ ] 本地跑过与 CI 相同的检查（`cargo fmt/clippy`、`flutter analyze`、`check_docs.py`）
-- [ ] 目标分支正确（`dev` 用于日常集成分支，`main` 仅发布）
+- [ ] 未提交任何密钥、`.env`、keystore、`key.properties`、真实校务数据或商业知识包明文
+- [ ] 凭据（校务 Cookie / BYOK Key / DEK 租约）未越界，服务端未落库用户会话正文
+- [ ] 新增端侧中文文案已放入 `app/lib/src/l10n/*.dart`（通过 `t7_i18n_strings_test.dart`）
+- [ ] 目标分支为 `main`（Squash Merge，标题符合 Conventional Commits）
