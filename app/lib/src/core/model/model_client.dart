@@ -13,6 +13,7 @@ import 'dart:convert';
 
 import 'package:http/http.dart' as http;
 
+import '../../l10n/strings.dart';
 import '../chat_service.dart';
 import 'protocol_adapter.dart';
 import 'sse_framer.dart';
@@ -123,6 +124,10 @@ String sanitizeUpstreamError(
     RegExp(r'\bsk-[A-Za-z0-9_\-]{4,}'),
     '[REDACTED]',
   );
+  cleaned = cleaned.replaceAll(
+    RegExp(r'\bAIza[0-9A-Za-z_\-]{10,}'),
+    '[REDACTED]',
+  );
   cleaned = cleaned.replaceAll(RegExp(r'\s+'), ' ').trim();
 
   if (cleaned.length > maxLength) {
@@ -220,6 +225,14 @@ class ModelClient {
       yield const ModelErrorEvent(
         code: 'BAD_INPUT',
         message: '当前 base_url 不支持 Anthropic Messages 协议',
+      );
+      return;
+    }
+    if (protocol == ChatProtocol.gemini &&
+        !supportsGeminiProtocol(baseUrl)) {
+      yield const ModelErrorEvent(
+        code: 'BAD_INPUT',
+        message: ProtocolS.geminiUnsupportedBaseUrl,
       );
       return;
     }

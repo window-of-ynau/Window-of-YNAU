@@ -1,23 +1,18 @@
 import 'dart:async';
 import 'dart:io';
-import 'dart:math' as math;
 
 // 云农之窗 · 客户端骨架（W1）
 //
 // 形态已定（ADR-07 / T-02）：**Flutter 原生 UI**，只在打开校务系统时内嵌 WebView。
 // 所以这里看到的是原生导航 + 原生对话区，而不是"整个 App 是一层网页壳"。
-//
-// 本文件只负责结构与导航；真正的对话、课表、日程在后续里程碑接入 Rust 核心（FFI）。
 
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'src/brand/brand_config.dart';
 import 'src/campus/campus_entries.dart';
-import 'src/campus/campus_portal_webview_page.dart';
 import 'src/campus/session_clear.dart';
-import 'src/campus/timetable_page.dart';
+import 'src/campus/webview_fetcher.dart';
 import 'src/capabilities/capability_registry.dart';
 import 'src/capabilities/paper/academic_search_client.dart';
 import 'src/capabilities/paper/paper_repository.dart';
@@ -26,36 +21,35 @@ import 'src/capabilities/reading/reading_page.dart';
 import 'src/capabilities/reading/reading_service.dart';
 import 'src/capabilities/tutor/tutor_page.dart';
 import 'src/capabilities/tutor/tutor_service.dart';
+import 'src/chat/chat_settings_section.dart';
 import 'src/core/app_paths.dart';
+import 'src/core/auth_service.dart';
 import 'src/core/chat_session_store.dart';
 import 'src/core/core_status.dart';
 import 'src/core/db/personal_database.dart';
 import 'src/core/kb/kb_engine.dart';
 import 'src/core/memory/learner_memory_engine.dart';
 import 'src/core/provider_store.dart';
+import 'src/core/secret_service.dart';
 import 'src/core/secrets/secure_secret_backend.dart';
 import 'src/core/titlebar_service.dart';
-import 'src/chat/chat_settings_section.dart';
-import 'src/core/auth_service.dart';
-import 'src/core/secret_service.dart';
-import 'src/l10n/learning_strings.dart';
-import 'src/l10n/memory_kb_strings.dart';
 import 'src/l10n/strings.dart';
 import 'src/memory/kb_pack_panel.dart';
-import 'src/memory/learner_profile_panel.dart';
+import 'src/settings/settings_page.dart';
+import 'src/shell/shell_cover_drawer.dart';
+import 'src/shell/shell_nav_target.dart';
+import 'src/shell/shell_panes.dart';
+import 'src/shell/shell_sidebar.dart';
 import 'src/theme/context_menu.dart';
 import 'src/theme/file_settings_store.dart';
-import 'src/chat/chat_page.dart';
-import 'src/campus/webview_fetcher.dart';
-import 'src/core/timetable_service.dart';
-import 'src/settings/settings_page.dart';
-import 'src/theme/theme_controller.dart';
-import 'src/theme/paper_texture.dart';
 import 'src/theme/glass_performance.dart';
+import 'src/theme/paper_texture.dart';
+import 'src/theme/theme_controller.dart';
 import 'src/theme/yunong_tokens.dart';
 import 'src/ui/account_auth_dialog.dart';
 import 'src/ui/motion.dart';
-import 'src/ui/workbench_chrome.dart';
+
+export 'src/shell/shell_nav_target.dart' show NavMode, navModeOf;
 
 Future<void> main(List<String> args) async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -115,7 +109,8 @@ class DataRootErrorApp extends StatelessWidget {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: <Widget>[
                   const Text('数据目录不可用',
-                      style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
+                      style:
+                          TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
                   const SizedBox(height: 12),
                   SelectableText(message, key: const Key('data-root-error')),
                   const SizedBox(height: 8),
@@ -163,7 +158,6 @@ class YunongApp extends StatefulWidget {
 
   /// 测试可注入内存/临时数据库（不归 YunongApp 销毁）。
   final PersonalDatabase? databaseOverride;
-
 
   @override
   State<YunongApp> createState() => _YunongAppState();
@@ -270,69 +264,6 @@ class _YunongAppState extends State<YunongApp> {
   }
 }
 
-/// 导航档位（#90 分层导航）：**这是三种布局，不是一套布局的缩放**。
-///
-/// - 手机 `<600`：无 rail，`Scaffold.drawer` 全高抽屉（汉堡在状态行左侧）；
-/// - 折叠屏/平板 `600–839`：常驻 rail 64；
-/// - 桌面 `≥840`：侧栏 224（展开）/ 64（折叠）。
-///
-/// 纯函数集中判档，避免 `width < 600` 这种散落判断再次混用"折叠侧栏"和"手机布局"。
-enum NavMode { phoneDrawer, tabletRail, desktopSidebar }
-
-NavMode navModeOf(double width) {
-  if (width < _HomeShellState.kPhoneBreakpoint) {
-    return NavMode.phoneDrawer;
-  }
-  if (width < _HomeShellState.kWideBreakpoint) {
-    return NavMode.tabletRail;
-  }
-  return NavMode.desktopSidebar;
-}
-
-enum _NavTargetKind { chat, capability, campus }
-
-@immutable
-class _NavTarget {
-  const _NavTarget.chat()
-      : kind = _NavTargetKind.chat,
-        capabilityId = CapabilityId.chat,
-        campusEntry = null;
-
-  const _NavTarget.capability(CapabilityId id)
-      : kind = _NavTargetKind.capability,
-        capabilityId = id,
-        campusEntry = null;
-
-  const _NavTarget.campus(CampusEntry entry)
-      : kind = _NavTargetKind.campus,
-        capabilityId = null,
-        campusEntry = entry;
-
-  final _NavTargetKind kind;
-  final CapabilityId? capabilityId;
-  final CampusEntry? campusEntry;
-
-  @override
-  bool operator ==(Object other) =>
-      other is _NavTarget &&
-      other.kind == kind &&
-      other.capabilityId == capabilityId &&
-      other.campusEntry == campusEntry;
-
-  @override
-  int get hashCode => Object.hash(kind, capabilityId, campusEntry);
-}
-
-Key _capabilityNavKey(CapabilityId id) => switch (id) {
-      CapabilityId.reading => const Key('nav-cap-reading'),
-      CapabilityId.tutor => const Key('nav-cap-tutor'),
-      CapabilityId.paperWorkbench => const Key('nav-cap-paper'),
-      CapabilityId.memoryKb => const Key('nav-cap-memory'),
-      CapabilityId.chat => const Key('nav-cap-chat'),
-      CapabilityId.timetable => const Key('nav-cap-timetable'),
-      CapabilityId.campusPortal => const Key('nav-cap-campus'),
-    };
-
 /// 左侧导航 + 右侧主区（PRD §4 信息架构）。
 class HomeShell extends StatefulWidget {
   const HomeShell({
@@ -386,13 +317,14 @@ class _HomeShellState extends State<HomeShell> {
     unawaited(_loadSidebarState());
   }
 
-  _NavTarget _selectedTarget = const _NavTarget.chat();
+  ShellNavTarget _selectedTarget = const ShellNavTarget.chat();
 
   /// Lazy-mounted persistent pane cache: preserves widget State across tab switches.
-  final List<_NavTarget> _mountedTargets = <_NavTarget>[
-    const _NavTarget.chat(),
+  final List<ShellNavTarget> _mountedTargets = <ShellNavTarget>[
+    const ShellNavTarget.chat(),
   ];
-  final Map<_NavTarget, Widget> _mountedWidgets = <_NavTarget, Widget>{};
+  final Map<ShellNavTarget, Widget> _mountedWidgets =
+      <ShellNavTarget, Widget>{};
   bool? _lastIsPhone;
   bool? _lastIsDesktopSurface;
 
@@ -410,17 +342,6 @@ class _HomeShellState extends State<HomeShell> {
   /// `null` = 用户从未手动设置过 → 窄窗（< 600）自动折叠；手动设置过则一直尊重它。
   bool? _collapsedOverride;
   static const String _collapsedKey = 'sidebar.collapsed';
-  /// #90 分层导航常量（v0.9.2 定稿，见 design/android-adaptive-nav.md §9）。
-  static const double kSidebarWidth = 224;
-  static const double kRailWidth = 64;
-  static const double kPhoneBreakpoint = 600;
-  static const double kWideBreakpoint = 840;
-
-  /// 统一 64dp 图标列：汉堡 / 侧栏项 / 底部设置的图标中心都在 x = 32。
-  static const double kIconColumn = 64;
-
-  /// t172：顶部只剩一行状态行（高度 40–44，按 owner 要求固定 44）。
-  static const double kStatusRowHeight = 44;
 
   /// 打开手机抽屉用（不依赖 BuildContext 层级）。
   final GlobalKey<ScaffoldState> _scaffoldKey = GlobalKey<ScaffoldState>();
@@ -494,7 +415,7 @@ class _HomeShellState extends State<HomeShell> {
     if (trimmed.isEmpty) {
       return;
     }
-    setState(() => _selectedTarget = const _NavTarget.chat());
+    setState(() => _selectedTarget = const ShellNavTarget.chat());
     if (_externalPromptNotifier.value == trimmed) {
       _externalPromptNotifier.value = null;
     }
@@ -508,19 +429,20 @@ class _HomeShellState extends State<HomeShell> {
   }
 
   Widget _buildActiveNonChatPane({
-    required _NavTarget target,
+    required ShellNavTarget target,
     required bool isDesktopSurface,
     required Widget? phoneMenu,
     required Widget? phoneSettings,
   }) {
-    if (target.kind == _NavTargetKind.campus && target.campusEntry != null) {
-      return _CampusPane(
+    if (target.kind == ShellNavTargetKind.campus &&
+        target.campusEntry != null) {
+      return ShellCampusPane(
         entry: target.campusEntry!,
         statusLeading: phoneMenu,
         statusTrailing: phoneSettings,
       );
     }
-    if (target.kind == _NavTargetKind.capability) {
+    if (target.kind == ShellNavTargetKind.capability) {
       switch (target.capabilityId) {
         case CapabilityId.reading:
           return ReadingPage(
@@ -547,7 +469,7 @@ class _HomeShellState extends State<HomeShell> {
             statusTrailing: phoneSettings,
           );
         case CapabilityId.memoryKb:
-          return _MemoryKbHubPane(
+          return ShellMemoryKbHubPane(
             learnerEngine: _ensureLearnerMemoryEngine(),
             kbController: _ensureKbPackController(),
             auth: _auth,
@@ -584,18 +506,18 @@ class _HomeShellState extends State<HomeShell> {
         ? CampusEntry.values
         : const <CampusEntry>[CampusEntry.timetable];
 
-    _NavTarget activeTarget = _selectedTarget;
-    if (activeTarget.kind == _NavTargetKind.capability) {
+    ShellNavTarget activeTarget = _selectedTarget;
+    if (activeTarget.kind == ShellNavTargetKind.capability) {
       final bool stillVisible = workbenchCapabilities.any(
         (CapabilityDescriptor d) => d.id == activeTarget.capabilityId,
       );
       if (!stillVisible) {
-        activeTarget = const _NavTarget.chat();
+        activeTarget = const ShellNavTarget.chat();
       }
-    } else if (activeTarget.kind == _NavTargetKind.campus &&
+    } else if (activeTarget.kind == ShellNavTargetKind.campus &&
         (activeTarget.campusEntry == null ||
             !entries.contains(activeTarget.campusEntry))) {
-      activeTarget = const _NavTarget.chat();
+      activeTarget = const ShellNavTarget.chat();
     }
 
     final double width = MediaQuery.sizeOf(context).width;
@@ -609,24 +531,27 @@ class _HomeShellState extends State<HomeShell> {
     final bool isDesktopSurface = effectiveProfile.isDesktop && !phone;
 
     // t25 F4/F6：手机档的操作放进各 pane 既有状态行，HomeShell 不再另起一条顶栏。
-    final Widget? phoneMenu = phone ? _PhoneMenuButton(onTap: _openDrawer) : null;
-    final Widget? phoneSettings = phone ? _PhoneSettingsButton(onTap: _openSettings) : null;
+    final Widget? phoneMenu =
+        phone ? ShellPhoneMenuButton(onTap: _openDrawer) : null;
+    final Widget? phoneSettings =
+        phone ? ShellPhoneSettingsButton(onTap: _openSettings) : null;
 
     if (_lastIsPhone != phone || _lastIsDesktopSurface != isDesktopSurface) {
       _lastIsPhone = phone;
       _lastIsDesktopSurface = isDesktopSurface;
       _mountedWidgets.clear();
       _mountedTargets.removeWhere(
-        (_NavTarget t) => t.kind != _NavTargetKind.chat && t != activeTarget,
+        (ShellNavTarget t) =>
+            t.kind != ShellNavTargetKind.chat && t != activeTarget,
       );
     }
     if (!_mountedTargets.contains(activeTarget)) {
       _mountedTargets.add(activeTarget);
     }
-    for (final _NavTarget target in _mountedTargets) {
+    for (final ShellNavTarget target in _mountedTargets) {
       _mountedWidgets.putIfAbsent(target, () {
-        final Widget pane = target.kind == _NavTargetKind.chat
-            ? _ChatPane(
+        final Widget pane = target.kind == ShellNavTargetKind.chat
+            ? ShellChatPane(
                 chatSettings: _chatSettings,
                 providerStore: _providers,
                 secrets: _secrets,
@@ -646,26 +571,26 @@ class _HomeShellState extends State<HomeShell> {
                 phoneSettings: phoneSettings,
               );
         return RepaintBoundary(
-          key: ValueKey<_NavTarget>(target),
+          key: ValueKey<ShellNavTarget>(target),
           child: pane,
         );
       });
     }
     final int activeIndex = _mountedTargets.indexOf(activeTarget);
-    final Widget panes = _PaneTransitionShell(
+    final Widget panes = ShellPaneTransition(
       activeKey: activeTarget,
       child: IndexedStack(
         index: activeIndex < 0 ? 0 : activeIndex,
         children: <Widget>[
-          for (final _NavTarget target in _mountedTargets)
+          for (final ShellNavTarget target in _mountedTargets)
             _mountedWidgets[target]!,
         ],
       ),
     );
 
     final double sideWidth = tablet
-        ? kRailWidth
-        : (collapsed ? kRailWidth : kSidebarWidth);
+        ? kShellRailWidth
+        : (collapsed ? kShellRailWidth : kShellSidebarWidth);
 
     // 平板 / 桌面：常驻侧栏（平板固定 rail 64；桌面 224/64）。
     final Widget rail = Column(
@@ -674,10 +599,10 @@ class _HomeShellState extends State<HomeShell> {
         // t25 F5：平板档 rail 常驻，汉堡没有可折叠对象 → 不渲染（不做死按钮）。
         if (!tablet)
           SizedBox(
-            height: kStatusRowHeight,
+            height: kShellStatusRowHeight,
             child: Row(
               children: <Widget>[
-                _IconColumnButton(
+                ShellIconColumnButton(
                   buttonKey: const Key('sidebar-toggle'),
                   icon: collapsed ? Icons.menu : Icons.menu_open,
                   tooltip: collapsed ? UiS.expandSidebar : UiS.collapseSidebar,
@@ -694,9 +619,9 @@ class _HomeShellState extends State<HomeShell> {
                         child: OverflowBox(
                           alignment: Alignment.centerLeft,
                           minWidth: 0,
-                          maxWidth: kSidebarWidth - kIconColumn,
+                          maxWidth: kShellSidebarWidth - kShellIconColumn,
                           minHeight: 0,
-                          maxHeight: kStatusRowHeight,
+                          maxHeight: kShellStatusRowHeight,
                           child: Padding(
                             padding: const EdgeInsets.only(right: 12),
                             child: Align(
@@ -724,7 +649,7 @@ class _HomeShellState extends State<HomeShell> {
             ),
           ),
         Expanded(
-          child: _Sidebar(
+          child: ShellSidebar(
             collapsed: collapsed,
             narrow: tablet,
             selected: activeTarget,
@@ -808,7 +733,7 @@ class _HomeShellState extends State<HomeShell> {
           key: _scaffoldKey,
           // 手机档才挂抽屉；平板/桌面为 null。
           drawer: phone
-              ? _CoverDrawer(
+              ? ShellCoverDrawer(
                   appName: _brand.appName,
                   selected: activeTarget,
                   workbenchCapabilities: workbenchCapabilities,
@@ -838,7 +763,8 @@ class _HomeShellState extends State<HomeShell> {
     final bool next = !(_collapsedOverride ?? false);
     setState(() => _collapsedOverride = next);
     // 持久化：与主题同级（settings.json）
-    unawaited(widget.themeController.store.set(_collapsedKey, next ? 'true' : 'false'));
+    unawaited(
+        widget.themeController.store.set(_collapsedKey, next ? 'true' : 'false'));
   }
 
   Future<void> _loadSidebarState() async {
@@ -943,8 +869,8 @@ class _HomeShellState extends State<HomeShell> {
   }
 
   void _triggerNewChat() {
-    if (_selectedTarget.kind != _NavTargetKind.chat) {
-      setState(() => _selectedTarget = const _NavTarget.chat());
+    if (_selectedTarget.kind != ShellNavTargetKind.chat) {
+      setState(() => _selectedTarget = const ShellNavTarget.chat());
     }
     _newChatSignal.value += 1;
   }
@@ -982,1148 +908,8 @@ class _HomeShellState extends State<HomeShell> {
     );
   }
 
-  void _select(_NavTarget target) {
+  void _select(ShellNavTarget target) {
     setState(() => _selectedTarget = target);
     Navigator.of(context).maybePop();
-  }
-}
-
-/// 对话主区：真正的流式对话（`ChatPage`）。
-class _ChatPane extends StatelessWidget {
-  const _ChatPane({
-    required this.chatSettings,
-    required this.providerStore,
-    this.secrets,
-    this.auth,
-    this.sessionStore,
-    this.newChatSignal,
-    this.statusLeading,
-    this.statusTrailing,
-    this.externalPromptNotifier,
-    this.onExternalPromptConsumed,
-    this.kbEngineProvider,
-  });
-
-  final ChatSettingsController chatSettings;
-  final ProviderStore providerStore;
-  final SecretService? secrets;
-  final AuthService? auth;
-  final ChatSessionStore? sessionStore;
-  final ValueListenable<int>? newChatSignal;
-  final Widget? statusLeading;
-  final Widget? statusTrailing;
-  final ValueListenable<String?>? externalPromptNotifier;
-  final VoidCallback? onExternalPromptConsumed;
-  final KbPackEngine? Function()? kbEngineProvider;
-
-  @override
-  Widget build(BuildContext context) => ChatPage(
-        dbPath: AppPaths.databasePath,
-        chatSettings: chatSettings,
-        providerStore: providerStore,
-        secretService: secrets,
-        authService: auth,
-        sessionStore: sessionStore,
-        newChatSignal: newChatSignal,
-        statusLeading: statusLeading,
-        statusTrailing: statusTrailing,
-        externalPromptNotifier: externalPromptNotifier,
-        onExternalPromptConsumed: onExternalPromptConsumed,
-        kbEngineProvider: kbEngineProvider,
-      );
-}
-
-/// 记忆与加密知识包聚合工作台（L1/L2/L3 学习画像 + 本地商业知识包）。
-class _MemoryKbHubPane extends StatefulWidget {
-  const _MemoryKbHubPane({
-    required this.learnerEngine,
-    required this.kbController,
-    this.auth,
-    this.onRequestSignIn,
-    this.statusLeading,
-    this.statusTrailing,
-  });
-
-  final LearnerMemoryEngine learnerEngine;
-  final KbPackController kbController;
-  final AuthService? auth;
-  final VoidCallback? onRequestSignIn;
-  final Widget? statusLeading;
-  final Widget? statusTrailing;
-
-  @override
-  State<_MemoryKbHubPane> createState() => _MemoryKbHubPaneState();
-}
-
-class _MemoryKbHubPaneState extends State<_MemoryKbHubPane> {
-  int _tabIndex = 0;
-
-  @override
-  Widget build(BuildContext context) {
-    final bool compact = widget.statusLeading != null;
-    return Column(
-      key: const Key('memory-kb-hub'),
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: <Widget>[
-        WorkbenchHeader(
-          title: CapabilityS.memoryKbTitle,
-          leading: widget.statusLeading,
-          trailing: widget.statusTrailing,
-          height: compact ? _HomeShellState.kStatusRowHeight : 52,
-          center: WorkbenchSegmentedTabs<int>(
-            compact: compact,
-            selected: _tabIndex,
-            onSelected: (int next) => setState(() => _tabIndex = next),
-            items: const <SegmentedTabItem<int>>[
-              SegmentedTabItem<int>(
-                value: 0,
-                label: LearnerMemoryS.sectionProfileTitle,
-                itemKey: Key('memory-hub-tab-learner'),
-              ),
-              SegmentedTabItem<int>(
-                value: 1,
-                label: KbPackS.sectionPacksTitle,
-                itemKey: Key('memory-hub-tab-kb'),
-              ),
-            ],
-          ),
-        ),
-        Expanded(
-          child: _tabIndex == 0
-              ? LearnerProfilePanel(engine: widget.learnerEngine)
-              : (widget.auth != null
-                  ? ListenableBuilder(
-                      listenable: widget.auth!,
-                      builder: (BuildContext context, _) => KbPackPanel(
-                        controller: widget.kbController,
-                        signedIn: widget.auth!.signedIn,
-                        onRequestSignIn: widget.onRequestSignIn,
-                      ),
-                    )
-                  : KbPackPanel(controller: widget.kbController)),
-        ),
-      ],
-    );
-  }
-}
-
-/// 校务入口（课表走原生解析页；其余入口走内嵌 WebView，Cookie 只留在本机，ADR-11）。
-class _CampusPane extends StatelessWidget {
-  const _CampusPane({
-    required this.entry,
-    this.statusLeading,
-    this.statusTrailing,
-  });
-
-  final CampusEntry entry;
-
-  /// t25 F4：手机档把汉堡/⚙ 并进校务页自己的页头（一行 44）。
-  final Widget? statusLeading;
-  final Widget? statusTrailing;
-
-  /// 课表服务：进程内复用一个实例（核心库只加载一次）。
-  static final TimetableService _service = TimetableService();
-
-  /// 校务取数：WebView 版（Cookie 只留本机）。
-  static final SchoolFetcher _fetcher = WebViewSchoolFetcher();
-
-  @override
-  Widget build(BuildContext context) {
-    // 课表入口：真实链路（WebView 抓取 / 调试导入 → Rust 解析 → SQLite → 列表）
-    final Widget page;
-    if (entry == CampusEntry.timetable) {
-      page = TimetablePage(service: _service, fetcher: _fetcher);
-    } else {
-      page = CampusPortalWebViewPage(
-        key: ValueKey<CampusEntry>(entry),
-        entry: entry,
-      );
-    }
-    if (statusLeading == null && statusTrailing == null) {
-      return page;
-    }
-    final YunongTokens tokens = context.tokens;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: <Widget>[
-        SizedBox(
-          key: const Key('phone-campus-header'),
-          height: _HomeShellState.kStatusRowHeight,
-          child: Material(
-            color: tokens.surface,
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 8),
-              child: Row(
-                children: <Widget>[
-                  if (statusLeading != null) ...<Widget>[statusLeading!, const SizedBox(width: 4)],
-                  Expanded(
-                    child: Text(
-                      entry.label,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: Theme.of(context).textTheme.titleSmall?.copyWith(color: tokens.ink),
-                    ),
-                  ),
-                  if (statusTrailing != null) statusTrailing!,
-                ],
-              ),
-            ),
-          ),
-        ),
-        Expanded(child: page),
-      ],
-    );
-  }
-}
-
-/// 抽屉里的分组小标题（overline 层：10px + 字距）。
-/// 可折叠侧栏（t117，B 方案）。
-///
-/// 展开 256 / 折叠 64（rail 只留图标 + tooltip），用 `AnimatedContainer` 做平滑过渡。
-/// 底部「设置」在两种形态下都可用（rail 态是带 tooltip 的图标按钮）。
-/// t174：64dp 图标列里的 40×40 按钮（汉堡 / 侧栏项共用同一条竖线，中心 x=32）。
-class _IconColumnButton extends StatelessWidget {
-  const _IconColumnButton({
-    this.buttonKey,
-    required this.icon,
-    required this.tooltip,
-    required this.onTap,
-  });
-
-  final Key? buttonKey;
-  final IconData icon;
-  final String tooltip;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final YunongTokens tokens = context.tokens;
-    // 64 列里居中放 40×40 按钮 → 图标中心 x = 32。
-    return SizedBox(
-      width: _HomeShellState.kIconColumn,
-      height: 40,
-      child: Center(
-        child: SizedBox(
-          width: 40,
-          height: 40,
-          child: IconButton(
-            key: buttonKey,
-            padding: EdgeInsets.zero,
-            iconSize: 20,
-            constraints: const BoxConstraints.tightFor(width: 40, height: 40),
-            style: IconButton.styleFrom(tapTargetSize: MaterialTapTargetSize.shrinkWrap),
-            tooltip: tooltip,
-            onPressed: onTap,
-            icon: Icon(icon, color: tokens.inkSoft),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-/// 切换工作台时的 150ms 轻柔过渡壳：保持内部 `IndexedStack` 懒挂载状态不丢失。
-class _PaneTransitionShell extends StatefulWidget {
-  const _PaneTransitionShell({
-    required this.activeKey,
-    required this.child,
-  });
-
-  final Object activeKey;
-  final Widget child;
-
-  @override
-  State<_PaneTransitionShell> createState() => _PaneTransitionShellState();
-}
-
-class _PaneTransitionShellState extends State<_PaneTransitionShell>
-    with SingleTickerProviderStateMixin {
-  late final AnimationController _controller = AnimationController(
-    vsync: this,
-    duration: const Duration(milliseconds: 150),
-    value: 1.0,
-  );
-  late final Animation<double> _curved = CurvedAnimation(
-    parent: _controller,
-    curve: Curves.easeOutCubic,
-  );
-  late final Animation<double> _opacity =
-      Tween<double>(begin: 0.88, end: 1.0).animate(_curved);
-
-  @override
-  void didUpdateWidget(covariant _PaneTransitionShell oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.activeKey != widget.activeKey) {
-      if (MediaQuery.disableAnimationsOf(context)) {
-        _controller.value = 1.0;
-      } else {
-        _controller.forward(from: 0.0);
-      }
-    }
-  }
-
-  @override
-  void dispose() {
-    _controller.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    if (MediaQuery.disableAnimationsOf(context)) {
-      return widget.child;
-    }
-    return FadeTransition(
-      opacity: _opacity,
-      child: AnimatedBuilder(
-        animation: _curved,
-        child: widget.child,
-        builder: (BuildContext context, Widget? child) {
-          return Transform.translate(
-            offset: Offset(0, 4.0 * (1.0 - _curved.value)),
-            child: child,
-          );
-        },
-      ),
-    );
-  }
-}
-
-class _Sidebar extends StatelessWidget {
-  const _Sidebar({
-    required this.collapsed,
-    required this.narrow,
-    required this.selected,
-    required this.workbenchCapabilities,
-    required this.entries,
-    required this.auth,
-    required this.onSelect,
-    required this.onToggle,
-    required this.onOpenAccount,
-    required this.onOpenSettings,
-  });
-
-  final bool collapsed;
-
-  /// 平板（600–839）：恒定 rail，不需要文字区。
-  final bool narrow;
-
-  final _NavTarget selected;
-  final List<CapabilityDescriptor> workbenchCapabilities;
-  final List<CampusEntry> entries;
-  final AuthService? auth;
-  final ValueChanged<_NavTarget> onSelect;
-  final VoidCallback onToggle;
-  final VoidCallback onOpenAccount;
-  final VoidCallback onOpenSettings;
-
-  @override
-  Widget build(BuildContext context) {
-    final bool railOnly = narrow || collapsed;
-
-    return SizedBox(
-      key: const Key('app-sidebar'),
-      width: double.infinity,
-      child: ClipRect(
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: <Widget>[
-            // t123：侧栏头部不再重复应用名，也不再放第二个「<」——顶栏汉堡就是唯一的折叠开关。
-            Expanded(
-              child: ListView(
-                padding: const EdgeInsets.only(top: 4),
-                children: <Widget>[
-                  _DrawerSectionLabel(
-                    text: UiS.navSectionMain,
-                    visible: !railOnly,
-                  ),
-                  _SidebarItem(
-                    collapsed: railOnly,
-                    icon: Icons.chat_bubble_outline,
-                    label: UiS.navChat,
-                    selected: selected.kind == _NavTargetKind.chat,
-                    onTap: () => onSelect(const _NavTarget.chat()),
-                  ),
-                  if (workbenchCapabilities.isNotEmpty) ...<Widget>[
-                    _DrawerSectionLabel(
-                      text: CapabilityS.categoryLearning,
-                      visible: !railOnly,
-                    ),
-                    for (final CapabilityDescriptor cap in workbenchCapabilities)
-                      _SidebarItem(
-                        buttonKey: _capabilityNavKey(cap.id),
-                        collapsed: railOnly,
-                        icon: cap.icon,
-                        label: cap.title,
-                        selected: selected == _NavTarget.capability(cap.id),
-                        onTap: () => onSelect(_NavTarget.capability(cap.id)),
-                      ),
-                  ],
-                  if (entries.isNotEmpty) ...<Widget>[
-                    _DrawerSectionLabel(
-                      text: UiS.navSectionCampusCount(entries.length),
-                      visible: !railOnly,
-                    ),
-                    for (final CampusEntry entry in entries)
-                      _SidebarItem(
-                        collapsed: railOnly,
-                        icon: entry.icon,
-                        label: entry.label,
-                        selected: selected == _NavTarget.campus(entry),
-                        onTap: () => onSelect(_NavTarget.campus(entry)),
-                      ),
-                  ],
-                ],
-              ),
-            ),
-            if (auth != null)
-              ListenableBuilder(
-                listenable: auth!,
-                builder: (BuildContext context, Widget? _) =>
-                    _SidebarAccountItem(
-                  collapsed: railOnly,
-                  auth: auth!,
-                  onOpenAccount: onOpenAccount,
-                  onOpenSettings: onOpenSettings,
-                ),
-              ),
-            Padding(
-              padding: const EdgeInsets.only(bottom: 10),
-              child: _SidebarItem(
-                buttonKey: const Key('sidebar-settings'),
-                collapsed: railOnly,
-                icon: Icons.settings_outlined,
-                label: UiS.navSettings,
-                selected: false,
-                onTap: onOpenSettings,
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-/// 侧栏自有账号入口（双轨解耦：未登录呼出登录/注册弹层，已登录展示头像与打码邮箱并跳设置页）。
-class _SidebarAccountItem extends StatelessWidget {
-  const _SidebarAccountItem({
-    required this.collapsed,
-    required this.auth,
-    required this.onOpenAccount,
-    required this.onOpenSettings,
-  });
-
-  final bool collapsed;
-  final AuthService auth;
-  final VoidCallback onOpenAccount;
-  final VoidCallback onOpenSettings;
-
-  @override
-  Widget build(BuildContext context) {
-    final YunongTokens tokens = context.tokens;
-    final bool signedIn = auth.signedIn;
-    final String email = auth.maskedEmail;
-    final String initial =
-        email.isNotEmpty ? email.substring(0, 1).toUpperCase() : 'U';
-    final String title = signedIn
-        ? (email.isNotEmpty ? email : AuthS.sidebarSignedIn)
-        : AuthS.sidebarGuestTitle;
-    final String? subtitle = signedIn
-        ? (auth.profile?.planActive == true
-            ? AuthS.sidebarPlanActive
-            : AuthS.sidebarSignedIn)
-        : null;
-    final VoidCallback onTap = signedIn ? onOpenSettings : onOpenAccount;
-    final BorderRadius pillRadius = BorderRadius.circular(10);
-
-    final Widget iconWidget = signedIn
-        ? Container(
-            width: 24,
-            height: 24,
-            alignment: Alignment.center,
-            decoration: BoxDecoration(
-              color: tokens.accentWash,
-              shape: BoxShape.circle,
-              border: Border.all(
-                color: tokens.accent.withValues(alpha: 0.35),
-                width: 1,
-              ),
-            ),
-            child: Text(
-              initial,
-              style: TextStyle(
-                fontSize: 11.5,
-                fontWeight: FontWeight.w700,
-                color: tokens.accent,
-                height: 1.0,
-              ),
-            ),
-          )
-        : Icon(Icons.person_outline, color: tokens.inkSoft);
-
-    final Widget button = SizedBox(
-      width: 40,
-      height: 40,
-      child: IconButton(
-        key: const Key('sidebar-account'),
-        padding: EdgeInsets.zero,
-        iconSize: 20,
-        constraints: const BoxConstraints.tightFor(width: 40, height: 40),
-        style: IconButton.styleFrom(
-          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-          hoverColor: Colors.transparent,
-          highlightColor: Colors.transparent,
-        ),
-        tooltip: title,
-        onPressed: onTap,
-        icon: iconWidget,
-      ),
-    );
-
-    final Widget leadingIconArea = SizedBox(
-      width: 48,
-      height: 40,
-      child: Center(child: button),
-    );
-
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-      child: Material(
-        color: Colors.transparent,
-        child: InkWell(
-          onTap: onTap,
-          borderRadius: pillRadius,
-          child: SizedBox(
-            height: 40,
-            child: Row(
-              children: <Widget>[
-                leadingIconArea,
-                Expanded(
-                  child: ClipRect(
-                    child: AnimatedOpacity(
-                      opacity: collapsed ? 0.0 : 1.0,
-                      duration: const Duration(milliseconds: 140),
-                      curve: Curves.easeOutCubic,
-                      child: ExcludeSemantics(
-                        excluding: collapsed,
-                        child: OverflowBox(
-                          alignment: Alignment.centerLeft,
-                          minWidth: 0,
-                          maxWidth: _HomeShellState.kSidebarWidth - 64,
-                          minHeight: 0,
-                          maxHeight: 40,
-                          child: Padding(
-                            padding: const EdgeInsets.only(left: 4, right: 10),
-                            child: Align(
-                              alignment: Alignment.centerLeft,
-                              child: Column(
-                                mainAxisSize: MainAxisSize.min,
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: <Widget>[
-                                  Text(
-                                    title,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: Theme.of(context)
-                                        .textTheme
-                                        .bodyMedium
-                                        ?.copyWith(
-                                          color: signedIn
-                                              ? tokens.ink
-                                              : tokens.inkSoft,
-                                          fontWeight: signedIn
-                                              ? FontWeight.w600
-                                              : FontWeight.w500,
-                                          height: 1.2,
-                                        ),
-                                  ),
-                                  if (subtitle != null)
-                                    Text(
-                                      subtitle,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: TextStyle(
-                                        fontSize: 11,
-                                        color: auth.profile?.planActive == true
-                                            ? tokens.accent
-                                            : tokens.inkSoft,
-                                        height: 1.2,
-                                      ),
-                                    ),
-                                ],
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-/// 侧栏的一项：圆角内嵌胶囊（140ms 微反馈），展开与折叠均保持图标中心在 x = 32。
-class _SidebarItem extends StatelessWidget {
-  const _SidebarItem({
-    this.buttonKey,
-    required this.collapsed,
-    required this.icon,
-    required this.label,
-    required this.selected,
-    required this.onTap,
-  });
-
-  final bool collapsed;
-
-  /// 验收用：把 key 打在**图标按钮**上，`getCenter().dx` 才是图标中心（x=32）。
-  final Key? buttonKey;
-
-  final IconData icon;
-  final String label;
-  final bool selected;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final YunongTokens tokens = context.tokens;
-    final Color iconColor = selected ? tokens.accent : tokens.inkSoft;
-    final BorderRadius pillRadius = BorderRadius.circular(10);
-
-    final Widget button = SizedBox(
-      width: 40,
-      height: 40,
-      child: IconButton(
-        key: buttonKey,
-        padding: EdgeInsets.zero,
-        iconSize: 20,
-        constraints: const BoxConstraints.tightFor(width: 40, height: 40),
-        style: IconButton.styleFrom(
-          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-          hoverColor: Colors.transparent,
-          highlightColor: Colors.transparent,
-        ),
-        tooltip: label,
-        onPressed: onTap,
-        isSelected: selected,
-        icon: Icon(icon, color: iconColor),
-      ),
-    );
-
-    // 外边距 horizontal: 8，内层 leading 宽 48 → 8 + 24 = 32（展开/折叠严格像素对齐 x=32）。
-    final Widget leadingIconArea = SizedBox(
-      width: 48,
-      height: 40,
-      child: Center(child: button),
-    );
-
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-      child: AnimatedContainer(
-        duration: tokens.fast,
-        curve: tokens.ease,
-        decoration: BoxDecoration(
-          color: selected ? tokens.accentWash : Colors.transparent,
-          borderRadius: pillRadius,
-        ),
-        child: Material(
-          color: Colors.transparent,
-          child: InkWell(
-            onTap: onTap,
-            borderRadius: pillRadius,
-            child: SizedBox(
-              height: 40,
-              child: Row(
-                children: <Widget>[
-                  leadingIconArea,
-                  Expanded(
-                    child: ClipRect(
-                      child: AnimatedOpacity(
-                        opacity: collapsed ? 0.0 : 1.0,
-                        duration: const Duration(milliseconds: 140),
-                        curve: Curves.easeOutCubic,
-                        child: ExcludeSemantics(
-                          excluding: collapsed,
-                          child: OverflowBox(
-                            alignment: Alignment.centerLeft,
-                            minWidth: 0,
-                            maxWidth: _HomeShellState.kSidebarWidth - 64,
-                            minHeight: 0,
-                            maxHeight: 40,
-                            child: Padding(
-                              padding: const EdgeInsets.only(left: 4, right: 10),
-                              child: Align(
-                                alignment: Alignment.centerLeft,
-                                child: Text(
-                                  label,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: Theme.of(context)
-                                      .textTheme
-                                      .bodyMedium
-                                      ?.copyWith(
-                                        color: selected
-                                            ? tokens.ink
-                                            : tokens.inkSoft,
-                                        fontWeight: selected
-                                            ? FontWeight.w600
-                                            : FontWeight.w500,
-                                      ),
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _DrawerSectionLabel extends StatelessWidget {
-  const _DrawerSectionLabel({
-    required this.text,
-    this.visible = true,
-  });
-
-  final String text;
-  final bool visible;
-
-  @override
-  Widget build(BuildContext context) {
-    final YunongTokens t = context.tokens;
-    return ClipRect(
-      child: AnimatedAlign(
-        duration: const Duration(milliseconds: 180),
-        curve: Curves.easeOutCubic,
-        alignment: Alignment.topLeft,
-        heightFactor: visible ? 1.0 : 0.0,
-        child: AnimatedOpacity(
-          duration: const Duration(milliseconds: 130),
-          curve: Curves.easeOutCubic,
-          opacity: visible ? 1.0 : 0.0,
-          child: ExcludeSemantics(
-            excluding: !visible,
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(20, 14, 16, 4),
-              child: Text(
-                text,
-                maxLines: 1,
-                softWrap: false,
-                overflow: TextOverflow.clip,
-                style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                      color: t.inkFaint,
-                      fontSize: 10.5,
-                      fontWeight: FontWeight.w600,
-                      letterSpacing: 0.9,
-                    ),
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-/// t25 F4/F6：手机档的状态行按钮（汉堡 / ⚙），由 HomeShell 注入各 pane 已有顶栏。
-/// 它们自身不是一行，只是 44×44 的按钮，避免「两条顶栏」白吃竖向空间。
-class _PhoneMenuButton extends StatelessWidget {
-  const _PhoneMenuButton({required this.onTap});
-
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) => SizedBox(
-        width: 44,
-        height: 44,
-        child: IconButton(
-          key: const Key('sidebar-toggle'),
-          padding: EdgeInsets.zero,
-          iconSize: 20,
-          constraints: const BoxConstraints.tightFor(width: 44, height: 44),
-          tooltip: '打开导航菜单',
-          onPressed: onTap,
-          icon: Icon(Icons.menu, color: context.tokens.inkSoft),
-        ),
-      );
-}
-
-class _PhoneSettingsButton extends StatelessWidget {
-  const _PhoneSettingsButton({required this.onTap});
-
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) => SizedBox(
-        width: 44,
-        height: 44,
-        child: IconButton(
-          key: const Key('phone-settings'),
-          padding: EdgeInsets.zero,
-          iconSize: 20,
-          constraints: const BoxConstraints.tightFor(width: 44, height: 44),
-          tooltip: '设置',
-          onPressed: onTap,
-          icon: Icon(Icons.settings_outlined, color: context.tokens.inkSoft),
-        ),
-      );
-}
-
-/// 手机档全高覆盖抽屉（#90 方案 A）：宽 `min(320, w−56)`、行高 44、选中 `surfaceAlt` + 3dp 强调条。
-///
-/// 结构照 `design/android-adaptive-nav.md` §2：品牌行 44 + 分组标签 + 导航项 + 底部设置。
-class _CoverDrawer extends StatelessWidget {
-  const _CoverDrawer({
-    required this.appName,
-    required this.selected,
-    required this.workbenchCapabilities,
-    required this.entries,
-    required this.auth,
-    required this.onSelect,
-    required this.onOpenAccount,
-    required this.onOpenSettings,
-  });
-
-  final String appName;
-  final _NavTarget selected;
-  final List<CapabilityDescriptor> workbenchCapabilities;
-  final List<CampusEntry> entries;
-  final AuthService? auth;
-  final ValueChanged<_NavTarget> onSelect;
-  final VoidCallback onOpenAccount;
-  final VoidCallback onOpenSettings;
-
-  @override
-  Widget build(BuildContext context) {
-    final YunongTokens tokens = context.tokens;
-    final double screenWidth = MediaQuery.sizeOf(context).width;
-    final double drawerWidth = math.min(320, screenWidth - 56).toDouble();
-    return Drawer(
-      key: const Key('nav-drawer'),
-      width: drawerWidth,
-      backgroundColor: tokens.surface,
-      // 「整块侧壁」：直角，不要 M3 默认的圆角（会显得像浮起的面板）。
-      shape: const RoundedRectangleBorder(),
-      child: SafeArea(
-        top: true,
-        bottom: true,
-        left: false,
-        right: false,
-        child: Builder(builder: (BuildContext ctx) {
-          final void Function() close = () => Scaffold.of(ctx).closeDrawer();
-          return DecoratedBox(
-            decoration: BoxDecoration(
-              border: Border(right: BorderSide(color: tokens.hairline)),
-            ),
-            child: Column(
-              children: <Widget>[
-                SizedBox(
-                  height: _HomeShellState.kStatusRowHeight,
-                  child: Padding(
-                    padding: const EdgeInsets.only(left: 16, right: 8),
-                    child: Row(
-                      children: <Widget>[
-                        Expanded(
-                          child: Text(
-                            appName,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: Theme.of(ctx).textTheme.titleSmall?.copyWith(
-                                  color: tokens.ink,
-                                  fontWeight: FontWeight.w600,
-                                ),
-                          ),
-                        ),
-                        IconButton(
-                          key: const Key('nav-drawer-close'),
-                          tooltip: '关闭导航菜单',
-                          iconSize: 20,
-                          onPressed: close,
-                          icon: Icon(Icons.close, color: tokens.inkSoft),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-                Expanded(
-                  child: ListView(
-                    padding: EdgeInsets.zero,
-                    children: <Widget>[
-                      _drawerSectionLabel(ctx, tokens, '功能'),
-                      _drawerRow(
-                        context,
-                        tokens,
-                        rowKey: const Key('drawer-item-chat'),
-                        icon: Icons.chat_bubble_outline,
-                        label: '对话',
-                        selected: selected.kind == _NavTargetKind.chat,
-                        onTap: () {
-                          onSelect(const _NavTarget.chat());
-                          close();
-                        },
-                      ),
-                      if (workbenchCapabilities.isNotEmpty) ...<Widget>[
-                        _drawerSectionLabel(
-                          ctx,
-                          tokens,
-                          CapabilityS.categoryLearning,
-                        ),
-                        for (final CapabilityDescriptor cap
-                            in workbenchCapabilities)
-                          _drawerRow(
-                            context,
-                            tokens,
-                            rowKey: _capabilityNavKey(cap.id),
-                            icon: cap.icon,
-                            label: cap.title,
-                            selected:
-                                selected == _NavTarget.capability(cap.id),
-                            onTap: () {
-                              onSelect(_NavTarget.capability(cap.id));
-                              close();
-                            },
-                          ),
-                      ],
-                      if (entries.isNotEmpty) ...<Widget>[
-                        _drawerSectionLabel(
-                          ctx,
-                          tokens,
-                          '校园 · ${entries.length}',
-                        ),
-                        for (final CampusEntry entry in entries)
-                          _drawerRow(
-                            context,
-                            tokens,
-                            rowKey: Key('drawer-item-${entry.name}'),
-                            icon: entry.icon,
-                            label: entry.label,
-                            selected: selected == _NavTarget.campus(entry),
-                            onTap: () {
-                              onSelect(_NavTarget.campus(entry));
-                              close();
-                            },
-                          ),
-                      ],
-                    ],
-                  ),
-                ),
-                if (auth != null)
-                  ListenableBuilder(
-                    listenable: auth!,
-                    builder: (BuildContext context, Widget? _) {
-                      final bool signedIn = auth!.signedIn;
-                      final String email = auth!.maskedEmail;
-                      final String label = signedIn
-                          ? (email.isNotEmpty ? email : AuthS.sidebarSignedIn)
-                          : AuthS.sidebarGuestTitle;
-                      return _drawerAccountRow(
-                        context,
-                        tokens,
-                        signedIn: signedIn,
-                        email: email,
-                        label: label,
-                        onTap: () {
-                          close();
-                          if (signedIn) {
-                            onOpenSettings();
-                          } else {
-                            onOpenAccount();
-                          }
-                        },
-                      );
-                    },
-                  ),
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 12),
-                  child: _drawerRow(
-                    context,
-                    tokens,
-                    rowKey: const Key('drawer-item-settings'),
-                    icon: Icons.settings_outlined,
-                    label: '设置',
-                    selected: false,
-                    onTap: () {
-                      close();
-                      onOpenSettings();
-                    },
-                  ),
-                ),
-              ],
-            ),
-          );
-        }),
-      ),
-    );
-  }
-
-  Widget _drawerAccountRow(
-    BuildContext context,
-    YunongTokens tokens, {
-    required bool signedIn,
-    required String email,
-    required String label,
-    required VoidCallback onTap,
-  }) {
-    final BorderRadius pillRadius = BorderRadius.circular(10);
-    final String initial =
-        email.isNotEmpty ? email.substring(0, 1).toUpperCase() : 'U';
-    return Semantics(
-      button: true,
-      label: label,
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-        child: SizedBox(
-          height: 44,
-          child: Material(
-            color: Colors.transparent,
-            child: InkWell(
-              key: const Key('drawer-item-account'),
-              borderRadius: pillRadius,
-              onTap: onTap,
-              child: Row(
-                children: <Widget>[
-                  const SizedBox(width: 10),
-                  if (signedIn)
-                    Container(
-                      width: 24,
-                      height: 24,
-                      alignment: Alignment.center,
-                      decoration: BoxDecoration(
-                        color: tokens.accentWash,
-                        shape: BoxShape.circle,
-                        border: Border.all(
-                          color: tokens.accent.withValues(alpha: 0.35),
-                          width: 1,
-                        ),
-                      ),
-                      child: Text(
-                        initial,
-                        style: TextStyle(
-                          fontSize: 11.5,
-                          fontWeight: FontWeight.w700,
-                          color: tokens.accent,
-                          height: 1.0,
-                        ),
-                      ),
-                    )
-                  else
-                    Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 2),
-                      child: Icon(
-                        Icons.person_outline,
-                        size: 20,
-                        color: tokens.inkSoft,
-                      ),
-                    ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: Text(
-                      label,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 14,
-                        color: signedIn ? tokens.ink : tokens.inkSoft,
-                        fontWeight:
-                            signedIn ? FontWeight.w600 : FontWeight.w500,
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 12),
-                ],
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _drawerSectionLabel(BuildContext context, YunongTokens tokens, String text) => Padding(
-        padding: const EdgeInsets.fromLTRB(20, 14, 16, 4),
-        child: Text(
-          text,
-          style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                color: tokens.inkFaint,
-                fontSize: 10.5,
-                fontWeight: FontWeight.w600,
-                letterSpacing: 0.9,
-              ),
-        ),
-      );
-
-  Widget _drawerRow(
-    BuildContext context,
-    YunongTokens tokens, {
-    Key? rowKey,
-    required IconData icon,
-    required String label,
-    required bool selected,
-    required VoidCallback onTap,
-  }) {
-    final BorderRadius pillRadius = BorderRadius.circular(10);
-    return Semantics(
-      selected: selected,
-      button: true,
-      label: label,
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-        child: AnimatedContainer(
-          duration: tokens.fast,
-          curve: tokens.ease,
-          height: 44,
-          decoration: BoxDecoration(
-            color: selected ? tokens.accentWash : Colors.transparent,
-            borderRadius: pillRadius,
-          ),
-          child: Material(
-            color: Colors.transparent,
-            child: InkWell(
-              key: rowKey,
-              borderRadius: pillRadius,
-              onTap: onTap,
-              child: Row(
-                children: <Widget>[
-                  const SizedBox(width: 12),
-                  Icon(
-                    icon,
-                    size: 20,
-                    color: selected ? tokens.accent : tokens.inkSoft,
-                  ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: Text(
-                      label,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 14,
-                        color: selected ? tokens.ink : tokens.inkSoft,
-                        fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 12),
-                ],
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
   }
 }

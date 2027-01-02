@@ -65,6 +65,9 @@ class ChatSettingsSection extends StatefulWidget {
   /// 保存成功回调（对话页用它刷新 `_keyStatus`）。
   final void Function(SecretStatus status)? onKeySaved;
 
+  static String protocolLabel(String protocol) =>
+      ChatSettingsController.protocolLabel(protocol);
+
   @override
   State<ChatSettingsSection> createState() => _ChatSettingsSectionState();
 }
@@ -161,6 +164,9 @@ class _ChatSettingsSectionState extends State<ChatSettingsSection> {
                 DropdownMenuItem<String>(
                     value: 'anthropic_messages',
                     child: Text('Anthropic Messages')),
+                DropdownMenuItem<String>(
+                    value: 'gemini_generate',
+                    child: Text('Google Gemini')),
               ],
               onChanged: (String? value) =>
                   setState(() => _protocol = value ?? _protocol),
@@ -255,6 +261,8 @@ class ChatSettingsController extends ChangeNotifier {
         return 'OpenAI Responses';
       case 'anthropic_messages':
         return 'Anthropic Messages';
+      case 'gemini_generate':
+        return 'Google Gemini';
       default:
         return 'OpenAI Completions';
     }

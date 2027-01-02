@@ -290,3 +290,20 @@ class CommonS {
 
   static String paperTextureLoadFailed(Object? error) => '纸纹加载失败，退回纯色：$error';
 }
+
+class ProtocolS {
+  const ProtocolS._();
+
+  static const String upstreamError = '上游返回错误';
+  static const String geminiUnsupportedBaseUrl = '当前 base_url 不支持 Google Gemini 协议';
+  static const String geminiUnsupportedUpstreamHint =
+      '该上游不支持 Google Gemini 协议，请改用 OpenAI Completions 或配置 Gemini 端点';
+}
+
+class ShellS {
+  const ShellS._();
+
+  static const String drawerSectionFeatures = '功能';
+
+  static String drawerSectionCampusCount(int count) => '校园 · $count';
+}

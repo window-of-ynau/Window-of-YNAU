@@ -25,6 +25,7 @@ import '../core/db/personal_database.dart';
 import '../core/kb/kb_engine.dart';
 import '../core/local_search_service.dart';
 import '../core/memory_service.dart';
+import '../core/model/protocol_adapter.dart';
 import '../core/search_service.dart';
 import '../core/secret_service.dart';
 import '../core/provider_store.dart';
@@ -509,6 +510,13 @@ class ChatPageState extends State<ChatPage> {
           host.endsWith('.anthropic.com')) {
         return ChatProtocol.anthropic;
       }
+      if (host == 'generativelanguage.googleapis.com' ||
+          host.endsWith('.googleapis.com') ||
+          (parsed?.pathSegments
+                  .any((String s) => s.toLowerCase() == 'gemini') ??
+              false)) {
+        return ChatProtocol.gemini;
+      }
     }
     return ChatProtocol.values.firstWhere(
       (ChatProtocol value) => value.wire == _settings.protocol,
@@ -537,6 +545,14 @@ class ChatPageState extends State<ChatPage> {
         return (
           ready: false,
           reason: '该上游不支持 Anthropic Messages 协议，请改用 OpenAI Completions',
+          code: 'PROTOCOL_UNSUPPORTED',
+        );
+      }
+      if (_effectiveProtocol == ChatProtocol.gemini &&
+          !supportsGeminiProtocol(_effectiveBaseUrl)) {
+        return (
+          ready: false,
+          reason: ProtocolS.geminiUnsupportedUpstreamHint,
           code: 'PROTOCOL_UNSUPPORTED',
         );
       }

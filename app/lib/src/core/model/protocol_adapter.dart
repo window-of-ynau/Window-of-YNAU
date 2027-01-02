@@ -13,6 +13,7 @@
 
 import 'dart:convert';
 
+import '../../l10n/strings.dart';
 import '../chat_service.dart';
 import 'sse_framer.dart';
 
@@ -61,13 +62,87 @@ bool supportsAnthropicProtocol(String baseUrl) {
   return true;
 }
 
+/// Returns true if [baseUrl] is compatible with the Google Gemini native API.
+///
+/// Explicitly allows:
+/// - `generativelanguage.googleapis.com` / `*.googleapis.com`
+/// - Any endpoint with a `/gemini` path segment
+/// - Localhost / custom gateway URLs that are not known OpenAI/Anthropic-only roots.
+///
+/// Rejects known OpenAI/Anthropic-only root endpoints (`api.openai.com`,
+/// `api.anthropic.com`, `api.deepseek.com`, `api.moonshot.cn` / `api.moonshot.ai`).
+bool supportsGeminiProtocol(String baseUrl) {
+  final String trimmed = baseUrl.trim();
+  if (trimmed.isEmpty) {
+    return false;
+  }
+  final Uri? uri = Uri.tryParse(trimmed);
+  if (uri == null || uri.host.isEmpty) {
+    return false;
+  }
+  final String host = uri.host.toLowerCase();
+  final List<String> segments = uri.pathSegments
+      .map((String s) => s.toLowerCase())
+      .where((String s) => s.isNotEmpty)
+      .toList(growable: false);
+
+  if (host == 'generativelanguage.googleapis.com' ||
+      host == 'googleapis.com' ||
+      host.endsWith('.googleapis.com')) {
+    return true;
+  }
+  if (segments.contains('gemini')) {
+    return true;
+  }
+  if (host == 'api.openai.com' ||
+      host.endsWith('.openai.com') ||
+      host == 'anthropic.com' ||
+      host.endsWith('.anthropic.com') ||
+      host == 'api.deepseek.com' ||
+      host.endsWith('.deepseek.com') ||
+      host == 'api.moonshot.cn' ||
+      host == 'api.moonshot.ai' ||
+      host.endsWith('.moonshot.cn') ||
+      host.endsWith('.moonshot.ai')) {
+    return false;
+  }
+  return true;
+}
+
 /// Resolves the final streaming endpoint URL for [protocol] and [baseUrl].
-Uri resolveProtocolEndpoint(ChatProtocol protocol, String baseUrl) {
+Uri resolveProtocolEndpoint(
+  ChatProtocol protocol,
+  String baseUrl, {
+  String? model,
+}) {
   final String cleaned = baseUrl.trim().replaceAll(RegExp(r'/+$'), '');
+  if (protocol == ChatProtocol.gemini) {
+    if (cleaned.contains(':streamGenerateContent')) {
+      final Uri parsed = Uri.parse(cleaned);
+      if (parsed.queryParameters['alt'] == 'sse') {
+        return parsed;
+      }
+      final Map<String, String> nextQuery =
+          Map<String, String>.of(parsed.queryParameters)..['alt'] = 'sse';
+      return parsed.replace(queryParameters: nextQuery);
+    }
+    final String resolvedModel =
+        (model == null || model.trim().isEmpty) ? 'gemini-2.5-flash' : model.trim();
+    final String encodedModel = Uri.encodeComponent(resolvedModel);
+    if (cleaned.endsWith('/v1beta') || cleaned.endsWith('/v1')) {
+      return Uri.parse(
+        '$cleaned/models/$encodedModel:streamGenerateContent?alt=sse',
+      );
+    }
+    return Uri.parse(
+      '$cleaned/v1beta/models/$encodedModel:streamGenerateContent?alt=sse',
+    );
+  }
   final String suffix = switch (protocol) {
     ChatProtocol.completions => '/chat/completions',
     ChatProtocol.responses => '/responses',
     ChatProtocol.anthropic => '/messages',
+    ChatProtocol.gemini => throw StateError('Unreachable'),
   };
   if (cleaned.endsWith(suffix)) {
     return Uri.parse(cleaned);
@@ -230,7 +305,7 @@ class ProtocolAdapter {
     String? toolChoice,
     int? maxOutputTokens,
   }) {
-    final Uri uri = resolveProtocolEndpoint(protocol, baseUrl);
+    final Uri uri = resolveProtocolEndpoint(protocol, baseUrl, model: model);
     return switch (protocol) {
       ChatProtocol.completions => _buildCompletions(
           uri: uri,
@@ -259,6 +334,14 @@ class ProtocolAdapter {
           toolChoice: toolChoice,
           maxOutputTokens: maxOutputTokens,
         ),
+      ChatProtocol.gemini => _buildGemini(
+          uri: uri,
+          apiKey: apiKey,
+          messages: messages,
+          tools: tools,
+          toolChoice: toolChoice,
+          maxOutputTokens: maxOutputTokens,
+        ),
     };
   }
 
@@ -267,6 +350,7 @@ class ProtocolAdapter {
         ChatProtocol.completions => _CompletionsStreamParser(),
         ChatProtocol.responses => _ResponsesStreamParser(),
         ChatProtocol.anthropic => _AnthropicStreamParser(),
+        ChatProtocol.gemini => _GeminiStreamParser(),
       };
 
   ProtocolHttpRequest _buildCompletions({
@@ -533,6 +617,142 @@ class ProtocolAdapter {
         'Accept': 'text/event-stream',
         'x-api-key': apiKey,
         'anthropic-version': anthropicApiVersion,
+      },
+      body: body,
+    );
+  }
+
+  ProtocolHttpRequest _buildGemini({
+    required Uri uri,
+    required String apiKey,
+    required List<ProtocolMessage> messages,
+    required List<ProtocolToolSpec> tools,
+    required String? toolChoice,
+    required int? maxOutputTokens,
+  }) {
+    final List<String> systemParts = <String>[];
+    final List<Map<String, dynamic>> contents = <Map<String, dynamic>>[];
+
+    bool isFunctionResponseEntry(Map<String, dynamic> entry) {
+      if (entry['role'] != 'user') {
+        return false;
+      }
+      final Object? parts = entry['parts'];
+      return parts is List<Map<String, dynamic>> &&
+          parts.isNotEmpty &&
+          parts.every((Map<String, dynamic> p) => p.containsKey('functionResponse'));
+    }
+
+    for (final ProtocolMessage msg in messages) {
+      if (msg.role == 'system') {
+        if (msg.content.isNotEmpty) {
+          systemParts.add(msg.content);
+        }
+        continue;
+      }
+      if (msg.role == 'assistant' || msg.role == 'model') {
+        final List<Map<String, dynamic>> parts = <Map<String, dynamic>>[
+          if (msg.content.isNotEmpty) <String, dynamic>{'text': msg.content},
+          for (final ProtocolToolCall tc in msg.toolCalls)
+            <String, dynamic>{
+              'functionCall': <String, dynamic>{
+                'name': tc.name,
+                'args': tc.arguments,
+              },
+            },
+        ];
+        if (parts.isEmpty) {
+          parts.add(const <String, dynamic>{'text': ''});
+        }
+        contents.add(<String, dynamic>{
+          'role': 'model',
+          'parts': parts,
+        });
+        continue;
+      }
+      if (msg.role == 'tool') {
+        final String fnName =
+            (msg.toolName != null && msg.toolName!.isNotEmpty)
+                ? msg.toolName!
+                : (msg.toolCallId != null && msg.toolCallId!.isNotEmpty
+                    ? msg.toolCallId!
+                    : 'tool');
+        final Map<String, dynamic> part = <String, dynamic>{
+          'functionResponse': <String, dynamic>{
+            'name': fnName,
+            'response': <String, dynamic>{
+              if (msg.isError) 'error': msg.content else 'result': msg.content,
+            },
+          },
+        };
+        if (contents.isNotEmpty && isFunctionResponseEntry(contents.last)) {
+          (contents.last['parts'] as List<Map<String, dynamic>>).add(part);
+        } else {
+          contents.add(<String, dynamic>{
+            'role': 'user',
+            'parts': <Map<String, dynamic>>[part],
+          });
+        }
+        continue;
+      }
+      contents.add(<String, dynamic>{
+        'role': 'user',
+        'parts': <Map<String, dynamic>>[
+          <String, dynamic>{'text': msg.content},
+        ],
+      });
+    }
+
+    Map<String, dynamic>? toolConfig;
+    if (tools.isNotEmpty && toolChoice != null && toolChoice.isNotEmpty) {
+      toolConfig = <String, dynamic>{
+        'functionCallingConfig': switch (toolChoice) {
+          'required' || 'any' => const <String, dynamic>{'mode': 'ANY'},
+          'auto' => const <String, dynamic>{'mode': 'AUTO'},
+          'none' => const <String, dynamic>{'mode': 'NONE'},
+          _ => <String, dynamic>{
+              'mode': 'ANY',
+              'allowedFunctionNames': <String>[toolChoice],
+            },
+        },
+      };
+    }
+
+    final Map<String, dynamic> body = <String, dynamic>{
+      if (systemParts.isNotEmpty)
+        'systemInstruction': <String, dynamic>{
+          'parts': <Map<String, dynamic>>[
+            <String, dynamic>{'text': systemParts.join('\n\n')},
+          ],
+        },
+      'contents': contents,
+      if (tools.isNotEmpty)
+        'tools': <Map<String, dynamic>>[
+          <String, dynamic>{
+            'functionDeclarations': tools
+                .map(
+                  (ProtocolToolSpec tool) => <String, dynamic>{
+                    'name': tool.name,
+                    'description': tool.description,
+                    'parameters': tool.parametersSchema,
+                  },
+                )
+                .toList(growable: false),
+          },
+        ],
+      if (toolConfig != null) 'toolConfig': toolConfig,
+      if (maxOutputTokens != null)
+        'generationConfig': <String, dynamic>{
+          'maxOutputTokens': maxOutputTokens,
+        },
+    };
+
+    return ProtocolHttpRequest(
+      uri: uri,
+      headers: <String, String>{
+        'Content-Type': 'application/json',
+        'Accept': 'text/event-stream',
+        if (apiKey.isNotEmpty) 'x-goog-api-key': apiKey,
       },
       body: body,
     );
@@ -1156,4 +1376,141 @@ class _AnthropicStreamParser implements ProtocolStreamParser {
         'max_tokens' => 'length',
         _ => raw,
       };
+}
+
+// ---------------------------------------------------------------------------
+// 4. Google Gemini native streaming API parser
+// ---------------------------------------------------------------------------
+
+class _GeminiStreamParser implements ProtocolStreamParser {
+  int _nextToolIndex = 0;
+  bool _hasToolCalls = false;
+  String? _pendingFinishReason;
+  bool _doneEmitted = false;
+  bool _errorEmitted = false;
+
+  @override
+  List<ModelStreamEvent> parseFrame(SseFrame frame) {
+    final List<ModelStreamEvent> out = <ModelStreamEvent>[];
+    if (frame.isDone) {
+      return finish();
+    }
+
+    final Map<String, dynamic>? payload = _decodeJsonObject(frame.data);
+    if (payload == null) {
+      return out;
+    }
+
+    final Object? errorObj = payload['error'];
+    if (errorObj is Map<String, dynamic>) {
+      _errorEmitted = true;
+      final Object? rawCode = errorObj['status'] ?? errorObj['code'];
+      final String code =
+          rawCode == null || rawCode.toString().isEmpty
+              ? 'UPSTREAM_ERROR'
+              : rawCode.toString();
+      final String message =
+          (errorObj['message'] as String?) ?? ProtocolS.upstreamError;
+      out.add(ModelErrorEvent(code: code, message: message));
+      return out;
+    }
+
+    final Object? candidatesObj = payload['candidates'];
+    if (candidatesObj is List<dynamic> && candidatesObj.isNotEmpty) {
+      final Object? firstCandidate = candidatesObj.first;
+      if (firstCandidate is Map<String, dynamic>) {
+        final Object? contentObj = firstCandidate['content'];
+        if (contentObj is Map<String, dynamic>) {
+          final Object? partsObj = contentObj['parts'];
+          if (partsObj is List<dynamic>) {
+            for (final Object? rawPart in partsObj) {
+              if (rawPart is! Map<String, dynamic>) {
+                continue;
+              }
+              final Object? text = rawPart['text'];
+              if (text is String && text.isNotEmpty) {
+                out.add(ModelDeltaEvent(text));
+              }
+              final Object? fnCall = rawPart['functionCall'];
+              if (fnCall is Map<String, dynamic>) {
+                _hasToolCalls = true;
+                final int index = _nextToolIndex++;
+                final String name = (fnCall['name'] as String?) ?? '';
+                final String? rawId = fnCall['id'] as String?;
+                final String id =
+                    (rawId != null && rawId.isNotEmpty)
+                        ? rawId
+                        : 'gemini_call_$index';
+                final Object? rawArgs = fnCall['args'];
+                final Map<String, dynamic> argsMap =
+                    rawArgs is Map<String, dynamic>
+                        ? rawArgs
+                        : const <String, dynamic>{};
+                out.add(
+                  ModelToolCallCompleteEvent(
+                    ProtocolToolCall(
+                      id: id,
+                      name: name,
+                      index: index,
+                      argumentsJson: jsonEncode(argsMap),
+                      arguments: argsMap,
+                    ),
+                  ),
+                );
+              }
+            }
+          }
+        }
+
+        final Object? finishReason = firstCandidate['finishReason'];
+        if (finishReason is String && finishReason.isNotEmpty) {
+          _pendingFinishReason = _normalizeGeminiFinishReason(finishReason);
+        }
+      }
+    }
+
+    final Object? usageObj = payload['usageMetadata'];
+    if (usageObj is Map<String, dynamic>) {
+      final int? prompt = _asInt(usageObj['promptTokenCount']);
+      final int? completion = _asInt(usageObj['candidatesTokenCount']);
+      if (prompt != null || completion != null) {
+        out.add(
+          ModelUsageEvent(
+            promptTokens: prompt,
+            completionTokens: completion,
+          ),
+        );
+      }
+    }
+
+    return out;
+  }
+
+  @override
+  List<ModelStreamEvent> finish() {
+    final List<ModelStreamEvent> out = <ModelStreamEvent>[];
+    if (!_doneEmitted && !_errorEmitted) {
+      _doneEmitted = true;
+      final String reason =
+          _hasToolCalls ? 'tool_calls' : (_pendingFinishReason ?? 'stop');
+      out.add(ModelDoneEvent(finishReason: reason));
+    }
+    return out;
+  }
+
+  String _normalizeGeminiFinishReason(String raw) {
+    if (_hasToolCalls) {
+      return 'tool_calls';
+    }
+    return switch (raw.toUpperCase()) {
+      'STOP' => 'stop',
+      'MAX_TOKENS' => 'length',
+      'SAFETY' ||
+      'RECITATION' ||
+      'BLOCKLIST' ||
+      'PROHIBITED_CONTENT' =>
+        'content_filter',
+      _ => raw.toLowerCase(),
+    };
+  }
 }
