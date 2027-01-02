@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -59,9 +60,10 @@ type SearchResponse struct {
 
 // SearchProxyConfig configures the server-side hosted SearchProxy.
 type SearchProxyConfig struct {
-	Provider     string // "tavily", "brave", "serper", or "mock"
-	APIKey       string // server-side secret; NEVER leaves the server or appears in errors/logs
-	BaseURL      string // optional override (required for "mock")
+	Pool         UpstreamPool // preferred; if nil, falls back to a static single-target pool built from Provider/APIKey/BaseURL
+	Provider     string       // "tavily", "brave", "serper", or "mock"
+	APIKey       string       // server-side secret; NEVER leaves the server or appears in errors/logs
+	BaseURL      string       // optional override (required for "mock")
 	Timeout      time.Duration
 	AllowPrivate bool         // ONLY for local E2E / unit tests; false in production
 	HTTPClient   *http.Client // optional custom client
@@ -71,6 +73,7 @@ type SearchProxyConfig struct {
 // SearchProxy executes hosted search requests without exposing upstream API keys.
 type SearchProxy struct {
 	cfg    SearchProxyConfig
+	pool   UpstreamPool
 	client *http.Client
 }
 
@@ -80,6 +83,20 @@ func NewSearchProxy(cfg SearchProxyConfig) *SearchProxy {
 	if cfg.Timeout <= 0 {
 		cfg.Timeout = defaultSearchTimeout
 	}
+
+	pool := cfg.Pool
+	if pool == nil && (cfg.Provider != "" || strings.TrimSpace(cfg.BaseURL) != "") {
+		pool = StaticUpstreamPool{
+			Targets: map[UpstreamKind]UpstreamTarget{
+				UpstreamSearch: {
+					URL:      cfg.BaseURL,
+					APIKey:   cfg.APIKey,
+					Provider: cfg.Provider,
+				},
+			},
+		}
+	}
+
 	client := cfg.HTTPClient
 	if client == nil {
 		client = ssrf.NewSafeHTTPClient(ssrf.Options{
@@ -90,6 +107,7 @@ func NewSearchProxy(cfg SearchProxyConfig) *SearchProxy {
 	}
 	return &SearchProxy{
 		cfg:    cfg,
+		pool:   pool,
 		client: client,
 	}
 }
@@ -104,11 +122,41 @@ func (p *SearchProxy) Search(ctx context.Context, userID, requestID string, req 
 	if utf8.RuneCountInString(query) > maxSearchQueryRunes {
 		return nil, &ProxyError{Status: http.StatusBadRequest, Code: ErrCodeValidation, Message: "搜索关键词过长（最多 512 字符）"}
 	}
+	if p.pool == nil {
+		p.recordAudit(ctx, userID, requestID, "error", "search_upstream_unconfigured")
+		return nil, &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgSearchError}
+	}
 
 	maxRes := clampSearchMaxResults(req.MaxResults)
 
-	httpReq, err := p.buildRequest(ctx, query, maxRes)
+	lease, err := p.pool.Acquire(ctx, UpstreamRequest{
+		Kind:     UpstreamSearch,
+		Protocol: p.cfg.Provider,
+		Attempt:  1,
+	})
 	if err != nil {
+		p.recordAudit(ctx, userID, requestID, "error", "search_upstream_resolve_failed")
+		return nil, &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgSearchError}
+	}
+
+	start := time.Now()
+	var reportOnce sync.Once
+	report := func(outcome UpstreamOutcome) {
+		reportOnce.Do(func() {
+			outcome.Latency = time.Since(start)
+			lease.ReportOutcome(outcome)
+		})
+	}
+
+	target := lease.Target
+	provider := strings.ToLower(strings.TrimSpace(target.Provider))
+	if provider == "" {
+		provider = p.cfg.Provider
+	}
+
+	httpReq, err := p.buildRequest(ctx, provider, target, query, maxRes)
+	if err != nil {
+		report(UpstreamOutcome{Success: false, Retryable: false, ErrReason: "search_build_request_failed"})
 		p.recordAudit(ctx, userID, requestID, "error", "search_build_request_failed")
 		return nil, &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgSearchError}
 	}
@@ -116,16 +164,35 @@ func (p *SearchProxy) Search(ctx context.Context, userID, requestID string, req 
 	resp, err := p.client.Do(httpReq)
 	if err != nil {
 		if isTimeoutErr(err) {
+			report(UpstreamOutcome{
+				Success:    false,
+				StatusCode: http.StatusGatewayTimeout,
+				Retryable:  true,
+				ErrReason:  "search_upstream_timeout",
+			})
 			p.recordAudit(ctx, userID, requestID, "error", "search_upstream_timeout")
 			return nil, &ProxyError{Status: http.StatusGatewayTimeout, Code: ErrCodeUpstreamTimeout, Message: PublicMsgSearchTimeout}
 		}
+		if ctx.Err() != nil {
+			report(UpstreamOutcome{Success: false, StatusCode: 499, Retryable: false, ErrReason: "client_canceled"})
+			p.recordAudit(ctx, userID, requestID, "error", "client_canceled")
+			return nil, &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgSearchError}
+		}
+		report(UpstreamOutcome{Success: false, Retryable: true, ErrReason: "search_upstream_connect_error"})
 		p.recordAudit(ctx, userID, requestID, "error", "search_upstream_connect_error")
 		return nil, &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgSearchError}
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		p.recordAudit(ctx, userID, requestID, "error", fmt.Sprintf("search_upstream_http_%d", resp.StatusCode))
+		reason := fmt.Sprintf("search_upstream_http_%d", resp.StatusCode)
+		report(UpstreamOutcome{
+			Success:    false,
+			StatusCode: resp.StatusCode,
+			Retryable:  isRetryableStatus(resp.StatusCode),
+			ErrReason:  reason,
+		})
+		p.recordAudit(ctx, userID, requestID, "error", reason)
 		return nil, &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgSearchError}
 	}
 
@@ -135,12 +202,24 @@ func (p *SearchProxy) Search(ctx context.Context, userID, requestID string, req 
 		if errors.Is(err, ssrf.ErrBodyTooLarge) {
 			reason = "search_upstream_body_too_large"
 		}
+		report(UpstreamOutcome{
+			Success:    false,
+			StatusCode: resp.StatusCode,
+			Retryable:  false,
+			ErrReason:  reason,
+		})
 		p.recordAudit(ctx, userID, requestID, "error", reason)
 		return nil, &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgSearchError}
 	}
 
-	hits, err := p.parseResponse(rawBody, maxRes)
+	hits, err := p.parseResponse(provider, rawBody, maxRes)
 	if err != nil {
+		report(UpstreamOutcome{
+			Success:    false,
+			StatusCode: resp.StatusCode,
+			Retryable:  false,
+			ErrReason:  "search_upstream_parse_error",
+		})
 		p.recordAudit(ctx, userID, requestID, "error", "search_upstream_parse_error")
 		return nil, &ProxyError{Status: http.StatusBadGateway, Code: ErrCodeUpstreamError, Message: PublicMsgSearchError}
 	}
@@ -148,16 +227,17 @@ func (p *SearchProxy) Search(ctx context.Context, userID, requestID string, req 
 		hits = make([]SearchHit, 0)
 	}
 
+	report(UpstreamOutcome{Success: true, StatusCode: resp.StatusCode})
 	return &SearchResponse{
-		Provider: p.cfg.Provider,
+		Provider: provider,
 		Results:  hits,
 	}, nil
 }
 
-func (p *SearchProxy) buildRequest(ctx context.Context, query string, maxResults int) (*http.Request, error) {
-	switch p.cfg.Provider {
+func (p *SearchProxy) buildRequest(ctx context.Context, provider string, target UpstreamTarget, query string, maxResults int) (*http.Request, error) {
+	switch provider {
 	case SearchProviderTavily:
-		base := strings.TrimRight(strings.TrimSpace(p.cfg.BaseURL), "/")
+		base := strings.TrimRight(strings.TrimSpace(target.URL), "/")
 		if base == "" {
 			base = defaultTavilyBaseURL
 		}
@@ -169,7 +249,7 @@ func (p *SearchProxy) buildRequest(ctx context.Context, query string, maxResults
 			return nil, err
 		}
 		body, err := json.Marshal(map[string]any{
-			"api_key":     p.cfg.APIKey,
+			"api_key":     target.APIKey,
 			"query":       query,
 			"max_results": maxResults,
 		})
@@ -182,10 +262,14 @@ func (p *SearchProxy) buildRequest(ctx context.Context, query string, maxResults
 		}
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Accept", "application/json")
+		if target.AuthHeader != "" && target.APIKey != "" {
+			req.Header.Set(target.AuthHeader, target.APIKey)
+		}
+		applyExtraHeaders(req, target.ExtraHeaders)
 		return req, nil
 
 	case SearchProviderBrave:
-		base := strings.TrimRight(strings.TrimSpace(p.cfg.BaseURL), "/")
+		base := strings.TrimRight(strings.TrimSpace(target.URL), "/")
 		if base == "" {
 			base = defaultBraveBaseURL
 		}
@@ -206,13 +290,18 @@ func (p *SearchProxy) buildRequest(ctx context.Context, query string, maxResults
 			return nil, err
 		}
 		req.Header.Set("Accept", "application/json")
-		if p.cfg.APIKey != "" {
-			req.Header.Set("X-Subscription-Token", p.cfg.APIKey)
+		if target.APIKey != "" {
+			if target.AuthHeader != "" {
+				req.Header.Set(target.AuthHeader, target.APIKey)
+			} else {
+				req.Header.Set("X-Subscription-Token", target.APIKey)
+			}
 		}
+		applyExtraHeaders(req, target.ExtraHeaders)
 		return req, nil
 
 	case SearchProviderSerper:
-		base := strings.TrimRight(strings.TrimSpace(p.cfg.BaseURL), "/")
+		base := strings.TrimRight(strings.TrimSpace(target.URL), "/")
 		if base == "" {
 			base = defaultSerperBaseURL
 		}
@@ -236,13 +325,18 @@ func (p *SearchProxy) buildRequest(ctx context.Context, query string, maxResults
 		}
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Accept", "application/json")
-		if p.cfg.APIKey != "" {
-			req.Header.Set("X-API-KEY", p.cfg.APIKey)
+		if target.APIKey != "" {
+			if target.AuthHeader != "" {
+				req.Header.Set(target.AuthHeader, target.APIKey)
+			} else {
+				req.Header.Set("X-API-KEY", target.APIKey)
+			}
 		}
+		applyExtraHeaders(req, target.ExtraHeaders)
 		return req, nil
 
 	case SearchProviderMock:
-		base := strings.TrimRight(strings.TrimSpace(p.cfg.BaseURL), "/")
+		base := strings.TrimRight(strings.TrimSpace(target.URL), "/")
 		if base == "" {
 			return nil, errors.New("mock search provider requires BaseURL")
 		}
@@ -266,18 +360,23 @@ func (p *SearchProxy) buildRequest(ctx context.Context, query string, maxResults
 		}
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Accept", "application/json")
-		if p.cfg.APIKey != "" {
-			req.Header.Set("Authorization", "Bearer "+p.cfg.APIKey)
+		if target.APIKey != "" {
+			if target.AuthHeader != "" {
+				req.Header.Set(target.AuthHeader, target.APIKey)
+			} else {
+				req.Header.Set("Authorization", "Bearer "+target.APIKey)
+			}
 		}
+		applyExtraHeaders(req, target.ExtraHeaders)
 		return req, nil
 
 	default:
-		return nil, fmt.Errorf("unsupported search provider %q", p.cfg.Provider)
+		return nil, fmt.Errorf("unsupported search provider %q", provider)
 	}
 }
 
-func (p *SearchProxy) parseResponse(raw []byte, maxResults int) ([]SearchHit, error) {
-	switch p.cfg.Provider {
+func (p *SearchProxy) parseResponse(provider string, raw []byte, maxResults int) ([]SearchHit, error) {
+	switch provider {
 	case SearchProviderTavily:
 		var payload struct {
 			Results []struct {
@@ -412,7 +511,7 @@ func (p *SearchProxy) parseResponse(raw []byte, maxResults int) ([]SearchHit, er
 		return hits, nil
 
 	default:
-		return nil, fmt.Errorf("unsupported search provider %q", p.cfg.Provider)
+		return nil, fmt.Errorf("unsupported search provider %q", provider)
 	}
 }
 

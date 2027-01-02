@@ -158,45 +158,68 @@ type KBLeaseRecord struct {
 	IssuedAt   time.Time
 }
 
-// Store defines all persistence operations required across auth, entitlement,
-// accounting, kb, httpapi, and admin-cli.
-type Store interface {
+// LifecycleStore manages database health checks, schema verification, and shutdown.
+type LifecycleStore interface {
 	Ping(ctx context.Context) error
 	CheckSchema(ctx context.Context) error
 	Close()
+}
 
-	// Users
+// UserStore manages user account persistence.
+type UserStore interface {
 	CreateUserWithInvite(ctx context.Context, email, passwordHash, inviteCodeHash, ipHash, uaHash string) (User, error)
 	CreateUser(ctx context.Context, email, passwordHash string) (User, error)
 	GetUserByEmail(ctx context.Context, normalizedEmail string) (User, error)
 	GetUserByID(ctx context.Context, id string) (User, error)
 	DisableUser(ctx context.Context, userID string) error
+}
 
-	// Tokens
+// TokenStore manages access and refresh token persistence and rotation.
+type TokenStore interface {
 	CreateTokens(ctx context.Context, userID, accessHash string, accessExp time.Time, refreshHash string, refreshExp time.Time) error
 	LookupAccessToken(ctx context.Context, tokenHash string) (AccessSession, error)
 	RotateRefreshToken(ctx context.Context, oldHash, newAccessHash string, newAccessExp time.Time, newRefreshHash string, newRefreshExp time.Time) (User, error)
 	RevokeAccessToken(ctx context.Context, tokenHash string) error
 	RevokeAllUserTokens(ctx context.Context, userID string) error
+}
 
-	// Invites (Admin)
+// InviteStore manages invite code issuance.
+type InviteStore interface {
 	InsertInviteCode(ctx context.Context, codeHash, batch, issuedBy string, expiresAt *time.Time, maxUses int, note string) error
+}
 
-	// Plans / Entitlements / Redeem Codes
+// EntitlementStore manages plan entitlements and redeem codes.
+type EntitlementStore interface {
 	GetActiveEntitlement(ctx context.Context, userID string, now time.Time) (*Entitlement, error)
 	RedeemPlanCode(ctx context.Context, userID, codeHash string, now time.Time) (Entitlement, error)
 	InsertRedeemCode(ctx context.Context, codeHash, planCode string, validDays int, batch, issuedBy string, expiresAt *time.Time) error
 	GrantEntitlement(ctx context.Context, userID, planCode string, validDays int, source string) (Entitlement, error)
+}
 
-	// Accounting & Audit
+// AccountingStore manages sampled usage rows and audit logs.
+type AccountingStore interface {
 	UpsertUsageSample(ctx context.Context, sample UsageSample) error
 	InsertAuditLog(ctx context.Context, ev AuditEvent) error
+}
 
-	// KB Packs
+// KBStore manages commercial knowledge base packs, entries, and DEK leases.
+type KBStore interface {
 	ListActiveKBPacks(ctx context.Context) ([]KBPack, error)
 	GetKBPack(ctx context.Context, packID string) (KBPack, error)
 	UpsertKBPack(ctx context.Context, pack KBPack) (KBPack, error)
 	UpsertKBEntries(ctx context.Context, packID string, entries []KBEntry, newVersion int64) error
 	GetKBDiffEntries(ctx context.Context, packID string, sinceVersion int64) ([]KBEntry, error)
 	RecordKBLease(ctx context.Context, lease KBLeaseRecord) (KBLeaseRecord, error)
+}
+
+// Store composes all narrow persistence sub-interfaces required across auth,
+// entitlement, accounting, kb, httpapi, and admin-cli.
+type Store interface {
+	LifecycleStore
+	UserStore
+	TokenStore
+	InviteStore
+	EntitlementStore
+	AccountingStore
+	KBStore
 }

@@ -18,6 +18,7 @@ var (
 	_ kb.Repository          = (*PGKBRepository)(nil)
 	_ kb.EntitlementChecker  = (*EntitlementKBChecker)(nil)
 	_ proxy.UpstreamResolver = (*ConfigUpstreamResolver)(nil)
+	_ proxy.UpstreamPool     = (*ConfigUpstreamPool)(nil)
 )
 
 // PGKBRepository adapts pg.Store to kb.Repository.
@@ -170,4 +171,74 @@ func (r *ConfigUpstreamResolver) ResolveChat(_ context.Context, protocol, _ stri
 		URL:    baseURL,
 		APIKey: apiKey,
 	}, nil
+}
+
+// ConfigUpstreamPool adapts config.Config to proxy.UpstreamPool across all
+// 7 server-managed upstream capability families.
+type ConfigUpstreamPool struct {
+	Config config.Config
+}
+
+func (p *ConfigUpstreamPool) Acquire(_ context.Context, req proxy.UpstreamRequest) (proxy.UpstreamLease, error) {
+	switch req.Kind {
+	case proxy.UpstreamChatCompletions,
+		proxy.UpstreamChatResponses,
+		proxy.UpstreamAnthropicMessages,
+		proxy.UpstreamGeminiGenerate:
+		protocol := strings.TrimSpace(req.Protocol)
+		if protocol == "" {
+			protocol = string(req.Kind)
+		}
+		baseURL, apiKey := p.Config.ResolveUpstream(protocol)
+		if strings.TrimSpace(baseURL) == "" {
+			return proxy.UpstreamLease{}, fmt.Errorf("upstream not configured for kind %q", req.Kind)
+		}
+		return proxy.NewUpstreamLease(proxy.UpstreamTarget{
+			URL:       baseURL,
+			APIKey:    apiKey,
+			ChannelID: "config:" + string(req.Kind),
+		}, nil), nil
+
+	case proxy.UpstreamSearch:
+		provider := strings.ToLower(strings.TrimSpace(p.Config.SearchProvider))
+		if provider == "" {
+			provider = strings.ToLower(strings.TrimSpace(req.Protocol))
+		}
+		if provider == "" && strings.TrimSpace(p.Config.SearchUpstreamURL) == "" {
+			return proxy.UpstreamLease{}, errors.New("search upstream not configured")
+		}
+		return proxy.NewUpstreamLease(proxy.UpstreamTarget{
+			URL:       p.Config.SearchUpstreamURL,
+			APIKey:    p.Config.SearchUpstreamKey,
+			Provider:  provider,
+			ChannelID: "config:search",
+		}, nil), nil
+
+	case proxy.UpstreamEmbedding:
+		baseURL := strings.TrimSpace(p.Config.UpstreamEmbeddingURL)
+		if baseURL == "" {
+			return proxy.UpstreamLease{}, errors.New("embedding upstream not configured")
+		}
+		return proxy.NewUpstreamLease(proxy.UpstreamTarget{
+			URL:           baseURL,
+			APIKey:        p.Config.UpstreamEmbeddingKey,
+			UpstreamModel: p.Config.UpstreamEmbeddingModel,
+			ChannelID:     "config:embedding",
+		}, nil), nil
+
+	case proxy.UpstreamRerank:
+		baseURL := strings.TrimSpace(p.Config.UpstreamRerankURL)
+		if baseURL == "" {
+			return proxy.UpstreamLease{}, errors.New("rerank upstream not configured")
+		}
+		return proxy.NewUpstreamLease(proxy.UpstreamTarget{
+			URL:           baseURL,
+			APIKey:        p.Config.UpstreamRerankKey,
+			UpstreamModel: p.Config.UpstreamRerankModel,
+			ChannelID:     "config:rerank",
+		}, nil), nil
+
+	default:
+		return proxy.UpstreamLease{}, fmt.Errorf("unsupported upstream kind %q", req.Kind)
+	}
 }

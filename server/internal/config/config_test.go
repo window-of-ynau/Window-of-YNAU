@@ -235,6 +235,14 @@ func TestUpstreamResolutionAndTrustedProxies(t *testing.T) {
 		"UPSTREAM_API_KEY":         "sk-base",
 		"UPSTREAM_COMPLETIONS_URL": "https://api.comp.example",
 		"UPSTREAM_MESSAGES_KEY":    "sk-anthropic",
+		"UPSTREAM_GEMINI_URL":      "https://generativelanguage.googleapis.com",
+		"UPSTREAM_GEMINI_KEY":      "AIza-gemini-key",
+		"UPSTREAM_EMBEDDING_URL":   "https://embed.example/v1",
+		"UPSTREAM_EMBEDDING_KEY":   "sk-embed-key",
+		"UPSTREAM_EMBEDDING_MODEL": "text-embedding-v4",
+		"UPSTREAM_RERANK_URL":      "https://rerank.example/v1",
+		"UPSTREAM_RERANK_KEY":      "sk-rerank-key",
+		"UPSTREAM_RERANK_MODEL":    "bge-reranker-v2-m3",
 		"TRUSTED_PROXIES":          "127.0.0.1, 10.0.0.0/8, ::1",
 		"SEARCH_PROVIDER":          "Tavily",
 	}))
@@ -248,6 +256,22 @@ func TestUpstreamResolutionAndTrustedProxies(t *testing.T) {
 	u, k = cfg.ResolveUpstream("anthropic_messages")
 	if u != "https://api.base.example" || k != "sk-anthropic" {
 		t.Fatalf("messages resolve = (%q, %q)", u, k)
+	}
+	for _, alias := range []string{"gemini_generate", "gemini", "google_gemini"} {
+		u, k = cfg.ResolveUpstream(alias)
+		if u != "https://generativelanguage.googleapis.com" || k != "AIza-gemini-key" {
+			t.Fatalf("%s resolve = (%q, %q)", alias, u, k)
+		}
+	}
+	if cfg.UpstreamEmbeddingURL != "https://embed.example/v1" ||
+		cfg.UpstreamEmbeddingKey != "sk-embed-key" ||
+		cfg.UpstreamEmbeddingModel != "text-embedding-v4" {
+		t.Fatalf("unexpected embedding config: %+v", cfg)
+	}
+	if cfg.UpstreamRerankURL != "https://rerank.example/v1" ||
+		cfg.UpstreamRerankKey != "sk-rerank-key" ||
+		cfg.UpstreamRerankModel != "bge-reranker-v2-m3" {
+		t.Fatalf("unexpected rerank config: %+v", cfg)
 	}
 	if len(cfg.TrustedProxies) != 3 {
 		t.Fatalf("TrustedProxies len = %d, want 3", len(cfg.TrustedProxies))
@@ -266,11 +290,14 @@ func TestUpstreamResolutionAndTrustedProxies(t *testing.T) {
 
 func TestLogValueRedactsSecrets(t *testing.T) {
 	cfg, err := LoadFromEnv(mapEnv(map[string]string{
-		"DATABASE_URL":        "postgres://secretuser:secretpass@db:5432/yn",
-		"UPSTREAM_API_KEY":    "sk-super-secret-key",
-		"ADMIN_TOKEN":         "adm-super-secret",
-		"YUNONG_SAMPLE_SALT":  "4f3a9c1e7b2d8065af19c4e3b7d2508f6a1c9e4d3b7f2058c6a92e1d4b7f3085",
-		"SEARCH_UPSTREAM_KEY": "tvly-secret",
+		"DATABASE_URL":           "postgres://secretuser:secretpass@db:5432/yn",
+		"UPSTREAM_API_KEY":       "sk-super-secret-key",
+		"UPSTREAM_GEMINI_KEY":    "AIza-gemini-secret-999",
+		"UPSTREAM_EMBEDDING_KEY": "sk-embedding-secret-888",
+		"UPSTREAM_RERANK_KEY":    "sk-rerank-secret-777",
+		"ADMIN_TOKEN":            "adm-super-secret",
+		"YUNONG_SAMPLE_SALT":     "4f3a9c1e7b2d8065af19c4e3b7d2508f6a1c9e4d3b7f2058c6a92e1d4b7f3085",
+		"SEARCH_UPSTREAM_KEY":    "tvly-secret",
 	}))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -279,9 +306,21 @@ func TestLogValueRedactsSecrets(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(&buf, nil))
 	logger.Info("startup", "cfg", cfg)
 	logged := buf.String()
-	for _, secret := range []string{"secretpass", "sk-super-secret-key", "adm-super-secret", "4f3a9c1e7b2d8065", "tvly-secret"} {
+	for _, secret := range []string{
+		"secretpass",
+		"sk-super-secret-key",
+		"AIza-gemini-secret-999",
+		"sk-embedding-secret-888",
+		"sk-rerank-secret-777",
+		"adm-super-secret",
+		"4f3a9c1e7b2d8065",
+		"tvly-secret",
+	} {
 		if strings.Contains(logged, secret) {
 			t.Fatalf("secret %q leaked into slog output: %s", secret, logged)
 		}
+	}
+	if !strings.Contains(logged, "[REDACTED]") {
+		t.Fatalf("expected [REDACTED] markers in slog output: %s", logged)
 	}
 }
