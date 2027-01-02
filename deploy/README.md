@@ -130,22 +130,20 @@ server {
 
 ---
 
-## CI 门禁与分支保护对齐（v2 更新）
+## CI 门禁与分支保护对齐（v2 精简版 · Issue #135）
 
-合并 `v2/go-dart-arch → main` 前，请核对 GitHub `main` 分支保护的 Required Status Checks，确保由旧 Rust 检查切换为 v2 Go/Dart 检查：
+`ci.yml` 采用**变更路径分流 + 统一汇总门禁**结构，GitHub `main` 分支保护只需锁定单一必过检查 **`CI 门禁汇总`**（兼容路径分流跳过，避免单 job 改名导致静默失效）：
 
-| CI Job ID | 必需检查显示名（`ci.yml`） | 说明 |
-|---|---|---|
-| `go` | `Go（fmt / vet / race test / build）` | 替代旧 `Rust（fmt / clippy / test）` |
-| `flutter` | `Flutter（analyze / test）` | 全量静态分析 + 单元测试 |
-| `dll-e2e` | `端侧纯 Dart 全链路端到端（SSE / 工具 / DB / UI P0）` | 零跳过核心集成与故障注入门禁 |
-| `docs` | `文档（表格 / 相对链接）` | `scripts/check_docs.py docs` |
-| `migrations` | `迁移脚本（PG16 + pgvector）` | 全量 + 升级重入校验 |
-| `pg` | `PostgreSQL（Go 服务端真实 SQL 集成测试）` | 实库 `-race` 集成测试 |
-| `docker` | `服务端镜像（build + /healthz 冒烟）` | `deploy/Dockerfile.server` + `docker-smoke.sh` |
-| `e2e` | `端到端对话闭环（mock 上游）` | `scripts/e2e-chat.py` |
-| `security` | `依赖安全扫描（govulncheck）` | 替代旧 `cargo-deny` |
-| `secret-scan` | `密钥扫描（secret scanning）` | `scripts/secret-scan.py --all` |
+| CI Job ID | 显示名（`ci.yml`） | 触发条件 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `changes` | `变更路径分流` | 始终运行（~4s） | PR 按变更文件路由；`push main` 全量触发 |
+| `hygiene` | `文档与密钥扫描` | 始终运行（~6s） | `scripts/check_docs.py docs` + `scripts/secret-scan.py --all` |
+| `go` | `Go（fmt / vet / race / build / govulncheck）` | `server/**` | Go 格式化、vet、`-race` 单测、双二进制构建与 `govulncheck` |
+| `server-pg` | `PostgreSQL（迁移 + 真实 SQL 集成测试）` | `server/**` | 单次 PG16 容器冷启，覆盖全量/升级/重入迁移与真实 SQL 集成测试 |
+| `server-docker-e2e` | `服务端镜像（build + 冒烟 + 端到端闭环）` | `server/**` / `deploy/**` | 单次 `docker build`，串联 `docker-smoke.sh` 与 `e2e-chat.py` |
+| `flutter` | `Flutter（analyze / 全量与零跳过测试）` | `app/**` | `flutter analyze` + 4 核并发全量测试 + 0 skip 防假绿断言 |
+| `android-apk` | `Android APK（纯 Dart arm64-v8a）` | `app/android/**` / `app/pubspec.*` / `push main` | Gradle 分发包缓存 + 严格单 ABI `arm64-v8a` 校验 |
+| `ci-gate` | **`CI 门禁汇总`**（分支保护必需项） | 始终运行 | 汇总全部受影响检查域结果，任一失败即阻断合并 |
 
 ---
 

@@ -124,18 +124,14 @@ powershell -File scripts/install-hooks.ps1    # Windows PowerShell
 
 ## 6. PR 审查与 CI 必过项
 
-提交 PR 请完整填写 `.github/pull_request_template.md`，并确保以下 10 项 `main` 必过状态检查全绿：
+提交 PR 请完整填写 `.github/pull_request_template.md`，并确保 `main` 分支保护必需项 **`CI 门禁汇总`** 全绿（`ci.yml` 按变更路径分流并由汇总门禁收口）：
 
-1. `Go（fmt / vet / race test / build）`
-2. `依赖安全扫描（govulncheck）`
-3. `Flutter（analyze / test）`
-4. `端侧纯 Dart 全链路端到端（SSE / 工具 / DB / UI P0）`
-5. `文档（表格 / 相对链接）`
-6. `密钥扫描（secret scanning）`
-7. `迁移脚本（PG16 + pgvector）`
-8. `PostgreSQL（Go 服务端真实 SQL 集成测试）`
-9. `服务端镜像（build + /healthz 冒烟）`
-10. `端到端对话闭环（mock 上游）`
+1. `文档与密钥扫描`（始终运行：`check_docs.py` + `secret-scan.py`）
+2. `Go（fmt / vet / race / build / govulncheck）`（改动 `server/**`）
+3. `PostgreSQL（迁移 + 真实 SQL 集成测试）`（改动 `server/**`）
+4. `服务端镜像（build + 冒烟 + 端到端闭环）`（改动 `server/**` / `deploy/**`）
+5. `Flutter（analyze / 全量与零跳过测试）`（改动 `app/**`）
+6. `Android APK（纯 Dart arm64-v8a）`（改动 `app/android/**` / `app/pubspec.*` 或 `push main`）
 
 ---
 

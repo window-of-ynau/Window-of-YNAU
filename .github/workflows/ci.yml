@@ -1,25 +1,104 @@
-# 主 CI：PR 与 push main 触发；各 job 独立，便于快速定位失败原因
-# v2 纯 Go 服务端 + 纯 Flutter/Dart 客户端（ADR-21 / Wave 2）
+# 主 CI：PR 与 push main 触发（v2 精简合并 + 路径分流 + 统一 CI Gate，Issue #135）
+#
+# 设计原则：
+# 1. 零测试删减：原 11 个并发 job 合并去重为 5 个核心 job + 轻量路径分流 + 统一 CI 门禁汇总；
+# 2. 按路径分流：PR 只跑受影响模块；push main 全量校验并暖缓存；
+# 3. 防分支保护漂移：`main` 只需把 `CI 门禁汇总` 设为必过检查，兼容路径分流跳过且不因改名失效。
 name: ci
 
 on:
   push:
-    branches: [main, v2/go-dart-arch]
+    branches: [main]
   pull_request:
 
-# 同一分支/PR 的旧运行自动取消，省配额
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-# 顶层最小权限：本 workflow 只读仓库内容，子 job 不另行提权
 permissions:
   contents: read
 
 jobs:
-  go:
-    name: Go（fmt / vet / race test / build）
+  # ── 1. 变更路径分流（~4s）────────────────────────────────────────────
+  changes:
+    name: 变更路径分流
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      go: ${{ steps.filter.outputs.go }}
+      pg: ${{ steps.filter.outputs.pg }}
+      docker: ${{ steps.filter.outputs.docker }}
+      app: ${{ steps.filter.outputs.app }}
+      android: ${{ steps.filter.outputs.android }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: 判定受影响的构建与测试域
+        id: filter
+        run: |
+          set -euo pipefail
+          go=false; pg=false; docker=false; app=false; android=false
+
+          if [ "${GITHUB_EVENT_NAME}" != "pull_request" ] || ! git rev-parse --verify HEAD^1 >/dev/null 2>&1; then
+            echo "非 PR 或无 merge 父提交：全量触发全部检查域"
+            go=true; pg=true; docker=true; app=true; android=true
+          else
+            changed=$(git diff --name-only HEAD^1 HEAD)
+            echo "=== PR 变更文件 ==="
+            printf '%s\n' "$changed"
+
+            while IFS= read -r f; do
+              [ -n "$f" ] || continue
+              case "$f" in
+                .github/workflows/ci.yml)
+                  go=true; pg=true; docker=true; app=true; android=true
+                  ;;
+                server/*)
+                  go=true; pg=true; docker=true
+                  ;;
+                deploy/*|scripts/docker-smoke.sh|scripts/e2e-chat.py|scripts/mock-upstream/*)
+                  docker=true
+                  ;;
+                app/android/*|app/pubspec.yaml|app/pubspec.lock)
+                  app=true; android=true
+                  ;;
+                app/*)
+                  app=true
+                  ;;
+              esac
+            done <<< "$changed"
+          fi
+
+          echo "go=$go" >> "$GITHUB_OUTPUT"
+          echo "pg=$pg" >> "$GITHUB_OUTPUT"
+          echo "docker=$docker" >> "$GITHUB_OUTPUT"
+          echo "app=$app" >> "$GITHUB_OUTPUT"
+          echo "android=$android" >> "$GITHUB_OUTPUT"
+          echo "路由结果: go=$go pg=$pg docker=$docker app=$app android=$android"
+
+  # ── 2. 仓库卫生（文档体检 + 密钥扫描，~6s，每次必跑）────────────────
+  hygiene:
+    name: 文档与密钥扫描
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: 文档表格与相对链接校验（scripts/check_docs.py）
+        run: python3 scripts/check_docs.py docs
+      - name: 密钥泄露扫描（scripts/secret-scan.py --all）
+        run: python3 scripts/secret-scan.py --all
+
+  # ── 3. Go 服务端（fmt / vet / race / build / govulncheck）────────────
+  go:
+    name: Go（fmt / vet / race / build / govulncheck）
+    needs: changes
+    if: needs.changes.outputs.go == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: server
@@ -27,7 +106,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: 安装 Go（最新 1.27.x 补丁版，与 server/go.mod 兼容）
+      - name: 安装 Go（1.27.x + 模块缓存）
         uses: actions/setup-go@v5
         with:
           go-version: '1.27.x'
@@ -50,318 +129,19 @@ jobs:
           set -euo pipefail
           go build -o /tmp/yunong-server ./cmd/server
           go build -o /tmp/yunong-admin-cli ./cmd/admin-cli
+      - name: 依赖漏洞扫描（govulncheck）
+        run: |
+          set -euo pipefail
+          go install golang.org/x/vuln/cmd/govulncheck@latest
+          "$(go env GOPATH)/bin/govulncheck" ./...
 
-  flutter:
-    name: Flutter（analyze / test）
-    runs-on: ubuntu-latest
-    # 端侧是主交付物之一，明确不允许容错：失败必须阻断
-    continue-on-error: false
-    defaults:
-      run:
-        working-directory: app
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - name: 安装 Flutter（stable + 缓存 SDK）
-        uses: subosito/flutter-action@v2
-        with:
-          # 钉死 Flutter 版本（#t14）：subosito 的 `channel: stable` 不钉版本，会随 stable
-          # 漂移（11-09=3.47.4，11-26 已漂到 3.50.1）——3.50.x 把 package:flutter/material.dart
-          # 标记为 deprecated（新增 70 条 info）使 `flutter analyze` 变红，并要求 Gradle ≥9.3.1
-          # 使 Android job 变红。本机/基线为 3.47.4，故钉到 3.47.4，杜绝"仓库没改、CI 自己变红"。
-          flutter-version: '3.47.4'
-          cache: true
-      - name: flutter pub get
-        run: flutter pub get
-      - name: flutter analyze
-        run: flutter analyze
-      - name: flutter test
-        run: flutter test
-
-  # v2 纯 Dart 端侧全链路 E2E（保留 job id `dll-e2e` 兼容分支保护）：
-  # 零 Rust / 零 DLL，直接跑本地 HttpServer SSE + 统一 SQLite 工具链 + UI P0 回归，
-  # 断言 0 skip、全部真跑通过。
-  dll-e2e:
-    name: 端侧纯 Dart 全链路端到端（SSE / 工具 / DB / UI P0）
+  # ── 4. PostgreSQL 16（单次容器冷启：迁移升级重入 + 真实 SQL 集成测试）──
+  server-pg:
+    name: PostgreSQL（迁移 + 真实 SQL 集成测试）
+    needs: changes
+    if: needs.changes.outputs.pg == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: subosito/flutter-action@v2
-        with:
-          # 钉死 Flutter 版本（#t14）：避免 stable 漂移导致 analyze / Gradle 意外变红。
-          flutter-version: '3.47.4'
-          cache: true
-      - name: flutter pub get
-        working-directory: app
-        run: flutter pub get
-      - name: 纯 Dart 端到端全链路测试（禁止 skip）
-        working-directory: app
-        run: |
-          set -uo pipefail
-          files=(
-            test/t79_fake_sse_integration_test.dart
-            test/t106_tool_events_integration_test.dart
-            test/v2_turn_engine_integration_test.dart
-            test/v2_unified_db_timetable_tool_test.dart
-            test/v2_ui_p0_regression_test.dart
-            test/v2_kb_pack_engine_test.dart
-            test/v2_dcp_compactor_test.dart
-            test/v2_learner_memory_and_kb_ui_test.dart
-            test/v2_paper_search_and_repo_test.dart
-            test/v2_citation_and_docx_test.dart
-            test/v2_capability_reading_tutor_test.dart
-            test/v2_wave3_turn_dcp_integration_test.dart
-            test/v2_wave3_shell_integration_test.dart
-            test/v2_ui_redesign_perf_test.dart
-            test/v2_chat_composer_history_test.dart
-            test/v2_auth_settings_motion_test.dart
-            test/v2_boundary_fault_injection_test.dart
-            test/v2_core_coverage_gaps_test.dart
-            test/v2_p1_kb_tool_and_auth_test.dart
-          )
-          if ! out=$(flutter test --reporter expanded "${files[@]}" 2>&1); then
-            printf '%s\n' "$out" | tail -n 80
-            echo "::error::纯 Dart 端到端失败（完整输出见上）"
-            exit 1
-          fi
-          printf '%s\n' "$out" | tail -n 25
-          # 防假绿：任何一条用例被 skip 即红，且必须出现 All tests passed!
-          if printf '%s\n' "$out" | grep -Eqi 'All tests skipped|\[S\]|skipped|⏭️'; then
-            echo "::error::检测到被跳过的端到端用例（禁止 skip）"
-            exit 1
-          fi
-          if ! printf '%s\n' "$out" | grep -q 'All tests passed!'; then
-            echo "::error::未看到 All tests passed! 汇总行"
-            exit 1
-          fi
-
-
-  docs:
-    name: 文档（表格 / 相对链接）
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - name: 安装 Python 3.12
-        uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-      # 脚本仅用标准库，无需安装依赖
-      - name: 校验 docs
-        run: python scripts/check_docs.py docs
-
-  migrations:
-    name: 迁移脚本（PG16 + pgvector）
-    runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: pgvector/pgvector:pg16
-        env:
-          POSTGRES_PASSWORD: postgres
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd pg_isready
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-    env:
-      PGHOST: localhost
-      PGPORT: "5432"
-      PGUSER: postgres
-      PGPASSWORD: postgres
-      PGDATABASE: postgres
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      # runner 自带 psql；ON_ERROR_STOP=1 保证任一条失败即整体失败。
-      # `-1`（单事务）是硬要求（t81 / M2）：迁移里有 "DROP CONSTRAINT → ADD CONSTRAINT" 这类
-      # 顺序敏感的 DDL，非单事务下 ADD 失败时 DROP 已经提交 ⇒ 约束永久丢失且退出码非 0，
-      # 下次重跑会更糟。加上 `-1` 后任意一条失败整份回滚，库要么全旧要么全新。
-      - name: 按文件名顺序执行 server/migrations/*.sql
-        run: |
-          set -euo pipefail
-          shopt -s nullglob
-          files=(server/migrations/*.sql)
-          if [ "${#files[@]}" -eq 0 ]; then
-            echo "::error::没有迁移文件"
-            exit 1
-          fi
-          while IFS= read -r f; do
-            echo "==> psql -1 -f $f"
-            psql -v ON_ERROR_STOP=1 -q -1 -f "$f"
-          done < <(printf '%s\n' "${files[@]}" | sort)
-
-      - name: 升级路径（老库 0001+0002 → 0003 → 0004 → 0010 全量重入）
-        run: |
-          set -euo pipefail
-          db=yunong_upgrade
-          psql -v ON_ERROR_STOP=1 -q -c "CREATE DATABASE $db"
-          mig() { psql -v ON_ERROR_STOP=1 -q -1 -d "$db" -f "$1"; }
-
-          echo "== 老库：只跑 0001 + 0002"
-          mig server/migrations/0001_init.sql
-          mig server/migrations/0002_auth.sql
-
-          echo "== 历史脏数据（老实现没有唯一键，同一轮重复行真实存在）"
-          psql -v ON_ERROR_STOP=1 -q -d "$db" <<'SQL'
-          INSERT INTO users (email) VALUES ('upgrade@example.com');
-          INSERT INTO usage_samples (user_id, req_id, model, protocol, channel, round, tokens_in, tokens_out)
-          SELECT id, 'req_upgrade', 'm', 'openai_completions', 'plan', 1, 10, 20
-            FROM users WHERE email = 'upgrade@example.com';
-          INSERT INTO usage_samples (user_id, req_id, model, protocol, channel, round, tokens_in, tokens_out)
-          SELECT id, 'req_upgrade', 'm', 'openai_completions', 'plan', 1, 99, 99
-            FROM users WHERE email = 'upgrade@example.com';
-          INSERT INTO audit_logs (action, decision, reason)
-          VALUES ('chat.stream', 'allow', NULL), ('chat.stream', 'deny', 'user_in_flight');
-          SQL
-
-          echo "== 升级：只跑 0003、0004（模拟线上老库升版本）"
-          mig server/migrations/0003_usage_turn_estimated.sql
-          mig server/migrations/0004_audit_decisions.sql
-
-          echo "== 断言升级结果（任一不满足即红）"
-          psql -v ON_ERROR_STOP=1 -q -d "$db" <<'SQL'
-          DO $$
-          DECLARE n int;
-          BEGIN
-            SELECT count(*) INTO n FROM usage_samples WHERE turn_id IS NULL;
-            IF n <> 0 THEN RAISE EXCEPTION '0003 回填失败：% 行 turn_id 为空', n; END IF;
-
-            SELECT count(*) INTO n FROM usage_samples WHERE req_id = 'req_upgrade' AND round = 1;
-            IF n <> 1 THEN RAISE EXCEPTION '0003 去重失败：残留 % 行', n; END IF;
-
-            -- 去重保留 id 最大的那行，所以终值应是后插入的 99/99
-            SELECT count(*) INTO n FROM usage_samples WHERE req_id = 'req_upgrade' AND tokens_in = 99;
-            IF n <> 1 THEN RAISE EXCEPTION '0003 去重保留的不是最新一行'; END IF;
-
-            SELECT count(*) INTO n FROM pg_indexes
-             WHERE tablename = 'usage_samples' AND indexname = 'ux_usage_user_turn_round';
-            IF n <> 1 THEN RAISE EXCEPTION '缺唯一索引 ux_usage_user_turn_round'; END IF;
-
-            -- 幂等键必须带 user_id（F11）：两个用户撞同一 turn_id 不能互相覆盖
-            SELECT count(*) INTO n FROM pg_indexes
-             WHERE tablename = 'usage_samples' AND indexdef LIKE '%UNIQUE%'
-               AND indexdef LIKE '%user_id%' AND indexdef LIKE '%turn_id%' AND indexdef LIKE '%round%';
-            IF n < 1 THEN RAISE EXCEPTION '唯一键没带全 (user_id, turn_id, round)'; END IF;
-
-            SELECT count(*) INTO n FROM information_schema.columns
-             WHERE table_name = 'usage_samples' AND column_name = 'estimated'
-               AND is_nullable = 'NO' AND column_default LIKE 'false%';
-            IF n <> 1 THEN RAISE EXCEPTION 'estimated 列缺失或默认值不对'; END IF;
-
-            -- 0004：decision=error 必须被接受
-            BEGIN
-              INSERT INTO audit_logs (action, decision) VALUES ('chat.stream', 'error');
-            EXCEPTION WHEN check_violation THEN
-              RAISE EXCEPTION '0004 未生效：decision=error 被 CHECK 拒绝';
-            END;
-
-            -- 0004：非法 decision 必须被拒
-            BEGIN
-              INSERT INTO audit_logs (action, decision) VALUES ('chat.stream', 'bogus');
-              RAISE EXCEPTION '0004 未生效：非法 decision 竟被接受';
-            EXCEPTION WHEN check_violation THEN NULL;
-            END;
-
-            SELECT count(*) INTO n FROM pg_indexes
-             WHERE tablename = 'audit_logs'
-               AND indexname IN ('ix_audit_action_time', 'ix_audit_not_allow_time');
-            IF n <> 2 THEN RAISE EXCEPTION '0004 索引缺失：% / 2', n; END IF;
-
-            RAISE NOTICE '升级路径断言全部通过';
-          END $$;
-          SQL
-
-          echo "== 可重入：全部迁移（含 0010 v2 表）再跑一遍也必须成功"
-          for f in $(printf '%s\n' server/migrations/*.sql | sort); do mig "$f"; done
-
-          # t81 / M2 + Wave 2 0010 表断言：重跑后约束与 v2 表均存在。
-          psql -v ON_ERROR_STOP=1 -q -1 -d "$db" <<'SQL'
-          DO $$
-          DECLARE n int;
-          BEGIN
-            SELECT count(*) INTO n FROM pg_constraint
-             WHERE conname = 'rag_candidates_status_check'
-               AND conrelid = 'rag_candidates'::regclass;
-            IF n <> 1 THEN RAISE EXCEPTION '重跑后丢了 rag_candidates_status_check'; END IF;
-
-            SELECT count(*) INTO n FROM information_schema.tables
-             WHERE table_schema = 'public'
-               AND table_name IN ('kb_packs', 'kb_pack_entries', 'kb_leases', 'credits_ledger');
-            IF n <> 4 THEN RAISE EXCEPTION '0010 v2 表缺失：% / 4', n; END IF;
-
-            BEGIN
-              INSERT INTO rag_candidates (month, hash, status)
-                  VALUES ('2026-11', 'deadbeef', 'weird_status');
-              RAISE EXCEPTION '重跑后 CHECK 失效：weird_status 被接受';
-            EXCEPTION WHEN check_violation THEN NULL;
-            END;
-          END $$;
-          SQL
-          echo "升级路径 OK"
-
-      # 0003 的注释承诺"已经把旧索引建出来的库也能重放"（半成品库），另外"空表升级"
-      # 也是干净库天然会走到的形态。这两条单独验，避免只有"有脏数据的老库"被测到：
-      #   ① 半成品：turn_id 已加、旧索引 ux_usage_turn_round 已建 → 新 0003 必须 DROP 旧索引并建新索引
-      #   ② 空表：usage_samples 0 行 → 0003 的回填 UPDATE 空跑也必须安全
-      - name: 升级路径②（半成品旧索引 / 空表）
-        run: |
-          set -euo pipefail
-          # 注意：`-1` 只能加在 `-f`（整份迁移）上。`CREATE DATABASE` 不能在事务块里跑，
-          # 所以前缀本身不带 `-1`（t81 / M2 的真实教训，CI 上踩过一次）。
-          P="psql -v ON_ERROR_STOP=1 -q"
-
-          echo "== ① 半成品库：旧版 0003 已经建过 ux_usage_turn_round"
-          $P -c "CREATE DATABASE yunong_half"
-          $P -d yunong_half -1 -f server/migrations/0001_init.sql
-          $P -d yunong_half -1 -f server/migrations/0002_auth.sql
-          $P -d yunong_half <<'SQL'
-          INSERT INTO users (email) VALUES ('half@example.com');
-          INSERT INTO usage_samples (user_id, req_id, model, protocol, channel, round, tokens_in, tokens_out)
-          SELECT id, 'req_a', 'm', 'openai_completions', 'plan', 1, 1, 1
-            FROM users WHERE email = 'half@example.com';
-          -- 旧版 0003 的形态：列已加、值已回填、旧唯一索引已建（无重复行时才建得出来）
-          ALTER TABLE usage_samples ADD COLUMN turn_id text;
-          UPDATE usage_samples SET turn_id = req_id;
-          CREATE UNIQUE INDEX ux_usage_turn_round ON usage_samples (turn_id, round);
-          SQL
-          $P -d yunong_half -1 -f server/migrations/0003_usage_turn_estimated.sql
-          $P -d yunong_half <<'SQL'
-          DO $$
-          BEGIN
-            IF (SELECT count(*) FROM pg_indexes
-                 WHERE tablename = 'usage_samples' AND indexname = 'ux_usage_turn_round') <> 0
-              THEN RAISE EXCEPTION '半成品库：旧索引 ux_usage_turn_round 没被 DROP';
-            END IF;
-            IF (SELECT count(*) FROM pg_indexes
-                 WHERE tablename = 'usage_samples' AND indexname = 'ux_usage_user_turn_round') <> 1
-              THEN RAISE EXCEPTION '半成品库：新索引 ux_usage_user_turn_round 没建出来';
-            END IF;
-            RAISE NOTICE '半成品库升级断言通过';
-          END $$;
-          SQL
-
-          echo "== ② 空表库：usage_samples 一行数据都没有"
-          $P -c "CREATE DATABASE yunong_empty"
-          $P -d yunong_empty -1 -f server/migrations/0001_init.sql
-          $P -d yunong_empty -1 -f server/migrations/0002_auth.sql
-          $P -d yunong_empty -1 -f server/migrations/0003_usage_turn_estimated.sql
-          $P -d yunong_empty -1 -f server/migrations/0004_audit_decisions.sql
-          $P -d yunong_empty -1 -f server/migrations/0010_v2_kb_and_entitlements.sql
-
-          echo "半成品 / 空表升级 OK"
-
-  # 真实的 PostgreSQL 16 上跑 Go 服务端完整集成测试（鉴权/兑换码/套餐/记账/审计/KB租约/禁用触发器）
-  pg:
-    name: PostgreSQL（Go 服务端真实 SQL 集成测试）
-    runs-on: ubuntu-latest
     services:
       postgres:
         image: pgvector/pgvector:pg16
@@ -371,10 +151,10 @@ jobs:
         ports:
           - 5432:5432
         options: >-
-          --health-cmd pg_isready
-          --health-interval 10s
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
           --health-timeout 5s
-          --health-retries 5
+          --health-retries 10
     env:
       PGHOST: localhost
       PGPORT: "5432"
@@ -387,20 +167,141 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: 安装 Go（最新 1.27.x 补丁版，与 server/go.mod 兼容）
+      - name: 安装 Go（1.27.x + 模块缓存）
         uses: actions/setup-go@v5
         with:
           go-version: '1.27.x'
           check-latest: true
           cache-dependency-path: server/go.sum
-      - name: 按文件名顺序单事务执行 server/migrations/*.sql
+      - name: ① 全量单事务迁移（yunong_test）
         run: |
           set -euo pipefail
-          for f in $(printf '%s\n' server/migrations/*.sql | sort); do
+          shopt -s nullglob
+          files=(server/migrations/*.sql)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::error::没有迁移文件"
+            exit 1
+          fi
+          while IFS= read -r f; do
             echo "==> psql -1 -f $f"
             psql -v ON_ERROR_STOP=1 -q -1 -f "$f"
+          done < <(printf '%s\n' "${files[@]}" | sort)
+      - name: ② 升级路径校验（脏数据老库 / 半成品旧索引 / 空表 / 全量重入）
+        run: |
+          set -euo pipefail
+          P="psql -v ON_ERROR_STOP=1 -q"
+          db=yunong_upgrade
+          $P -c "CREATE DATABASE $db"
+          mig() { $P -1 -d "$db" -f "$1"; }
+
+          mig server/migrations/0001_init.sql
+          mig server/migrations/0002_auth.sql
+
+          $P -d "$db" <<'SQL'
+          INSERT INTO users (email) VALUES ('upgrade@example.com');
+          INSERT INTO usage_samples (user_id, req_id, model, protocol, channel, round, tokens_in, tokens_out)
+          SELECT id, 'req_upgrade', 'm', 'openai_completions', 'plan', 1, 10, 20
+            FROM users WHERE email = 'upgrade@example.com';
+          INSERT INTO usage_samples (user_id, req_id, model, protocol, channel, round, tokens_in, tokens_out)
+          SELECT id, 'req_upgrade', 'm', 'openai_completions', 'plan', 1, 99, 99
+            FROM users WHERE email = 'upgrade@example.com';
+          INSERT INTO audit_logs (action, decision, reason)
+          VALUES ('chat.stream', 'allow', NULL), ('chat.stream', 'deny', 'user_in_flight');
+          SQL
+
+          mig server/migrations/0003_usage_turn_estimated.sql
+          mig server/migrations/0004_audit_decisions.sql
+
+          $P -d "$db" <<'SQL'
+          DO $$
+          DECLARE n int;
+          BEGIN
+            SELECT count(*) INTO n FROM usage_samples WHERE turn_id IS NULL;
+            IF n <> 0 THEN RAISE EXCEPTION '0003 回填失败：% 行 turn_id 为空', n; END IF;
+            SELECT count(*) INTO n FROM usage_samples WHERE req_id = 'req_upgrade' AND round = 1;
+            IF n <> 1 THEN RAISE EXCEPTION '0003 去重失败：残留 % 行', n; END IF;
+            SELECT count(*) INTO n FROM usage_samples WHERE req_id = 'req_upgrade' AND tokens_in = 99;
+            IF n <> 1 THEN RAISE EXCEPTION '0003 去重保留的不是最新一行'; END IF;
+            SELECT count(*) INTO n FROM pg_indexes
+             WHERE tablename = 'usage_samples' AND indexname = 'ux_usage_user_turn_round'
+               AND indexdef LIKE '%UNIQUE%' AND indexdef LIKE '%user_id%'
+               AND indexdef LIKE '%turn_id%' AND indexdef LIKE '%round%';
+            IF n <> 1 THEN RAISE EXCEPTION '唯一键 ux_usage_user_turn_round 缺失或字段不全'; END IF;
+            SELECT count(*) INTO n FROM information_schema.columns
+             WHERE table_name = 'usage_samples' AND column_name = 'estimated'
+               AND is_nullable = 'NO' AND column_default LIKE 'false%';
+            IF n <> 1 THEN RAISE EXCEPTION 'estimated 列缺失或默认值不对'; END IF;
+            BEGIN
+              INSERT INTO audit_logs (action, decision) VALUES ('chat.stream', 'error');
+            EXCEPTION WHEN check_violation THEN
+              RAISE EXCEPTION '0004 未生效：decision=error 被 CHECK 拒绝';
+            END;
+            BEGIN
+              INSERT INTO audit_logs (action, decision) VALUES ('chat.stream', 'bogus');
+              RAISE EXCEPTION '0004 未生效：非法 decision 竟被接受';
+            EXCEPTION WHEN check_violation THEN NULL;
+            END;
+            SELECT count(*) INTO n FROM pg_indexes
+             WHERE tablename = 'audit_logs'
+               AND indexname IN ('ix_audit_action_time', 'ix_audit_not_allow_time');
+            IF n <> 2 THEN RAISE EXCEPTION '0004 索引缺失：% / 2', n; END IF;
+          END $$;
+          SQL
+
+          for f in $(printf '%s\n' server/migrations/*.sql | sort); do mig "$f"; done
+
+          $P -1 -d "$db" <<'SQL'
+          DO $$
+          DECLARE n int;
+          BEGIN
+            SELECT count(*) INTO n FROM pg_constraint
+             WHERE conname = 'rag_candidates_status_check'
+               AND conrelid = 'rag_candidates'::regclass;
+            IF n <> 1 THEN RAISE EXCEPTION '重跑后丢了 rag_candidates_status_check'; END IF;
+            SELECT count(*) INTO n FROM information_schema.tables
+             WHERE table_schema = 'public'
+               AND table_name IN ('kb_packs', 'kb_pack_entries', 'kb_leases', 'credits_ledger');
+            IF n <> 4 THEN RAISE EXCEPTION '0010 v2 表缺失：% / 4', n; END IF;
+            BEGIN
+              INSERT INTO rag_candidates (month, hash, status)
+                  VALUES ('2026-11', 'deadbeef', 'weird_status');
+              RAISE EXCEPTION '重跑后 CHECK 失效：weird_status 被接受';
+            EXCEPTION WHEN check_violation THEN NULL;
+            END;
+          END $$;
+          SQL
+
+          $P -c "CREATE DATABASE yunong_half"
+          $P -d yunong_half -1 -f server/migrations/0001_init.sql
+          $P -d yunong_half -1 -f server/migrations/0002_auth.sql
+          $P -d yunong_half <<'SQL'
+          INSERT INTO users (email) VALUES ('half@example.com');
+          INSERT INTO usage_samples (user_id, req_id, model, protocol, channel, round, tokens_in, tokens_out)
+          SELECT id, 'req_a', 'm', 'openai_completions', 'plan', 1, 1, 1
+            FROM users WHERE email = 'half@example.com';
+          ALTER TABLE usage_samples ADD COLUMN turn_id text;
+          UPDATE usage_samples SET turn_id = req_id;
+          CREATE UNIQUE INDEX ux_usage_turn_round ON usage_samples (turn_id, round);
+          SQL
+          $P -d yunong_half -1 -f server/migrations/0003_usage_turn_estimated.sql
+          $P -d yunong_half <<'SQL'
+          DO $$
+          BEGIN
+            IF (SELECT count(*) FROM pg_indexes WHERE tablename = 'usage_samples' AND indexname = 'ux_usage_turn_round') <> 0
+              THEN RAISE EXCEPTION '半成品库：旧索引 ux_usage_turn_round 没被 DROP';
+            END IF;
+            IF (SELECT count(*) FROM pg_indexes WHERE tablename = 'usage_samples' AND indexname = 'ux_usage_user_turn_round') <> 1
+              THEN RAISE EXCEPTION '半成品库：新索引 ux_usage_user_turn_round 没建出来';
+            END IF;
+          END $$;
+          SQL
+
+          $P -c "CREATE DATABASE yunong_empty"
+          for f in 0001_init.sql 0002_auth.sql 0003_usage_turn_estimated.sql 0004_audit_decisions.sql 0010_v2_kb_and_entitlements.sql; do
+            $P -d yunong_empty -1 -f "server/migrations/$f"
           done
-      - name: go test -race（真实 PostgreSQL 集成测试，禁止 skip）
+          echo "全部迁移与升级路径断言通过"
+      - name: ③ go test -race（真实 PostgreSQL 集成测试，禁止 skip）
         working-directory: server
         run: |
           set -uo pipefail
@@ -415,25 +316,18 @@ jobs:
             exit 1
           fi
 
-  # 镜像构建 + 冒烟：本轮踩过"镜像里打包的是空壳二进制"——Dockerfile 的依赖缓存层带着
-  # 空壳源码的 mtime，`COPY crates` 后 cargo 认为没变化、跳过重编，镜像里就装了个
-  # 立刻退出的 `fn main(){}`（314KB、exit 0、无日志）。当时只能人工 `docker run` 才发现，
-  # 所以这里在每次 PR / push main 都真 build、真起容器、真探 /healthz：
-  # 空壳二进制会马上退出 → 健康检查拿不到响应 → job 红。
-  #
-  # 耗时：buildx 的 gha 缓存与 release.yml 共用（默认 scope=buildkit）。命中约 1~2 分钟，
-  # 冷启（缓存被淘汰/首次）约 8~12 分钟，故 timeout 给到 25 分钟。
-  # 该 job 已是分支保护的必需检查（t46 加入）；改名=静默失效，改 name: 前先看 deploy/README。
-  docker:
-    name: 服务端镜像（build + /healthz 冒烟）
+  # ── 5. 服务端 Docker 镜像（单次构建：冒烟 + 12 场景 mock E2E）──────────
+  server-docker-e2e:
+    name: 服务端镜像（build + 冒烟 + 端到端闭环）
+    needs: changes
+    if: needs.changes.outputs.docker == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      # 便宜的护栏：compose 插值、迁移脚本语法错了直接红，不用等镜像构建
-      - name: 校验 compose 与迁移脚本可解析
+      - name: 校验 compose 与迁移脚本语法
         env:
           POSTGRES_PASSWORD: ci-dummy
           DATABASE_URL: postgres://yunong:ci-dummy@db:5432/yunong
@@ -441,21 +335,17 @@ jobs:
           set -euo pipefail
           docker compose -f deploy/docker-compose.yml config --quiet
           sh -n deploy/migrate.sh
-      # type=gha 缓存与 load: true 都需要 docker-container driver（setup-buildx 的默认）
       - name: 启用 buildx
         uses: docker/setup-buildx-action@v4
-      # 镜像 OCI label 用的构建元数据：commit / 构建时间 / 版本
-      - name: 记录构建元数据（镜像 label 用）
+      - name: 记录构建元数据（镜像 OCI label）
         id: meta
         run: |
           set -euo pipefail
           echo "build_date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
-          version=$(sed -nE 's/^version:[[:space:]]*([0-9]+\.[0-9]+\.[0-9]+)(\+[0-9]+)?.*/\1/p' app/pubspec.yaml | head -n 1)
+          version=$(sed -nE 's/^version:[[:space:]]*([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)(\+[0-9A-Za-z.-]+)?.*/\1/p' app/pubspec.yaml | head -n 1)
           [ -n "$version" ] || { echo "::error::读不到 app/pubspec.yaml 的 version"; exit 1; }
           echo "version=$version" >> "$GITHUB_OUTPUT"
-      # 镜像里打 OCI label（org.opencontainers.image.revision 等）：容器跑的是哪个提交
-      # 必须能从 `docker inspect` 回答，security 的 L3 复核专门提过这一点。
-      - name: docker build（deploy/Dockerfile.server）
+      - name: docker build（deploy/Dockerfile.server，与 release.yml 共用 gha 缓存）
         uses: docker/build-push-action@v7
         with:
           context: .
@@ -463,142 +353,141 @@ jobs:
           push: false
           load: true
           tags: yunong-server:ci
-          # 与 release.yml 同一个 gha 缓存：CI 暖的缓存，打标签发布时直接复用
           cache-from: type=gha
           cache-to: type=gha,mode=max
           build-args: |
             GIT_SHA=${{ github.sha }}
             BUILD_DATE=${{ steps.meta.outputs.build_date }}
             VERSION=${{ steps.meta.outputs.version }}
-      # 冒烟逻辑在 scripts/docker-smoke.sh：release.yml 打标签发布时调同一个脚本，
-      # 避免"CI 验的"和"发布验的"两处漂移；本机也能直接跑：
-      #   bash scripts/docker-smoke.sh yunong-server:ci
-      - name: 起容器并探 /healthz（scripts/docker-smoke.sh）
+      - name: ① 容器冒烟（/healthz + /readyz + 非 root 检查）
         run: bash scripts/docker-smoke.sh yunong-server:ci yunong-ci 18080
-
-  # Go 依赖漏洞扫描（govulncheck）：替代原 cargo-deny
-  security:
-    name: 依赖安全扫描（govulncheck）
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    defaults:
-      run:
-        working-directory: server
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - name: 安装 Go（最新 1.27.x 补丁版，与 server/go.mod 兼容）
-        uses: actions/setup-go@v5
-        with:
-          go-version: '1.27.x'
-          check-latest: true
-          cache-dependency-path: server/go.sum
-      - name: 安装并运行 govulncheck
-        run: |
-          set -euo pipefail
-          go install golang.org/x/vuln/cmd/govulncheck@latest
-          "$(go env GOPATH)/bin/govulncheck" ./...
-
-  # 无凭据端到端闭环：mock 上游 ← 服务端容器 ← 脚本客户端（注册 → 登录 → /chat/stream）。
-  # 之前 CI 只验证到"各组件单测 + 探针"，没有验证"用户能完成一次对话"。这里不需要
-  # 任何真实账号/Key：mock 上游（scripts/mock-upstream/mock_upstream.py）接受任意 Key。
-  # 覆盖：正常流契约（meta 首 / usage / done 末且唯一）、上游 500 → 502 不泄露原文、
-  # 非 SSE → 502、流内错误帧 → event: error 且洗掉厂商原文、首事件超时 → 504、
-  # 100% 抽样落库（psql 断言 usage_samples）、上游失败写审计（audit_logs decision=error）。
-  #
-  # 观察期已结束（连续多次绿，耗时稳定）：去掉 continue-on-error，命中即红；
-  # 已同步加进分支保护必需检查（改名=静默失效，改 name: 前先看 deploy/README）。
-  e2e:
-    name: 端到端对话闭环（mock 上游）
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - name: 启用 buildx
-        uses: docker/setup-buildx-action@v4
-      # 镜像 OCI label 用的构建元数据：commit / 构建时间 / 版本
-      - name: 记录构建元数据（镜像 label 用）
-        id: meta
-        run: |
-          set -euo pipefail
-          echo "build_date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
-          version=$(sed -nE 's/^version:[[:space:]]*([0-9]+\.[0-9]+\.[0-9]+)(\+[0-9]+)?.*/\1/p' app/pubspec.yaml | head -n 1)
-          [ -n "$version" ] || { echo "::error::读不到 app/pubspec.yaml 的 version"; exit 1; }
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-      # 与 docker / release 共用同一个 gha 缓存：命中时约 20~30 秒
-      - name: docker build（deploy/Dockerfile.server）
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          file: deploy/Dockerfile.server
-          push: false
-          load: true
-          tags: yunong-server:ci
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-          build-args: |
-            GIT_SHA=${{ github.sha }}
-            BUILD_DATE=${{ steps.meta.outputs.build_date }}
-            VERSION=${{ steps.meta.outputs.version }}
-      - name: 端到端闭环（mock 上游 + PG + 服务端容器 + 脚本客户端）
+      - name: ② 端到端对话闭环（mock 上游 + PG + 服务端容器 + 12 场景脚本）
         run: python3 scripts/e2e-chat.py --image yunong-server:ci
 
-  # Android 可侧载 APK（v2 纯 Dart 构建，不再依赖 Rust 交叉编译或 libyunong_core.so）。
-  #
-  # **暂不进分支保护必需检查**：Android 现在不阻塞桌面端发布，但红了必须看得见。
+  # ── 6. Flutter 纯 Dart 客户端（analyze + 全量 4 核并发测试 + 零跳过校验）──
+  flutter:
+    name: Flutter（analyze / 全量与零跳过测试）
+    needs: changes
+    if: needs.changes.outputs.app == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: 安装 Flutter（3.47.4 + SDK/pub 缓存）
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.47.4'
+          cache: true
+      - name: flutter pub get
+        run: flutter pub get
+      - name: flutter analyze
+        run: flutter analyze
+      - name: flutter test（4 核并发全量 + 核心套件严格 0 skip 防假绿）
+        run: |
+          set -uo pipefail
+          if ! flutter test --concurrency=4 --file-reporter json:/tmp/flutter-test.json; then
+            echo "::error::Flutter 测试失败"
+            exit 1
+          fi
+          python3 - <<'PY'
+          import json, os, sys
+          suites = {}
+          tests = {}
+          passed = failed = skipped = 0
+          skipped_by_file = {}
+          with open('/tmp/flutter-test.json', encoding='utf-8') as f:
+              for line in f:
+                  line = line.strip()
+                  if not line.startswith('{'):
+                      continue
+                  ev = json.loads(line)
+                  t = ev.get('type')
+                  if t == 'suite':
+                      s = ev['suite']
+                      suites[s['id']] = os.path.basename(s.get('path') or '')
+                  elif t == 'testStart':
+                      tests[ev['test']['id']] = ev['test'].get('suiteID')
+                  elif t == 'testDone':
+                      if ev.get('hidden'):
+                          continue
+                      fname = suites.get(tests.get(ev['testID']), '<unknown>')
+                      if ev.get('skipped'):
+                          skipped += 1
+                          skipped_by_file[fname] = skipped_by_file.get(fname, 0) + 1
+                      elif ev.get('result') == 'success':
+                          passed += 1
+                      else:
+                          failed += 1
+          print(f'Flutter JSON summary: passed={passed}, skipped={skipped}, failed={failed}, skipped_by_file={skipped_by_file}')
+          allowed_skip_files = {'t2_composer_hint_real_font_test.dart'}
+          bad = {k: v for k, v in skipped_by_file.items() if k not in allowed_skip_files}
+          if failed > 0 or passed < 700 or bad:
+              print(f'::error::防假绿校验失败: failed={failed}, passed={passed}, disallowed_skips={bad}')
+              sys.exit(1)
+          print('OK：全量测试通过且核心/v2 套件严格 0 skip ✅')
+          PY
+
+  # ── 7. Android APK（仅 Android / 依赖变动或 push main 触发 + 缓存 Gradle）──
   android-apk:
     name: Android APK（纯 Dart arm64-v8a）
+    needs: changes
+    if: needs.changes.outputs.android == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      # runner 默认 JDK 已是 25，而 Gradle 8.13 只支持到 Java 23 → 固定 JDK 21。
-      - name: 固定 JDK 21（Gradle 8.13 不支持 runner 默认的 JDK 25）
+      - name: 固定 JDK 21（Gradle 8.13 不支持 runner 默认 JDK 25）
         uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "21"
       - uses: subosito/flutter-action@v2
         with:
-          # 钉死 Flutter 版本（#t14）：避免 stable 漂移。
           flutter-version: '3.47.4'
           cache: true
-      # 【t180】setup-gradle 负责缓存/复用 ~/.gradle；wrapper 自身的下载在下一步用 curl 重试兜住。
       - uses: gradle/actions/setup-gradle@v4
-      - name: 预热 gradle 分发包（curl 重试 + file:// 分发）
+      - name: 缓存 Gradle 分发压缩包（免每次重下 200 MB）
+        uses: actions/cache@v5
+        with:
+          path: ~/.cache/yunong-gradle-dist
+          key: gradle-dist-${{ hashFiles('app/android/gradle/wrapper/gradle-wrapper.properties') }}
+      - name: 预热 gradle 分发包（命中缓存零下载，未命中三源重试）
         run: |
           set -euo pipefail
           props=app/android/gradle/wrapper/gradle-wrapper.properties
           ver=$(grep -oE 'gradle-[0-9.]+-all\.zip' "$props" | head -n1 | sed -E 's/gradle-([0-9.]+)-all\.zip/\1/')
           [ -n "$ver" ] || { echo "::error::读不到 gradle 版本"; exit 1; }
-          zip="$RUNNER_TEMP/gradle-${ver}-all.zip"
-          ok=0
-          used=""
-          for url in "https://services.gradle.org/distributions/gradle-${ver}-all.zip" \
-                     "https://github.com/gradle/gradle-distributions/releases/download/v${ver}/gradle-${ver}-all.zip" \
-                     "https://mirrors.cloud.tencent.com/gradle/gradle-${ver}-all.zip"; do
-            echo "尝试源：$url"
-            if curl -fsSL --retry 6 --retry-delay 5 --retry-all-errors --connect-timeout 20 --max-time 600 -o "$zip" "$url" \
-               && unzip -tqq "$zip" > /dev/null 2>&1; then
-              ok=1; used="$url"; break
-            fi
-            echo "::warning::该源不可用或包不完整，换下一个"
-          done
-          [ "$ok" -eq 1 ] || { echo "::error::gradle ${ver} 分发包三个源均不可用（外部故障）；恢复后 gh run rerun --failed 即可"; exit 1; }
-          echo "gradle 分发包来源：$used"
-          gh_annot="${used}"; echo "::notice::gradle ${ver} 分发包来自 ${gh_annot}"
+          mkdir -p "$HOME/.cache/yunong-gradle-dist"
+          zip="$HOME/.cache/yunong-gradle-dist/gradle-${ver}-all.zip"
+          if [ -s "$zip" ] && unzip -tqq "$zip" > /dev/null 2>&1; then
+            echo "命中本地缓存：$zip"
+          else
+            ok=0; used=""
+            for url in "https://services.gradle.org/distributions/gradle-${ver}-all.zip" \
+                       "https://github.com/gradle/gradle-distributions/releases/download/v${ver}/gradle-${ver}-all.zip" \
+                       "https://mirrors.cloud.tencent.com/gradle/gradle-${ver}-all.zip"; do
+              echo "尝试源：$url"
+              if curl -fsSL --retry 6 --retry-delay 5 --retry-all-errors --connect-timeout 20 --max-time 600 -o "$zip" "$url" \
+                 && unzip -tqq "$zip" > /dev/null 2>&1; then
+                ok=1; used="$url"; break
+              fi
+              echo "::warning::该源不可用或包不完整，换下一个"
+            done
+            [ "$ok" -eq 1 ] || { echo "::error::gradle ${ver} 分发包三个源均不可用"; exit 1; }
+            echo "::notice::gradle ${ver} 分发包来自 ${used}"
+          fi
           sed -i "s#^distributionUrl=.*#distributionUrl=file://${zip}#" "$props"
-          grep distributionUrl "$props"
       - name: flutter pub get
         working-directory: app
         run: flutter pub get
-      # 没有 key.properties 时 gradle 自动回退 debug 签名，可直接侧载
-      - name: 构建 APK
+      - name: 构建 APK（arm64-v8a）
         working-directory: app
         run: flutter build apk --release --target-platform android-arm64
       - name: 验证 APK 非空且为严格单 ABI（arm64-v8a）
@@ -606,16 +495,13 @@ jobs:
           set -euo pipefail
           apk=app/build/app/outputs/flutter-apk/app-release.apk
           [ -s "$apk" ] || { echo "::error::APK 未产出或为空：$apk"; exit 1; }
-          ls -l "$apk"
-          echo "--- APK 里的 lib/ ---"
-          unzip -l "$apk" | awk '$4 ~ /^lib\// {print}' || true
           abis=$(unzip -l "$apk" | awk '$4 ~ /^lib\// {split($4,a,"/"); print a[2]}' | sort -u | tr '\n' ' ')
           echo "ABI：$abis"
           if [ "$(echo $abis | wc -w)" -ne 1 ] || [ "$(echo $abis | tr -d ' ')" != "arm64-v8a" ]; then
             echo "::error::APK 出现多个/非 arm64 ABI（$abis）：必须严格只有 arm64-v8a"
             exit 1
           fi
-          echo "OK：纯 Dart APK 构建成功，非空且严格单 ABI（arm64-v8a）"
+          echo "OK：纯 Dart APK 构建成功，严格单 ABI（arm64-v8a）"
       - name: 上传 APK
         uses: actions/upload-artifact@v7
         with:
@@ -624,19 +510,34 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # 密钥泄露防护：owner 的真实 API Key 曾被写进测试代码并推到 GitHub（已吊销 + 脱敏）。
-  # 这道闸让"把密钥写进代码"在提交前（pre-commit 钩子）和合并前（CI）都直接失败。
-  # 规则只有一份：scripts/secret-scan.py —— 钩子脚本装的也是它，不要写第二份。
-  #
-  # 观察期已结束：去掉 continue-on-error，命中即红；已同步加进分支保护必需检查。
-  secret-scan:
-    name: 密钥扫描（secret scanning）
+  # ── 8. 统一门禁汇总（分支保护唯一必需检查）────────────────────────────
+  ci-gate:
+    name: CI 门禁汇总
+    if: always()
+    needs: [changes, hygiene, go, server-pg, server-docker-e2e, flutter, android-apk]
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      # 扫 git 跟踪的文件（不含 ignored / 未跟踪文件），规则清单见脚本头部注释
-      - name: 扫描密钥（规则与 pre-commit 钩子共用 scripts/secret-scan.py）
-        run: python3 scripts/secret-scan.py --all
+      - name: 校验所有上游检查域结果
+        env:
+          RES_CHANGES: ${{ needs.changes.result }}
+          RES_HYGIENE: ${{ needs.hygiene.result }}
+          RES_GO: ${{ needs.go.result }}
+          RES_PG: ${{ needs.server-pg.result }}
+          RES_DOCKER: ${{ needs.server-docker-e2e.result }}
+          RES_FLUTTER: ${{ needs.flutter.result }}
+          RES_ANDROID: ${{ needs.android-apk.result }}
+        run: |
+          set -euo pipefail
+          echo "changes=$RES_CHANGES  hygiene=$RES_HYGIENE  go=$RES_GO  pg=$RES_PG  docker=$RES_DOCKER  flutter=$RES_FLUTTER  android=$RES_ANDROID"
+          [ "$RES_CHANGES" = "success" ] || { echo "::error::changes 失败 ($RES_CHANGES)"; exit 1; }
+          [ "$RES_HYGIENE" = "success" ] || { echo "::error::hygiene 失败 ($RES_HYGIENE)"; exit 1; }
+          for kv in "go=$RES_GO" "server-pg=$RES_PG" "server-docker-e2e=$RES_DOCKER" "flutter=$RES_FLUTTER" "android-apk=$RES_ANDROID"; do
+            name="${kv%%=*}"
+            res="${kv#*=}"
+            if [ "$res" != "success" ] && [ "$res" != "skipped" ]; then
+              echo "::error::检查域 $name 未通过（result=$res）"
+              exit 1
+            fi
+          done
+          echo "OK：全部受影响检查域通过 ✅"
