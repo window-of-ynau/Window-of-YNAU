@@ -30,11 +30,12 @@ enum ChatChannel {
   final String label;
 }
 
-/// 协议（三协议之一）。
+/// 协议（四协议之一）。
 enum ChatProtocol {
   completions('openai_completions', 'OpenAI Completions'),
   responses('openai_responses', 'OpenAI Responses'),
-  anthropic('anthropic_messages', 'Anthropic Messages');
+  anthropic('anthropic_messages', 'Anthropic Messages'),
+  gemini('gemini_generate', 'Google Gemini');
 
   const ChatProtocol(this.wire, this.label);
 

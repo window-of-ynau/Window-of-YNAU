@@ -14,6 +14,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import '../../l10n/strings.dart';
 import '../chat_service.dart';
 import '../db/personal_database.dart';
 import '../kb/kb_engine.dart';
@@ -409,6 +410,16 @@ class DartChatBackend implements ChatBackend {
         await finishPersistence(status: 'error', errorCode: 'BAD_INPUT');
         return;
       }
+      if (protocol == ChatProtocol.gemini &&
+          !supportsGeminiProtocol(effectiveBaseUrl)) {
+        await emit(const <String, dynamic>{
+          'type': 'error',
+          'code': 'BAD_INPUT',
+          'message': ProtocolS.geminiUnsupportedBaseUrl,
+        });
+        await finishPersistence(status: 'error', errorCode: 'BAD_INPUT');
+        return;
+      }
 
       int? totalPromptTokens;
       int? totalCompletionTokens;
@@ -799,11 +810,13 @@ class DartChatBackend implements ChatBackend {
   ChatProtocol _parseProtocol(String wire) => switch (wire) {
         'openai_responses' => ChatProtocol.responses,
         'anthropic_messages' => ChatProtocol.anthropic,
+        'gemini_generate' => ChatProtocol.gemini,
         _ => ChatProtocol.completions,
       };
 
   String _defaultBaseUrlFor(ChatProtocol protocol) => switch (protocol) {
         ChatProtocol.anthropic => 'https://api.anthropic.com',
+        ChatProtocol.gemini => 'https://generativelanguage.googleapis.com',
         ChatProtocol.completions || ChatProtocol.responses =>
           'https://api.openai.com',
       };
