@@ -19,7 +19,7 @@ type PGStore struct {
 }
 
 // NewPGStore connects to PostgreSQL, verifies connectivity via Ping, and checks
-// that the required schema from migrations 0001..0010 is present.
+// that the required schema from migrations 0001..0011 is present.
 func NewPGStore(ctx context.Context, databaseURL string) (*PGStore, error) {
 	if strings.TrimSpace(databaseURL) == "" {
 		return nil, errors.New("pg: empty database URL")
@@ -440,7 +440,11 @@ func (s *PGStore) GetActiveEntitlement(ctx context.Context, userID string, now t
 	return &e, nil
 }
 
-func (s *PGStore) RedeemPlanCode(ctx context.Context, userID, code, codeHash string, now time.Time) (Entitlement, error) {
+func (s *PGStore) RedeemPlanCode(ctx context.Context, userID, codeHash string, now time.Time) (Entitlement, error) {
+	if strings.TrimSpace(codeHash) == "" {
+		return Entitlement{}, ErrInvalidRedeemCode
+	}
+
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
 		return Entitlement{}, fmt.Errorf("pg: begin tx: %w", err)
@@ -463,7 +467,6 @@ func (s *PGStore) RedeemPlanCode(ctx context.Context, userID, code, codeHash str
 	}
 
 	var (
-		rowCode   string
 		planCode  string
 		validDays int
 		usedBy    *string
@@ -472,11 +475,11 @@ func (s *PGStore) RedeemPlanCode(ctx context.Context, userID, code, codeHash str
 		revokedAt *time.Time
 	)
 	err = tx.QueryRow(ctx, `
-		SELECT code, plan_code, valid_days, used_by::text, used_at, expires_at, revoked_at
+		SELECT plan_code, valid_days, used_by::text, used_at, expires_at, revoked_at
 		  FROM redeem_codes
-		 WHERE ($1 <> '' AND code_hash = $1) OR code = $2
+		 WHERE code_hash = $1
 		   FOR UPDATE
-	`, codeHash, code).Scan(&rowCode, &planCode, &validDays, &usedBy, &usedAt, &expiresAt, &revokedAt)
+	`, codeHash).Scan(&planCode, &validDays, &usedBy, &usedAt, &expiresAt, &revokedAt)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return Entitlement{}, ErrInvalidRedeemCode
@@ -491,8 +494,8 @@ func (s *PGStore) RedeemPlanCode(ctx context.Context, userID, code, codeHash str
 	if _, err := tx.Exec(ctx, `
 		UPDATE redeem_codes
 		   SET used_by = $1::uuid, used_at = $2
-		 WHERE code = $3 AND used_at IS NULL
-	`, userID, nowUTC, rowCode); err != nil {
+		 WHERE code_hash = $3 AND used_at IS NULL
+	`, userID, nowUTC, codeHash); err != nil {
 		return Entitlement{}, fmt.Errorf("pg: mark redeem code used: %w", err)
 	}
 
@@ -532,7 +535,10 @@ func (s *PGStore) RedeemPlanCode(ctx context.Context, userID, code, codeHash str
 	return ent, nil
 }
 
-func (s *PGStore) InsertRedeemCode(ctx context.Context, code, codeHash, planCode string, validDays int, batch, issuedBy string, expiresAt *time.Time) error {
+func (s *PGStore) InsertRedeemCode(ctx context.Context, codeHash, planCode string, validDays int, batch, issuedBy string, expiresAt *time.Time) error {
+	if strings.TrimSpace(codeHash) == "" {
+		return errors.New("pg: codeHash must not be empty")
+	}
 	if validDays <= 0 {
 		return errors.New("pg: validDays must be > 0")
 	}
@@ -543,9 +549,9 @@ func (s *PGStore) InsertRedeemCode(ctx context.Context, code, codeHash, planCode
 		issuedBy = "admin"
 	}
 	_, err := s.pool.Exec(ctx, `
-		INSERT INTO redeem_codes (code, code_hash, plan_code, valid_days, batch, issued_by, expires_at)
-		VALUES ($1, NULLIF($2, ''), $3, $4, $5, $6, $7)
-	`, code, codeHash, planCode, validDays, batch, issuedBy, expiresAt)
+		INSERT INTO redeem_codes (code_hash, plan_code, valid_days, batch, issued_by, expires_at)
+		VALUES ($1, $2, $3, $4, $5, $6)
+	`, codeHash, planCode, validDays, batch, issuedBy, expiresAt)
 	if err != nil {
 		if isUniqueViolation(err) {
 			return ErrConflict

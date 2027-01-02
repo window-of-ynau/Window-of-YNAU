@@ -34,6 +34,20 @@ func TestValidateSchemaColumns(t *testing.T) {
 	if !errors.Is(err, ErrSchemaIncomplete) {
 		t.Fatalf("expected ErrSchemaIncomplete for missing table, got: %v", err)
 	}
+
+	// redeem_codes must require code_hash and must NOT require plaintext code column (Issue #128).
+	var hasCode, hasCodeHash bool
+	for _, col := range RequiredSchema["redeem_codes"] {
+		if col == "code" {
+			hasCode = true
+		}
+		if col == "code_hash" {
+			hasCodeHash = true
+		}
+	}
+	if hasCode || !hasCodeHash {
+		t.Fatalf("RequiredSchema[redeem_codes] = %v, want code_hash without plaintext code", RequiredSchema["redeem_codes"])
+	}
 }
 
 func TestMemoryStoreInviteAtomicityAndRollback(t *testing.T) {
@@ -153,17 +167,43 @@ func TestMemoryStoreRedeemCodeExtensionAndConcurrency(t *testing.T) {
 	st.SetClock(func() time.Time { return now })
 
 	u, _ := st.CreateUser(ctx, "plan@example.com", "hash")
-	_ = st.InsertRedeemCode(ctx, "CODE-30A", "h30a", "plan_30d", 30, "b1", "admin", nil)
-	_ = st.InsertRedeemCode(ctx, "CODE-30B", "h30b", "plan_30d", 30, "b1", "admin", nil)
 
-	// Concurrent race on CODE-30A: exactly ONE goroutine must succeed.
+	// Empty or whitespace codeHash must be rejected by both InsertRedeemCode and RedeemPlanCode.
+	for _, empty := range []string{"", "   "} {
+		if err := st.InsertRedeemCode(ctx, empty, "plan_30d", 30, "b1", "admin", nil); err == nil {
+			t.Fatalf("InsertRedeemCode(%q) expected error, got nil", empty)
+		}
+		if _, err := st.RedeemPlanCode(ctx, u.ID, empty, now); !errors.Is(err, ErrInvalidRedeemCode) {
+			t.Fatalf("RedeemPlanCode(%q) expected ErrInvalidRedeemCode, got %v", empty, err)
+		}
+	}
+
+	if err := st.InsertRedeemCode(ctx, "h30a", "plan_30d", 30, "b1", "admin", nil); err != nil {
+		t.Fatalf("InsertRedeemCode h30a: %v", err)
+	}
+	if err := st.InsertRedeemCode(ctx, "h30a", "plan_30d", 30, "b1", "admin", nil); !errors.Is(err, ErrConflict) {
+		t.Fatalf("duplicate codeHash expected ErrConflict, got %v", err)
+	}
+	if err := st.InsertRedeemCode(ctx, "h30b", "plan_30d", 30, "b1", "admin", nil); err != nil {
+		t.Fatalf("InsertRedeemCode h30b: %v", err)
+	}
+
+	// MemoryStore stores and looks up strictly by codeHash, never plaintext.
+	if _, ok := st.redeemCodes["CODE-30A"]; ok {
+		t.Fatal("MemoryStore must never store plaintext redeem code")
+	}
+	if rc, ok := st.redeemCodes["h30a"]; !ok || rc.CodeHash != "h30a" {
+		t.Fatalf("MemoryStore missing expected hash entry: %+v", rc)
+	}
+
+	// Concurrent race on h30a: exactly ONE goroutine must succeed.
 	var wins atomic.Int32
 	var wg sync.WaitGroup
 	for i := 0; i < 16; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if _, err := st.RedeemPlanCode(ctx, u.ID, "CODE-30A", "h30a", now); err == nil {
+			if _, err := st.RedeemPlanCode(ctx, u.ID, "h30a", now); err == nil {
 				wins.Add(1)
 			}
 		}()
@@ -174,7 +214,7 @@ func TestMemoryStoreRedeemCodeExtensionAndConcurrency(t *testing.T) {
 	}
 
 	// Second redeem extends active entitlement from +30d to +60d.
-	ent2, err := st.RedeemPlanCode(ctx, u.ID, "CODE-30B", "h30b", now.Add(24*time.Hour))
+	ent2, err := st.RedeemPlanCode(ctx, u.ID, "h30b", now.Add(24*time.Hour))
 	if err != nil {
 		t.Fatalf("second redeem failed: %v", err)
 	}

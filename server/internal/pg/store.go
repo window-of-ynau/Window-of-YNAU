@@ -78,9 +78,8 @@ type Entitlement struct {
 	CreatedAt time.Time
 }
 
-// RedeemCode represents a plan redemption code in redeem_codes.
+// RedeemCode represents a plan redemption code in redeem_codes (only SHA-256 hash is stored).
 type RedeemCode struct {
-	Code      string
 	CodeHash  string
 	PlanCode  string
 	ValidDays int
@@ -185,8 +184,8 @@ type Store interface {
 
 	// Plans / Entitlements / Redeem Codes
 	GetActiveEntitlement(ctx context.Context, userID string, now time.Time) (*Entitlement, error)
-	RedeemPlanCode(ctx context.Context, userID, code, codeHash string, now time.Time) (Entitlement, error)
-	InsertRedeemCode(ctx context.Context, code, codeHash, planCode string, validDays int, batch, issuedBy string, expiresAt *time.Time) error
+	RedeemPlanCode(ctx context.Context, userID, codeHash string, now time.Time) (Entitlement, error)
+	InsertRedeemCode(ctx context.Context, codeHash, planCode string, validDays int, batch, issuedBy string, expiresAt *time.Time) error
 	GrantEntitlement(ctx context.Context, userID, planCode string, validDays int, source string) (Entitlement, error)
 
 	// Accounting & Audit

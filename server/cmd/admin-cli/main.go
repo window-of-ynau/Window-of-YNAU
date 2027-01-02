@@ -206,7 +206,7 @@ func runRedeemCreate(args []string) error {
 		}
 		upper := strings.ToUpper(rawHex)
 		plain := fmt.Sprintf("YN-%s-%s-%s", upper[0:4], upper[4:8], upper[8:12])
-		if err := store.InsertRedeemCode(ctx, plain, auth.HashToken(plain), *plan, *days, *batch, *issuedBy, exp); err != nil {
+		if err := store.InsertRedeemCode(ctx, auth.HashToken(plain), *plan, *days, *batch, *issuedBy, exp); err != nil {
 			return fmt.Errorf("insert redeem code %d: %w", i+1, err)
 		}
 		fmt.Println(plain)
