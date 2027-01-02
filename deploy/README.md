@@ -151,8 +151,10 @@ server {
 
 ## 发布流程（`release.yml`）
 
-- 推送 `v*` 标签触发 `.github/workflows/release.yml`（需指向 `main` 且与 `app/pubspec.yaml` 版本对齐）。
-- 产物：
-  - 服务端容器镜像 `ghcr.io/<owner>/yunong-server:vX.Y.Z`（冒烟通过才推送）；
-  - Windows 安装包 `WindowOfYNAU-vX.Y.Z-setup.exe`（v2 纯 Dart，不再打包 `yunong_core.dll`，保留白名单防泄漏护栏，卸载保留 `%LOCALAPPDATA%\yunong` 用户数据）；
-  - Android 单 ABI（`arm64-v8a`）APK（配置 4 个签名 Secrets 出正式签名包，否则降级 debug 并告警）。
+- 推送 `v*` 标签触发 `.github/workflows/release.yml`（需指向 `main` 且与 `app/pubspec.yaml` 版本对齐，支持 SemVer 预发布后缀如 `v2.0.0-alpha.1` / `v2.0.0-beta.1` / `v2.0.0-rc.1`）。
+- **预发布 vs 正式版自动分流**：
+  - **预发布标签**（含 `-`，如 `v2.0.0-alpha.1`）：GitHub Releases 自动标为 **Pre-release**（`make_latest=false`），GHCR 仅推 `:<tag>` 与 `:preview`，**绝不覆盖 `:latest`**。
+  - **正式版标签**（纯 `vX.Y.Z`，不含 `-`）：GitHub Releases 标为 Latest 正式版，GHCR 同步推 `:<tag>` 与 `:latest`。
+- **端/服产物分离（全部构建冒烟通过后才原子发 Release）**：
+  - **GitHub Releases（仅客户端）**：Windows 安装包 `WindowOfYNAU-<version>-setup.exe` + `SHA256SUMS-windows.txt`（v2 纯 Dart，无 `yunong_core.dll`，卸载保留 `%LOCALAPPDATA%\yunong`）与 Android 单 ABI（`arm64-v8a`）APK `WindowOfYNAU-v<version>-android-arm64.apk` + `SHA256SUMS-android.txt`（正式 tag 强校验 4 个签名 Secrets）。
+  - **GitHub Packages · GHCR（仅服务端）**：`ghcr.io/<owner>/yunong-server:<tag>`（冒烟通过才推送）。

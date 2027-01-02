@@ -2,12 +2,20 @@
 # - GitHub Releases 仅挂载端侧安装包（Windows setup.exe + Android arm64 APK + 各自 SHA256 校验和）；
 # - GitHub Packages (GHCR) 仅发布服务端 Docker 镜像（ghcr.io/<owner>/yunong-server）。
 #
-# 关键顺序：**先构建、先冒烟、后推送**。镜像只有在容器里真跑起来、/healthz 与 /readyz
-# 都符合契约之后才 push 到 GHCR——坏镜像不会进发布通道，也不会顶掉 :latest。
+# 预发布 vs 正式版自动分流（SemVer）：
+# - 带预发布后缀（如 v2.0.0-alpha.1 / v2.0.0-beta.1 / v2.0.0-rc.1，含 `-`）：
+#   * GitHub Releases 自动标记为 Pre-release（make_latest=false，不抢占 Latest 位）；
+#   * GHCR 仅推送 `:<tag>` 与 `:preview`，绝不覆盖 `:latest`。
+# - 纯三段正式号（如 v2.0.0，不含 `-`）：
+#   * GitHub Releases 发布为正式版（make_latest=true）；
+#   * GHCR 推送 `:<tag>` 与 `:latest`。
+#
+# 关键顺序：**先构建、先冒烟、后推送；三端全部绿灯后才原子创建 Release**。
+# 镜像只有在容器里真跑起来、/healthz 与 /readyz 都符合契约之后才 push 到 GHCR——坏镜像不会进发布通道。
 # 冒烟逻辑与 ci.yml 的 docker job 共用 scripts/docker-smoke.sh，改断言只改一处。
 #
-# 手动干跑（验证发布流水线本身，不推送）：gh workflow run release --ref <分支> -f dry_run=true
-#   —— 只跑 server-image（构建 + 冒烟），不跑 APK、不登录 GHCR、不推送。
+# 手动干跑（验证发布流水线本身，不推送 Release/GHCR）：
+#   gh workflow run release --ref main -f dry_run=true -f build_android=true
 name: release
 
 on:
@@ -25,35 +33,61 @@ on:
         type: boolean
         default: false
 
-# 顶层最小权限；只有 server-image 为推 GHCR 提权（全仓唯一提权 workflow）
+# 顶层最小权限；仅 server-image 提 packages: write，publish-release 提 contents: write
 permissions:
   contents: read
 
 jobs:
-  # ── 版本号一致性 ───────────────────────────────────────────────────
-  # app/pubspec.yaml 与 git tag 必须同版本；Windows 安装包与 Android APK 版本均由此派生。
+  # ── 版本号一致性与发布通道判定 ─────────────────────────────────────
+  # app/pubspec.yaml 与 git tag 必须同版本（支持 SemVer 预发布后缀如 2.0.0-alpha.1）；
+  # Windows 安装包、Android APK、GHCR 镜像与 Release 通道均由此派生。
   version-check:
-    name: 版本号一致性（tag / pubspec.yaml）
+    name: 版本号一致性与通道判定（tag / pubspec.yaml）
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      is_prerelease: ${{ steps.ver.outputs.is_prerelease }}
+      floating_tag: ${{ steps.ver.outputs.floating_tag }}
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: 校验版本号一致
+      - name: 校验版本号一致并判定 Pre-release / Stable 通道
+        id: ver
         run: |
           set -euo pipefail
-          pubspec_version=$(sed -nE 's/^version:[[:space:]]*([0-9]+\.[0-9]+\.[0-9]+)(\+[0-9]+)?.*/\1/p' app/pubspec.yaml | head -n 1)
+          pubspec_version=$(sed -nE 's/^version:[[:space:]]*([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)(\+[0-9A-Za-z.-]+)?.*/\1/p' app/pubspec.yaml | head -n 1)
           echo "pubspec.yaml=$pubspec_version  ref=$GITHUB_REF_NAME ($GITHUB_REF_TYPE)"
           [ -n "$pubspec_version" ] || { echo "::error::读不到 app/pubspec.yaml 的版本号"; exit 1; }
+
+          is_prerelease="true"
           if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            if ! printf '%s' "$GITHUB_REF_NAME" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+              echo "::error::tag $GITHUB_REF_NAME 不符合 SemVer 规范（期望 vX.Y.Z 或 vX.Y.Z-alpha.1 / -beta.1 / -rc.1）"
+              exit 1
+            fi
             tag_version="${GITHUB_REF_NAME#v}"
-            [ "$tag_version" = "$pubspec_version" ] || { echo "::error::tag $GITHUB_REF_NAME 与 app/pubspec.yaml $pubspec_version 不一致"; exit 1; }
+            [ "$tag_version" = "$pubspec_version" ] || { echo "::error::tag $GITHUB_REF_NAME 与 app/pubspec.yaml $pubspec_version 不一致——先对齐版本号再打标签"; exit 1; }
+            if printf '%s' "$tag_version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+              is_prerelease="false"
+            fi
           fi
+
+          floating_tag="preview"
+          if [ "$is_prerelease" = "false" ]; then
+            floating_tag="latest"
+          fi
+
+          echo "version=$pubspec_version" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=$is_prerelease" >> "$GITHUB_OUTPUT"
+          echo "floating_tag=$floating_tag" >> "$GITHUB_OUTPUT"
+          echo "channel: is_prerelease=$is_prerelease  ghcr_floating_tag=:$floating_tag"
 
   # ── 服务端镜像 → GHCR ──────────────────────────────────────────────
   server-image:
     name: 服务端镜像（GHCR）
+    needs: version-check
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -62,6 +96,7 @@ jobs:
     env:
       # tag push 一律推送；workflow_dispatch 默认干跑（dry_run=true）
       DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || 'false' }}
+      FLOATING_TAG: ${{ needs.version-check.outputs.floating_tag }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -75,16 +110,6 @@ jobs:
           git fetch --no-tags --prune origin '+refs/heads/main:refs/remotes/origin/main'
           git merge-base --is-ancestor HEAD origin/main \
             || { echo "::error::${GITHUB_REF_NAME} 指向的提交不在 main 上"; exit 1; }
-      - name: 校验 tag 与 app/pubspec.yaml 版本一致
-        if: github.event_name == 'push'
-        run: |
-          set -euo pipefail
-          tag="${GITHUB_REF_NAME#v}"
-          app_ver=$(sed -nE 's/^version:[[:space:]]*([0-9]+\.[0-9]+\.[0-9]+)(\+[0-9]+)?.*/\1/p' app/pubspec.yaml | head -n 1)
-          [ -n "$app_ver" ] || { echo "::error::读不到 app/pubspec.yaml 的 version"; exit 1; }
-          echo "tag=$tag app_version=$app_ver"
-          [ "$tag" = "$app_ver" ] \
-            || { echo "::error::tag v$tag 与 app/pubspec.yaml 版本 $app_ver 不一致——先对齐版本号再打标签"; exit 1; }
       - name: 启用 buildx
         uses: docker/setup-buildx-action@v4
       # 分支名（干跑时）含 / 不能直接当镜像 tag，这里统一归一化；tag push 时 vX.Y.Z 原样保留
@@ -118,7 +143,7 @@ jobs:
           load: true
           tags: |
             ${{ steps.image.outputs.name }}:${{ steps.tag.outputs.tag }}
-            ${{ steps.image.outputs.name }}:latest
+            ${{ steps.image.outputs.name }}:${{ env.FLOATING_TAG }}
           # 发布出去的镜像必须能回答"跑的是哪个提交"（org.opencontainers.image.revision）
           build-args: |
             GIT_SHA=${{ github.sha }}
@@ -140,16 +165,16 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: 推送镜像（冒烟通过之后）
+      - name: 推送镜像（冒烟通过之后；预发布只推 :preview，绝不覆盖 :latest）
         if: env.DRY_RUN != 'true'
         run: |
           set -euo pipefail
           docker push "${{ steps.image.outputs.name }}:${{ steps.tag.outputs.tag }}"
-          docker push "${{ steps.image.outputs.name }}:latest"
+          docker push "${{ steps.image.outputs.name }}:${{ env.FLOATING_TAG }}"
       - name: 干跑说明
         if: env.DRY_RUN == 'true'
         run: |
-          echo "DRY_RUN=true：镜像 ${{ steps.image.outputs.name }}:${{ steps.tag.outputs.tag }} 已构建并冒烟通过，未推送到 GHCR"
+          echo "DRY_RUN=true：镜像 ${{ steps.image.outputs.name }}:${{ steps.tag.outputs.tag }}（floating=:${{ env.FLOATING_TAG }}）已构建并冒烟通过，未推送到 GHCR"
 
   # ── Android APK ───────────────────────────────────────────────────
   # 签名 secrets 一律先经 job 级 env 中转：secrets 上下文不能直接写进 if 表达式
@@ -160,8 +185,6 @@ jobs:
     needs: version-check
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    permissions:
-      contents: write
     env:
       KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
       KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
@@ -276,43 +299,19 @@ jobs:
         working-directory: app/build/app/outputs/flutter-apk
         run: |
           set -euo pipefail
-          tag="${GITHUB_REF_NAME}"
-          case "$tag" in
-            v*) ver_tag="$tag" ;;
-            *)  ver_tag="v$(sed -nE 's/^version:[[:space:]]*([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' ../../../../pubspec.yaml | head -n 1)" ;;
-          esac
+          ver_tag="v${{ needs.version-check.outputs.version }}"
           out_apk="WindowOfYNAU-${ver_tag}-android-arm64.apk"
           cp -f ./app-release.apk "./${out_apk}"
           sha256sum "./${out_apk}" | tee SHA256SUMS-android.txt
       - name: 上传 APK 与校验和
         uses: actions/upload-artifact@v7
         with:
-          # 不能直接用 ref_name：干跑分支名带 / 时 artifact 名非法（与 windows 安装包同一坑）
-          name: yunong-apk-${{ github.run_number }}-${{ github.ref_name == 'main' && 'main' || 'branch' }}
+          name: yunong-android-${{ github.run_number }}
           path: |
             app/build/app/outputs/flutter-apk/WindowOfYNAU-*-android-arm64.apk
             app/build/app/outputs/flutter-apk/SHA256SUMS-android.txt
           if-no-files-found: error
           retention-days: 14
-      # 打 tag 发布时仅将客户端 APK 挂到 GitHub Release（服务端镜像单独发布到 GHCR Packages）
-      - name: 上传 APK 到 Release
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v2
-        with:
-          generate_release_notes: true
-          body: |
-            ## 客户端下载（Release）
-            - **Windows 安装包**：`WindowOfYNAU-*-setup.exe`（校验和见 `SHA256SUMS-windows.txt`）
-            - **Android APK（arm64-v8a）**：`WindowOfYNAU-${{ github.ref_name }}-android-arm64.apk`（校验和见 `SHA256SUMS-android.txt`）
-
-            ## 服务端镜像（GitHub Packages · GHCR）
-            服务端镜像不打包进 Release，请直接从 GitHub Packages 拉取：
-            ```bash
-            docker pull ghcr.io/window-of-ynau/yunong-server:${{ github.ref_name }}
-            ```
-          files: |
-            app/build/app/outputs/flutter-apk/WindowOfYNAU-*-android-arm64.apk
-            app/build/app/outputs/flutter-apk/SHA256SUMS-android.txt
 
   # ── Windows 安装包（Inno Setup）──────────────────────────────────────
   # 选 Inno Setup 而不是 WiX：单文件 .iss + 一条 ISCC 命令即可进 CI，中文界面/快捷方式/
@@ -325,8 +324,6 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 60
     needs: version-check
-    permissions:
-      contents: write
     env:
       # windows-latest 的 MSVC 14.51 已把 <experimental/coroutine> 变成硬错误（STL1011 / C2338），
       # 而 flutter_inappwebview_windows 的插件工程仍在用 /await。这是微软给的抑制开关，
@@ -371,7 +368,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $version = (Select-String -Path app/pubspec.yaml -Pattern '^version:\s*([0-9]+\.[0-9]+\.[0-9]+)').Matches[0].Groups[1].Value
+          $version = "${{ needs.version-check.outputs.version }}"
           Write-Host "version=$version"
           pwsh scripts/build-windows-installer.ps1 -Version $version -SkipAppBuild -OutputDir dist
           Get-ChildItem dist | Format-Table Name,Length
@@ -416,17 +413,82 @@ jobs:
       - name: 上传安装包与校验和
         uses: actions/upload-artifact@v7
         with:
-          # 不能直接用 ref_name：分支名带 / 时 artifact 名非法（干跑会红）
-          name: yunong-windows-setup-${{ github.run_number }}
+          name: yunong-windows-${{ github.run_number }}
           path: |
             dist/*.exe
             dist/SHA256SUMS-windows.txt
           if-no-files-found: error
           retention-days: 14
-      - name: 上传安装包到 Release
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+
+  # ── 原子发布客户端到 GitHub Release ──────────────────────────────────
+  # 仅在 tag push 且服务端镜像、Android APK、Windows 安装包全部通过后才执行：
+  # - 杜绝双端并发写 Release 的 422 竞态与“缺半边产物”的残缺发布；
+  # - 带 `-` 后缀（alpha/beta/rc）自动标 Pre-release 且 make_latest=false。
+  publish-release:
+    name: 发布客户端（GitHub Release）
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+    needs: [version-check, server-image, android, windows-installer]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: 下载 Windows 安装包产物
+        uses: actions/download-artifact@v8
+        with:
+          name: yunong-windows-${{ github.run_number }}
+          path: release-assets
+      - name: 下载 Android APK 产物
+        uses: actions/download-artifact@v8
+        with:
+          name: yunong-android-${{ github.run_number }}
+          path: release-assets
+      - name: 校验双端客户端产物齐全
+        run: |
+          set -euo pipefail
+          ls -lh release-assets
+          ver="${{ needs.version-check.outputs.version }}"
+          [ -f "release-assets/WindowOfYNAU-${ver}-setup.exe" ] || { echo "::error::缺少 WindowOfYNAU-${ver}-setup.exe"; exit 1; }
+          [ -f "release-assets/SHA256SUMS-windows.txt" ] || { echo "::error::缺少 SHA256SUMS-windows.txt"; exit 1; }
+          [ -f "release-assets/WindowOfYNAU-v${ver}-android-arm64.apk" ] || { echo "::error::缺少 WindowOfYNAU-v${ver}-android-arm64.apk"; exit 1; }
+          [ -f "release-assets/SHA256SUMS-android.txt" ] || { echo "::error::缺少 SHA256SUMS-android.txt"; exit 1; }
+      - name: 生成发布说明
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+          APP_VER: ${{ needs.version-check.outputs.version }}
+          IS_PRERELEASE: ${{ needs.version-check.outputs.is_prerelease }}
+          FLOATING_TAG: ${{ needs.version-check.outputs.floating_tag }}
+          REPO_OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          owner_lower=$(printf '%s' "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')
+          {
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              echo "> **预发布版本（Pre-release）**：本版本仅供内测与验证，不覆盖正式版 Latest 与服务端 \`:latest\` 镜像标签。"
+              echo ""
+            fi
+            echo "## 客户端下载（GitHub Releases）"
+            echo "- **Windows 安装包（x64）**：\`WindowOfYNAU-${APP_VER}-setup.exe\`（校验和见 \`SHA256SUMS-windows.txt\`）"
+            echo "- **Android 安装包（arm64-v8a）**：\`WindowOfYNAU-${TAG_NAME}-android-arm64.apk\`（校验和见 \`SHA256SUMS-android.txt\`）"
+            echo ""
+            echo "## 服务端镜像（GitHub Packages · GHCR）"
+            echo "服务端镜像不挂载在 Release 附件中，请从 GitHub Packages 拉取："
+            echo '```bash'
+            echo "docker pull ghcr.io/${owner_lower}/yunong-server:${TAG_NAME}"
+            echo "# 跟踪本通道浮动标签（预发布为 :preview，正式版为 :latest）："
+            echo "docker pull ghcr.io/${owner_lower}/yunong-server:${FLOATING_TAG}"
+            echo '```'
+          } > release-notes.md
+          cat release-notes.md
+      - name: 创建/更新 GitHub Release（仅客户端）
         uses: softprops/action-gh-release@v2
         with:
+          prerelease: ${{ needs.version-check.outputs.is_prerelease == 'true' }}
+          make_latest: ${{ needs.version-check.outputs.is_prerelease == 'true' && 'false' || 'true' }}
+          generate_release_notes: true
+          body_path: release-notes.md
           files: |
-            dist/*.exe
-            dist/SHA256SUMS-windows.txt
+            release-assets/WindowOfYNAU-*-setup.exe
+            release-assets/SHA256SUMS-windows.txt
+            release-assets/WindowOfYNAU-*-android-arm64.apk
+            release-assets/SHA256SUMS-android.txt
