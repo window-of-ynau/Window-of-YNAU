@@ -22,6 +22,11 @@ const Set<String> kCampusHosts = <String>{
   'ynu.edu.cn',
 };
 
+/// 校内局域网白名单源（如图书馆内网）：必须同时精确匹配 scheme、host 与端口。
+const Set<(String, String, int)> kCampusLanOrigins = <(String, String, int)>{
+  ('http', '10.8.225.101', 8013),
+};
+
 /// 通用校方域名匹配（精确相等或严格子域匹配，防 `evil-ynau.edu.cn` / `ynau.edu.cn.evil.com` 绕过）。
 bool matchesAllowedHost(String host, Set<String> allowedSuffixes) {
   final String normalized = host.trim().toLowerCase();
@@ -43,11 +48,38 @@ bool matchesAllowedHost(String host, Set<String> allowedSuffixes) {
 /// 是否属于校方域名（含子域）。
 bool isCampusHost(String host) => matchesAllowedHost(host, kCampusHosts);
 
+/// 校内局域网白名单源匹配（严格比对 scheme、host 与 port）。
+bool matchesAllowedLanOrigin(
+  Uri uri,
+  Set<(String, String, int)> allowedOrigins,
+) {
+  final String scheme = uri.scheme.trim().toLowerCase();
+  final String host = uri.host.trim().toLowerCase();
+  if (host.isEmpty) {
+    return false;
+  }
+  final int port = uri.port;
+  for (final (String allowedScheme, String allowedHost, int allowedPort)
+      in allowedOrigins) {
+    if (scheme == allowedScheme.trim().toLowerCase() &&
+        host == allowedHost.trim().toLowerCase() &&
+        port == allowedPort) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /// 校务内嵌浏览器导航 / Bridge 调用的 URI 白名单判定。
 ///
-/// 仅允许 `http` / `https` 协议且 host 命中校方域名白名单；
+/// 仅允许 `http` / `https` 协议且 host 命中校方域名白名单，或精确命中
+/// [allowedLanOrigins]（如校园内网图书馆服务）；
 /// 拦截外部域名以及 `javascript:` / `file:` / `data:` / `intent:` 等非 HTTP(S) 协议。
-bool isAllowedCampusUri(Uri? uri, {Set<String> allowedHosts = kCampusHosts}) {
+bool isAllowedCampusUri(
+  Uri? uri, {
+  Set<String> allowedHosts = kCampusHosts,
+  Set<(String, String, int)> allowedLanOrigins = kCampusLanOrigins,
+}) {
   if (uri == null) {
     return false;
   }
@@ -58,7 +90,10 @@ bool isAllowedCampusUri(Uri? uri, {Set<String> allowedHosts = kCampusHosts}) {
   if (!uri.hasAuthority || uri.host.trim().isEmpty) {
     return false;
   }
-  return matchesAllowedHost(uri.host, allowedHosts);
+  if (matchesAllowedHost(uri.host, allowedHosts)) {
+    return true;
+  }
+  return matchesAllowedLanOrigin(uri, allowedLanOrigins);
 }
 
 /// 生成供 `UserScript.allowedOriginRules` 使用的校方源规则（禁止使用 `*` 通配符）。
@@ -81,8 +116,13 @@ Set<String> campusAllowedOriginRules({Set<String> baseDomains = const <String>{'
 NavigationActionPolicy evaluateCampusNavigation(
   Uri? uri, {
   Set<String> allowedHosts = kCampusHosts,
+  Set<(String, String, int)> allowedLanOrigins = kCampusLanOrigins,
 }) {
-  return isAllowedCampusUri(uri, allowedHosts: allowedHosts)
+  return isAllowedCampusUri(
+    uri,
+    allowedHosts: allowedHosts,
+    allowedLanOrigins: allowedLanOrigins,
+  )
       ? NavigationActionPolicy.ALLOW
       : NavigationActionPolicy.CANCEL;
 }

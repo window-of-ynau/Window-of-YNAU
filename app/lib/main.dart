@@ -15,6 +15,7 @@ import 'package:flutter/services.dart';
 
 import 'src/brand/brand_config.dart';
 import 'src/campus/campus_entries.dart';
+import 'src/campus/campus_portal_webview_page.dart';
 import 'src/campus/session_clear.dart';
 import 'src/campus/timetable_page.dart';
 import 'src/capabilities/capability_registry.dart';
@@ -1106,7 +1107,7 @@ class _MemoryKbHubPaneState extends State<_MemoryKbHubPane> {
   }
 }
 
-/// 校务入口（后续替换为真实 WebView；Cookie 只留在本机，ADR-11）。
+/// 校务入口（课表走原生解析页；其余入口走内嵌 WebView，Cookie 只留在本机，ADR-11）。
 class _CampusPane extends StatelessWidget {
   const _CampusPane({
     required this.entry,
@@ -1133,8 +1134,10 @@ class _CampusPane extends StatelessWidget {
     if (entry == CampusEntry.timetable) {
       page = TimetablePage(service: _service, fetcher: _fetcher);
     } else {
-      // t52 P0-2：其余入口显示**自己的占位页**（带 URL），绝不能落到对话页
-      page = _EntryPlaceholder(entry: entry);
+      page = CampusPortalWebViewPage(
+        key: ValueKey<CampusEntry>(entry),
+        entry: entry,
+      );
     }
     if (statusLeading == null && statusTrailing == null) {
       return page;
@@ -1169,37 +1172,6 @@ class _CampusPane extends StatelessWidget {
         ),
         Expanded(child: page),
       ],
-    );
-  }
-}
-
-/// 校务入口占位页（WebView 接入前的兜底；**绝不显示对话页**）。
-class _EntryPlaceholder extends StatelessWidget {
-  const _EntryPlaceholder({required this.entry});
-
-  final CampusEntry entry;
-
-  @override
-  Widget build(BuildContext context) {
-    return Center(
-      child: Padding(
-        padding: const EdgeInsets.all(24),
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: <Widget>[
-            const Icon(Icons.public, size: 56),
-            const SizedBox(height: 12),
-            Text(entry.label, style: Theme.of(context).textTheme.titleMedium),
-            const SizedBox(height: 8),
-            SelectableText(entry.url, style: const TextStyle(fontSize: 12)),
-            const SizedBox(height: 16),
-            const Text(
-              '该入口暂为占位页（后续在此内嵌 WebView）',
-              textAlign: TextAlign.center,
-            ),
-          ],
-        ),
-      ),
     );
   }
 }
